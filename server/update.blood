@@ -1,0 +1,175 @@
+/// Dynamic updates (RFC 2136): what one asks for, and what it does to a zone.
+namespace bloodns
+
+/// Something that must hold before an update is made (RFC 2136 §2.4).
+pub enum Prerequisite {
+    NameInUse(Name),
+    NameNotInUse(Name),
+    SetExists { owner: Name, record_type: RecordType },
+    SetMissing { owner: Name, record_type: RecordType },
+    /// The set exists with this data among the rest. Those for one set must list all of it.
+    SetHolds { owner: Name, data: RecordData },
+}
+
+/// One change (RFC 2136 §2.5).
+pub enum Update {
+    Add(Record),
+    RemoveName(Name),
+    RemoveSet { owner: Name, record_type: RecordType },
+    Remove { owner: Name, data: RecordData },
+}
+
+pub struct UpdateRequest {
+    pub prerequisites: Vec<Prerequisite>,
+    pub updates: Vec<Update>,
+}
+
+pub fn UpdateRequest.apply(request: UpdateRequest, zone: Zone) -> Zone fails { EditError } {
+    check_prerequisites(request.prerequisites, zone)?
+    let next = zone.clone()
+    for update in request.updates { next.update(update) }
+    next
+}
+
+priv fn check_prerequisites(all: Vec<Prerequisite>, zone: Zone) fails { EditError } {
+    for i in 0..all.len() {
+        match all[i] {
+            .NameInUse(owner) => if !zone.has_name(owner) { fail .Unmet(.NameError) },
+            .NameNotInUse(owner) => if zone.has_name(owner) { fail .Unmet(.NameExists) },
+            .SetExists { owner, record_type } =>
+                if zone.record_set(owner, record_type).is_empty() { fail .Unmet(.SetMissing) },
+            .SetMissing { owner, record_type } =>
+                if !zone.record_set(owner, record_type).is_empty() { fail .Unmet(.SetExists) },
+            .SetHolds { owner, data } => {
+                // The first one for a set checks it whole.
+                let is_repeat = all.view_of()[..i].any({ p => p is .SetHolds { owner: o, data: d } && o == owner && d.record_type() == data.record_type() })
+                if is_repeat { continue }
+                let wanted: Vec<RecordData> = []
+                for other in all {
+                    if other is .SetHolds { owner: o, data: d } && o == owner && d.record_type() == data.record_type() && !wanted.contains(d) {
+                        wanted.push(d.clone())
+                    }
+                }
+                let held = zone.record_set(owner, data.record_type())
+                if held.len() != wanted.len() || held.any({ r => !wanted.contains(r.data) }) { fail .Unmet(.SetMissing) }
+            },
+        }
+    }
+}
+
+/// Makes one change by the rules of RFC 2136 §3.4.2, which skip what would break the zone.
+priv fn Zone.update(mut z: Zone, update: Update) {
+    match update {
+        .Add(record) => {
+            match record.data {
+                .Soa(soa) => if record.owner != z.origin || !is_newer_serial(soa.serial, z.soa.serial) { return },
+                .Cname(_) => {
+                    if z.has_name(record.owner) && z.record_set(record.owner, .Cname).is_empty() { return }
+                    let _ = z.remove_set(record.owner, .Cname)
+                },
+                .Dname(_) => {
+                    if !z.record_set(record.owner, .Cname).is_empty() { return }
+                    let _ = z.remove_set(record.owner, .Dname)
+                },
+                _ => if !z.record_set(record.owner, .Cname).is_empty() { return },
+            }
+            z.put(record)
+        },
+        .RemoveName(owner) => {
+            for record in z.records_at(owner) {
+                let record_type = record.data.record_type()
+                if owner != z.origin || !(record_type is .Soa | .Ns) { let _ = z.remove(owner, record.data) }
+            }
+        },
+        .RemoveSet { owner, record_type } =>
+            if owner != z.origin || !(record_type is .Soa | .Ns) { let _ = z.remove_set(owner, record_type) },
+        .Remove { owner, data } => {
+            if data is .Soa(_) { return }
+            if owner == z.origin && data is .Ns(_) && z.record_set(owner, .Ns).len() <= 1 { return }
+            let _ = z.remove(owner, data)
+        },
+    }
+}
+
+/// Whether `packet` is an update signed by a key this server knows, which has to wait for others to be
+/// saved. Any other update is refused at once, so that junk cannot fill the queue.
+pub fn needs_turn(packet: [u8]) -> bool needs { UpdateKeys, std.sys.Clock } {
+    if !is_update(packet) { return false }
+    let message = read_update(packet) catch { Rejected.Refuse { .. } | Rejected.Ignore => return false }
+    let .Some(tsig) = message.tsig else { return false }
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    (try tsig.verify(packet, UpdateKeys.find(tsig.key), now)) is .Ok(_)
+}
+
+/// Carries out one update and writes the signed reply. Unsigned updates are always refused.
+pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
+    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Clock }
+{
+    let message = read_update(packet) catch {
+        Rejected.Refuse { header, code } => return (write_refusal(header, code), code, ""),
+        Rejected.Ignore => return ([], .FormatError, ""),
+    }
+    let zone = message.zone.text()
+    let .Some(tsig) = message.tsig else {
+        std.Log.warn("unsigned update refused", [.Str("zone", zone), .Str("client", client)])
+        return (write_update_reply(message, .Refused).into_vec(), .Refused, zone)
+    }
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    let key = UpdateKeys.find(tsig.key)
+    let fault = (try tsig.verify(packet, key, now)).err()
+    let code: ResponseCode = match (fault, key) {
+        (.None, .Some(k)) => carry_out(message, k, client),
+        _ => {
+            let (signer, reason) = (tsig.key.text(), if fault is .Some(f) { f.text() } else { "" })
+            std.Log.warn("update with a bad signature refused", [
+                .Str("zone", zone), .Str("client", client), .Str("key", signer), .Str("reason", reason),
+            ])
+            .NotAuthoritative
+        },
+    }
+    let reply = write_update_reply(message, code)
+    sign_reply(mut reply, tsig, key, fault, now)
+    (reply.into_vec(), code, zone)
+}
+
+/// Makes the update that `key` signed, if it may.
+priv fn carry_out(message: UpdateMessage, key: UpdateKey, client: str) -> ResponseCode needs { Zones, Telemetry, std.Log } {
+    let signer = key.name.text()
+    let zone = message.zone.text()
+    for p in message.request.prerequisites { if !p.owner().is_within(message.zone) { return .NotInZone } }
+    for u in message.request.updates {
+        let owner = u.owner()
+        if !owner.is_within(message.zone) { return .NotInZone }
+        if !key.allows(owner) {
+            let name = owner.text()
+            std.Log.warn("update refused: the key may not change this name", [.Str("key", signer), .Str("name", name), .Str("client", client)])
+            return .Refused
+        }
+    }
+    let _ = edit_zone(message.zone, .Update(message.request.clone()), false, "update by $signer from $client") catch {
+        EditError.Unmet(code) => return code,
+        EditError.NoZone => return .NotAuthoritative,
+        EditError.Storage { .. } => return .ServerFailure,
+        EditError.Invalid { message: why } => {
+            std.Log.warn("update refused: it would break the zone", [.Str("zone", zone), .Str("key", signer), .Str("error", why)])
+            return .Refused
+        },
+        EditError.ReadOnly | EditError.Missing { .. } => return .Refused,
+    }
+    .NoError
+}
+
+priv fn Prerequisite.owner(p: Prerequisite) -> Name {
+    match p {
+        .NameInUse(owner) | .NameNotInUse(owner) => owner.clone(),
+        .SetExists { owner, .. } | .SetMissing { owner, .. } | .SetHolds { owner, .. } => owner.clone(),
+    }
+}
+
+priv fn Update.owner(u: Update) -> Name {
+    match u {
+        .Add(record) => record.owner.clone(),
+        .RemoveName(owner) => owner.clone(),
+        .RemoveSet { owner, .. } | .Remove { owner, .. } => owner.clone(),
+    }
+}

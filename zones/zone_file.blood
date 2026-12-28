@@ -2,6 +2,8 @@
 namespace bloodns
 
 priv const MAX_INCLUDE_DEPTH: u64 = 8
+/// Bad lines reported at once.
+pub const MAX_FAULTS: u64 = 50
 priv const MAX_TTL: u64 = 2_147_483_647
 
 /// One field: its text with escapes still in place, and whether it was quoted.
@@ -25,15 +27,63 @@ priv struct Reader {
     default_ttl: Option<u32>,
     last_ttl: Option<u32>,
     records: Vec<Record>,
+    /// What is wrong so far. Reading goes on after a bad line, to report them all at once.
+    faults: Vec<ZoneError>,
+    /// Whether `$INCLUDE` may read files.
+    can_include: bool,
+}
+
+priv fn Reader.new(origin: Name, can_include: bool) -> Reader {
+    Reader {
+        origin: origin.clone(), owner: .None, default_ttl: .None, last_ttl: .None, records: [], faults: [], can_include,
+    }
 }
 
 /// Reads the zone in the file at `path`. Names are relative to `origin` until `$ORIGIN` says
 /// otherwise.
 pub fn Zone.load(path: str, origin: Name) -> Zone needs { std.sys.Fs } fails { ZoneError } {
-    let reader = Reader { origin: origin.clone(), owner: .None, default_ttl: .None, last_ttl: .None, records: [] }
+    let reader = Reader.new(origin, true)
     reader.file(path, 0)?
-    let Reader { records, .. } = move reader
+    let Reader { records, faults, .. } = move reader
+    for fault in move faults { fail fault }
     Zone.new(path, move records)?
+}
+
+/// Every bad line found in some text, at least one.
+pub struct BadLines {
+    pub faults: Vec<ZoneError>,
+}
+
+/// Reads records from master-file text that did not come from a file, such as an import. Reports up
+/// to [[MAX_FAULTS]] bad lines at once, with the line number in `at`. `$INCLUDE` is refused: whoever
+/// sends the text must not get to read the server's files.
+pub fn read_records(text: str, origin: Name) -> Vec<Record> fails { BadLines } {
+    let reader = Reader.new(origin, false)
+    provide { std.sys.Fs.Empty } {
+        reader.text("line", text, 0) catch { e => reader.faults.push(e) }
+    }
+    let Reader { records, faults, .. } = move reader
+    if !faults.is_empty() { fail BadLines { faults } }
+    records
+}
+
+/// Builds one record from separate fields, each written as in a zone file.
+pub fn parse_record(origin: Name, owner: str, ttl: u32, type_text: str, data: str) -> Record fails { Fault } {
+    let name = parse_name(owner, origin)?
+    if ttl.to_u64() > MAX_TTL { fail Fault { message: "TTL $ttl is over $MAX_TTL" } }
+    let record_type = parse_type(type_text)?
+    let entries = read_entries("data", data) catch { e => fail Fault { message: e.message } }
+    if entries.len() > 1 { fail Fault { message: "the data must be one line" } }
+    let f = Fields { tokens: if entries.is_empty() { [] } else { entries[0].tokens.clone() } }
+    let parsed = read_data(mut f, record_type, origin)?
+    f.finish()?
+    Record { owner: name, ttl, data: parsed }
+}
+
+priv fn parse_type(text: str) -> RecordType fails { Fault } {
+    let record_type = RecordType.parse(text) ?? fail Fault { message: "unknown record type `$text`" }
+    if record_type.is_meta() { fail Fault { message: "$text records cannot appear in a zone" } }
+    record_type
 }
 
 priv fn Reader.file(mut r: Reader, path: str, depth: u64) needs { std.sys.Fs } fails { ZoneError } {
@@ -46,16 +96,22 @@ priv fn Reader.file(mut r: Reader, path: str, depth: u64) needs { std.sys.Fs } f
         std.sys.IoError { kind, .. } => fail ZoneError { at: path.clone(), message: "cannot read: $kind" },
         std.Malformed { .. } => fail ZoneError { at: path.clone(), message: "not UTF-8 text" },
     }
+    r.text(path, text, depth)?
+}
+
+priv fn Reader.text(mut r: Reader, path: str, text: str, depth: u64) needs { std.sys.Fs } fails { ZoneError } {
     for entry in read_entries(path, text)? {
+        if r.faults.len() >= MAX_FAULTS { return }
         try { r.entry(path, entry, depth)? } catch {
-            Fault { message } => fail ZoneError { at: "$path:${entry.line}", message },
-            ZoneError { at, message } => fail ZoneError { at, message },
+            Fault { message } => r.faults.push(ZoneError { at: "$path:${entry.line}", message }),
+            ZoneError { at, message } => r.faults.push(ZoneError { at, message }),
         }
     }
 }
 
-/// What is wrong with an entry; [[Reader.file]] adds where it is.
-priv struct Fault {
+/// What is wrong with an entry; [[Reader.text]] adds where it is.
+@derive(Eq, Show)
+pub struct Fault {
     message: str,
 }
 
@@ -220,6 +276,7 @@ priv fn Reader.entry(mut r: Reader, path: str, entry: Entry, depth: u64) needs {
                 f.finish()?
             },
             "$$INCLUDE" => {
+                if !r.can_include { fail Fault { message: "$$INCLUDE works only in zone files" } }
                 let file = f.next("file name")?
                 let outer = r.origin.clone()
                 if f.peek() is .Some(_) { r.origin = f.name("origin", outer)? }
@@ -238,8 +295,7 @@ priv fn Reader.entry(mut r: Reader, path: str, entry: Entry, depth: u64) needs {
     let owner = r.owner.clone() ?? fail Fault { message: "the first record has no owner name" }
     let ttl = read_ttl_and_class(mut f)?
     let type_text = f.next("record type")?
-    let record_type = RecordType.parse(type_text) ?? fail Fault { message: "unknown record type `$type_text`" }
-    if record_type.is_meta() { fail Fault { message: "$type_text records cannot appear in a zone" } }
+    let record_type = parse_type(type_text)?
     let data = read_data(mut f, record_type, r.origin)?
     f.finish()?
     if ttl is .Some(_) { r.last_ttl = ttl }
@@ -325,7 +381,7 @@ priv fn read_data(mut f: Fields, record_type: RecordType, origin: Name) -> Recor
         .Caa => {
             let flags = f.number("flags", 255)?.to_u8()
             let tag = f.next("tag")?
-            if tag.is_empty() || tag.len() > 15 { fail Fault { message: "bad CAA tag `$tag`" } }
+            if !is_caa_tag(tag) { fail Fault { message: "bad CAA tag `$tag`" } }
             .Caa { flags, tag, value: unescape(f.next("value")?)? }
         },
         _ => fail Fault { message: "write ${record_type.text()} data as `\\# LENGTH HEX`" },

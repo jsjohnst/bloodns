@@ -67,7 +67,7 @@ priv fn load_file(dir: str, file: str) -> Zone needs { std.sys.Fs } fails { Zone
 }
 
 /// What to serve for `file` now that it fails to load with `error`.
-priv fn Catalog.fall_back(previous: Catalog, file: str, now_ms: i64, error: ZoneError) -> ZoneFile {
+pub fn Catalog.fall_back(previous: Catalog, file: str, now_ms: i64, error: ZoneError) -> ZoneFile {
     for old in previous.files {
         if old.file == file && old.zone() is .Some(zone) {
             let state: ZoneState = .Stale { zone: zone.to_owned(), error: error.clone() }
@@ -78,7 +78,7 @@ priv fn Catalog.fall_back(previous: Catalog, file: str, now_ms: i64, error: Zone
 }
 
 /// Adds `f`, unless an earlier file already holds its zone.
-priv fn Catalog.add(mut c: Catalog, move f: ZoneFile) {
+pub fn Catalog.add(mut c: Catalog, move f: ZoneFile) {
     if f.zone() is .Some(zone) {
         let origin = zone.origin.clone()
         if c.origins.get_cloned(origin) is .Some(i) {
@@ -90,6 +90,17 @@ priv fn Catalog.add(mut c: Catalog, move f: ZoneFile) {
     }
     c.files.push(move f)
 }
+
+/// A copy in which `zone` takes the place of the zone at `origin`, or with `None` drops it.
+pub fn Catalog.with_zone(c: Catalog, file: str, origin: Name, move zone: Option<Zone>, now_ms: i64) -> Catalog {
+    let out = Catalog.empty()
+    for f in c.files { if f.file != file && !f.holds(origin) { out.add(f.clone()) } }
+    if move zone is .Some(changed) { out.add(ZoneFile { file: file.clone(), loaded_at_ms: now_ms, state: .Current { zone: changed } }) }
+    out
+}
+
+/// Whether this is where the zone being served at `origin` came from.
+pub fn ZoneFile.holds(f: ZoneFile, origin: Name) -> bool { if f.zone() is .Some(zone) { zone.origin == origin } else { false } }
 
 /// The zone with exactly this origin.
 pub fn Catalog.zone(c: Catalog, origin: Name) -> Option<view Zone> from { c } {
@@ -135,15 +146,21 @@ pub fn Catalog.summary(c: Catalog) -> CatalogSummary {
 }
 
 /// The zones being served.
-pub shareable service Zones {
+///
+/// Not `shareable`, because `sql.Db` is not: tasks share it through scoped forks.
+pub service Zones {
     /// The catalog in force now. It stays whole while the caller holds it, even across a reload.
     fn current() -> Shared<Catalog>
-    /// Reads the zone files again and swaps the result in. Fails, changing nothing, if the directory
-    /// cannot be listed.
-    fn reload() -> CatalogSummary fails { std.sys.IoError }
+    /// Reads the zones again from where they are kept and swaps the result in. Fails, changing
+    /// nothing, if that place cannot be read at all.
+    fn reload() -> CatalogSummary fails { StoreError }
+    /// Checks and stores `edit`, then serves the result. A dry run stops after the checks.
+    fn edit(origin: Name, edit: ZoneEdit, dry_run: bool) -> EditSummary fails { EditError }
+    /// Whether [[Zones.edit]] works at all.
+    fn is_editable() -> bool
 }
 
-/// Zones from the `*.zone` files in `dir`.
+/// Zones from the `*.zone` files in `dir`, which are only read.
 pub layer Zones.Directory(dir: str): Zones needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let active: Mutex<Shared<Catalog>> = open_catalog(dir)?
     defer close_catalog(move active)
@@ -152,17 +169,28 @@ pub layer Zones.Directory(dir: str): Zones needs { std.sys.Fs, std.sys.Clock } f
 
     fn current() -> Shared<Catalog> { active.with { held => held.share() } }
 
-    fn reload() -> CatalogSummary fails { std.sys.IoError } {
+    fn reload() -> CatalogSummary fails { StoreError } {
         reloading.with { _ =>
             let old = active.with { held => held.share() }
             defer Shared.release(move old)
-            let next = old.with { previous => try Catalog.load(dir, previous) }?
-            let summary = next.summary()
-            let replaced = active.with { mut held => std.mem.replace(mut held, Shared.new(move next)) }
-            Shared.release(move replaced)
-            summary
+            let next = old.with { previous => try Catalog.load(dir, previous) } catch {
+                e => fail StoreError { message: "cannot read the zone directory: $e" },
+            }
+            swap_catalog(active, move next)
         }
     }
+
+    fn edit(_origin: Name, _edit: ZoneEdit, _dry_run: bool) -> EditSummary fails { EditError } { fail .ReadOnly }
+
+    fn is_editable() -> bool { false }
+}
+
+/// Puts `next` in force.
+priv fn swap_catalog(active: Mutex<Shared<Catalog>>, move next: Catalog) -> CatalogSummary {
+    let summary = next.summary()
+    let replaced = active.with { mut held => std.mem.replace(mut held, Shared.new(move next)) }
+    Shared.release(move replaced)
+    summary
 }
 
 priv fn open_catalog(dir: str) -> Mutex<Shared<Catalog>> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {

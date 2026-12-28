@@ -1,0 +1,304 @@
+namespace bloodns
+
+/// One record of every kind, including text that needs escapes.
+priv const EVERY_TYPE: str = r#"$TTL 60
+@ SOA ns . 1 2 3 4 5
+@ NS ns
+ns A 192.0.2.1
+ns AAAA 2001:db8::1
+a.b CNAME ns
+ptr PTR ns
+old DNAME new
+mx MX 10 ns
+txt TXT "a;b \"q\" \\ \200 (x)" "" plain
+_x._tcp SRV 1 2 3 ns
+@ CAA 128 issue "ca.example; x=1"
+h HINFO \# 4 01610162
+u TYPE999 \# 0
+odd\.dot\032space A 192.0.2.9
+"#
+
+priv fn parse(text: str) -> Vec<Record> fails { BadLines, NameError } { read_records(text, Name.parse("example.com.", Name.root())?)? }
+
+priv fn example() -> Name fails { NameError } { Name.parse("example.com.", Name.root())? }
+
+priv fn import_zone(text: str, replace: bool) -> EditSummary needs { Zones } fails { BadLines, NameError, EditError } {
+    Zones.edit(example()?, .Import { records: parse(text)?, replace }, false)?
+}
+
+priv fn stored_texts() -> Vec<str> needs { Zones } fails { NameError } {
+    let origin = example()?
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let out = catalog.with { c => if c.zone(origin) is .Some(zone) { [r.text() for r in zone.records()] } else { [] } }
+    out.sort()
+    out
+}
+
+/// A one-line record in `example.com`.
+priv fn line(text: str) -> Record fails { BadLines, NameError, std.NotFound } {
+    for record in parse(text)? { return record.clone() }
+    fail std.NotFound {}
+}
+
+test "every type of record survives the database" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        let before: Vec<str> = []
+        provide { Zones.Database } {
+            assert import_zone(EVERY_TYPE, true)?.added == 14
+            before = stored_texts()?
+            assert Zones.reload()? == CatalogSummary { zones: 1, records: 14, broken: 0 }
+            assert stored_texts()? == before
+        }
+        // As after a restart.
+        provide { Zones.Database } { assert stored_texts()? == before }
+    }
+}
+
+test "edits store what changed and raise the serial" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let old = line("ns 60 A 192.0.2.1")?
+            let new = line("ns 300 A 192.0.2.2")?
+            let edit: ZoneEdit = .Change { remove: [old.clone()], add: [new] }
+            // The SOA counts as one more record out and in.
+            let planned = Zones.edit(example()?, edit, true)?
+            assert planned.added == 2 && planned.removed == 2 && planned.serial == 2
+            assert stored_texts()?.any({ t => t == "ns.example.com. 60 A 192.0.2.1" })
+            assert Zones.edit(example()?, edit, false)? == planned
+            let _ = Zones.reload()?
+            assert stored_texts()?.any({ t => t == "ns.example.com. 300 A 192.0.2.2" })
+            // Someone else's change is not overwritten.
+            assert (try Zones.edit(example()?, edit, false)).err() == .Some(EditError.Missing { record: old.text() })
+            // Nothing to do leaves the serial alone.
+            assert Zones.edit(example()?, .Change { remove: [], add: [line("ns 300 A 192.0.2.2")?] }, false)?.serial == 2
+        }
+    }
+}
+
+test "an edit that would break the zone changes nothing" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let before = stored_texts()?
+            for bad in ["ns 60 CNAME other", "x.old 60 A 192.0.2.1", "a.b 60 TXT x"] {
+                assert (try Zones.edit(example()?, .Change { remove: [], add: [line(bad)?] }, false)).err() is .Some(EditError.Invalid { .. })
+            }
+            assert (try Zones.edit(example()?, .Change { remove: [line("@ 60 NS ns")?], add: [] }, false)).err() is .Some(EditError.Invalid { .. })
+            assert stored_texts()? == before
+            assert sql"SELECT count(*) FROM records".scalar<i64>()? == 14
+        }
+    }
+}
+
+test "an import merges or replaces, and a zone can be dropped" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            assert (try Zones.edit(example()?, .Import { records: parse("x 60 A 192.0.2.1")?, replace: false }, false)).err() == .Some(EditError.NoZone)
+            let _ = import_zone(EVERY_TYPE, true)?
+            assert import_zone("x 60 A 192.0.2.1\ny 60 A 192.0.2.1", false)?.serial == 2
+            assert stored_texts()?.len() == 16
+            // Without an SOA of its own, a replacement keeps the old one.
+            assert import_zone("@ 60 NS ns.example.net.", true)?.serial == 3
+            assert stored_texts()?.len() == 2
+            let _ = Zones.edit(example()?, .Delete, false)?
+            assert stored_texts()?.is_empty() && Zones.reload()?.zones == 0
+            assert sql"SELECT count(*) FROM records".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "zone files seed the database, and overwrite it only when asked" {
+    provide { TestHost, sql.sqlite.Memory } {
+        prepare_store()?
+        write_zone("example.com.zone", GOOD_ZONE)?
+        write_zone("bad.test.zone", "oops")?
+        assert seed_store("zones", false)? == SeedSummary { added: 1, broken: 1 }
+        provide { Zones.Database } { let _ = import_zone("mine 60 A 192.0.2.7", false)? }
+        assert seed_store("zones", false)? == SeedSummary { kept: 1, broken: 1 }
+        provide { Zones.Database } { assert stored_texts()?.len() == 5 }
+        assert seed_store("zones", true)? == SeedSummary { replaced: 1, broken: 1 }
+        provide { Zones.Database } { assert stored_texts()?.len() == 4 }
+        // A zone without a file stays.
+        std.sys.Fs.remove("zones/example.com.zone")?
+        assert seed_store("zones", true)? == SeedSummary { broken: 1 }
+        provide { Zones.Database } { assert stored_texts()?.len() == 4 }
+    }
+}
+
+test "rows spoiled by hand keep the last good zone" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let _ = sql"UPDATE records SET data = ${"nope"} WHERE type = ${"AAAA"}".exec()?
+            assert Zones.reload()? == CatalogSummary { zones: 1, records: 14, broken: 1 }
+            // Importing the zone afresh mends it.
+            let _ = import_zone(EVERY_TYPE.replace("192.0.2.9", "192.0.2.10"), true)?
+            assert Zones.reload()?.broken == 0
+        }
+    }
+}
+
+test "an import reports every bad line and reads no files" {
+    let origin = example()?
+    let faults = (try read_records("$$TTL 60\na A 1.2.3\nb MX ten x\nc A 192.0.2.1\n$$INCLUDE /etc/passwd", origin)).err()
+    let .Some(BadLines { faults }) = move faults else { fail std.NotFound {} }
+    assert faults.map({ f => f.at.clone() }) == ["line:2", "line:3", "line:5"]
+    assert faults[2].message == "$$INCLUDE works only in zone files"
+}
+
+test "single records are checked field by field" {
+    let origin = example()?
+    assert parse_record(origin, "www", 60, "mx", "10 mail")?.text() == "www.example.com. 60 MX 10 mail.example.com."
+    for (data, message) in [
+        ("192.0.2.1 x", "unexpected `x`"),
+        ("192.0.2.1\nevil A 192.0.2.2", "the data must be one line"),
+        ("", "missing IPv4 address"),
+    ] {
+        assert (try parse_record(origin, "www", 60, "A", data)).err() == .Some(Fault { message: message.clone() })
+    }
+    assert (try parse_record(origin, "a..b", 60, "A", "192.0.2.1")).err() == .Some(Fault { message: "bad name `a..b`: empty label" })
+    assert (try parse_record(origin, "www", 3_000_000_000, "A", "192.0.2.1")).err() == .Some(Fault { message: "TTL 3000000000 is over 2147483647" })
+}
+
+test "serials wrap round" {
+    assert is_newer_serial(2, 1) && !is_newer_serial(1, 1) && !is_newer_serial(1, 2)
+    assert is_newer_serial(5, 0xffff_fff0) && !is_newer_serial(0xffff_fff0, 5)
+}
+
+test "legal but likely mistakes are warned about" {
+    let origin = example()?
+    let zone = Zone.new("z", parse("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\n@ MX 10 mail\nmail CNAME ns\nother TXT x\n_a SRV 1 1 1 other\nfar MX 1 mail.example.net.")?)?
+    assert zone.warnings() == [
+        "example.com. NS points at ns.example.com., which does not exist",
+        "example.com. MX points at mail.example.com., which is an alias",
+        "_a.example.com. SRV points at other.example.com., which has no address",
+    ]
+    assert zone.origin == origin
+}
+
+priv fn only_added(edit: ZoneEdit) -> EditSummary needs { Zones } fails { NameError, EditError } { Zones.edit(example()?, edit, false)? }
+
+test "names with any byte in them read back the same" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let root = Name.root()
+    for _ in 0..500 {
+        let wire: Vec<u8> = []
+        for _ in 0..rng.below(3) + 1 {
+            let size = rng.below(6) + 1
+            wire.push(size.to_u8())
+            for _ in 0..size { wire.push(rng.below(256).to_u8()) }
+        }
+        wire.push(0)
+        let at: u64 = 0
+        let name = Name.read(wire, mut at)?
+        let record = Record { owner: name.clone(), ttl: 60, data: .Mx { preference: 1, exchange: name.clone() } }
+        assert parse_record(root, name.text(), 60, "MX", record.data.text())? == record
+        // And as a line of an exported zone.
+        assert read_records(record.text(), root)? == [record]
+    }
+}
+
+test "awkward names and rows in another spelling are stored and deleted for good" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let printer = parse_record(example()?, "_ipp._tcp", 60, "PTR", "Printer\\032\\(2\\)\\;x._ipp._tcp")?
+            let _ = only_added(.Change { remove: [], add: [printer.clone()] })?
+            let before = stored_texts()?
+            assert Zones.reload()?.broken == 0 && stored_texts()? == before
+
+            let zone_id = sql"SELECT id FROM zones".scalar<i64>()?
+            let _ = sql"INSERT INTO records(zone_id, owner, ttl, type, data) VALUES($zone_id, ${"Hand.example.com."}, 60, ${"AAAA"}, ${"2001:DB8:0::5"})".exec()?
+            assert Zones.reload()?.records == 16
+            let _ = only_added(.Change { remove: [line("hand 60 AAAA 2001:db8::5")?], add: [] })?
+            assert Zones.reload()?.records == 15 && stored_texts()?.len() == 15
+        }
+    }
+}
+
+test "a bad row spoils only its own zone, which can be deleted" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, Telemetry.Live, std.Log.Null } {
+        prepare_store()?
+        let other = Name.parse("example.net.", Name.root())?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let _ = Zones.edit(other, .Import { records: read_records("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns", other)?, replace: true }, false)?
+        }
+        for bad in ["-1", "x"] {
+            let _ = sql"UPDATE records SET ttl = $bad WHERE owner = ${"ns.example.com."}".exec()?
+            provide { Zones.Database } { assert Zones.reload()? == CatalogSummary { zones: 1, records: 2, broken: 1 } }
+        }
+        provide { Zones.Database } {
+            let _ = edit_zone(example()?, .Delete, false, "test")?
+            assert Zones.reload()? == CatalogSummary { zones: 1, records: 2, broken: 0 }
+        }
+    }
+}
+
+test "overwriting moves the serial forward, and only if something differs" {
+    provide { TestHost, sql.sqlite.Memory } {
+        prepare_store()?
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let _ = seed_store("zones", true)?
+        assert seed_store("zones", true)? == SeedSummary { kept: 1 }
+        provide { Zones.Database } { assert import_zone("mine 60 A 192.0.2.7", false)?.serial == 2 }
+        assert seed_store("zones", true)? == SeedSummary { replaced: 1 }
+        assert sql"SELECT count(*) FROM records WHERE type = ${"SOA"} AND data LIKE ${"% 3 %"}".scalar<i64>()? == 1
+        assert seed_store("zones", true)? == SeedSummary { kept: 1 }
+    }
+}
+
+priv fn address_set(owner: Name, count: u64) -> Vec<Record> {
+    [Record { owner: owner.clone(), ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(i.to_u32())) } for i in 0..count]
+}
+
+test "records that no reply can hold are refused" {
+    let origin = example()?
+    let long = parse_record(origin, "x", 60, "CAA", "0 issue \"${"a".repeat(70_000)}\"")?
+    assert (try check_sizes([long])).err() is .Some(_)
+    // 4000 addresses take 16 bytes each.
+    check_sizes(address_set(origin, 4000))?
+    assert (try check_sizes(address_set(origin, 4001))).err() is .Some(_)
+}
+
+test "rows added by hand survive edits made before they are loaded" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let zone_id = sql"SELECT id FROM zones".scalar<i64>()?
+            for owner in ["hand.example.com.", "same.example.com."] {
+                let _ = sql"INSERT INTO records(zone_id, owner, ttl, type, data) VALUES($zone_id, $owner, 60, ${"A"}, ${"192.0.2.7"})".exec()?
+            }
+            let _ = import_zone("same 90 A 192.0.2.7\nnew 60 A 192.0.2.8", false)?
+            let texts = { let _ = Zones.reload()?; stored_texts()? }
+            assert texts.len() == 17 && texts.contains("hand.example.com. 60 A 192.0.2.7") && texts.contains("same.example.com. 90 A 192.0.2.7")
+        }
+    }
+}
+
+test "zones load in pages, whatever is in a row or the spelling of a name" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, Telemetry.Live, std.Log.Null } {
+        prepare_store()?
+        let lines = ["h$i 60 A 192.0.2.1" for i in 0..PAGE_ROWS + 5]
+        let broken = Name.parse("broken.example.", Name.root())?
+        provide { Zones.Database } {
+            let _ = import_zone("${EVERY_TYPE}${std.text.join(lines, "\n")}", true)?
+            let _ = sql"INSERT INTO zones(name) VALUES(${"Broken.Example."})".exec()?
+            let zone_id = sql"SELECT id FROM zones WHERE name = ${"Broken.Example."}".scalar<i64>()?
+            let owner: Vec<u8> = [255, 65]
+            let _ = sql"INSERT INTO records(zone_id, owner, ttl, type, data) VALUES($zone_id, $owner, 60, ${"A"}, ${"192.0.2.7"})".exec()?
+            assert Zones.reload()? == CatalogSummary { zones: 1, records: PAGE_ROWS + 19, broken: 1 }
+            let _ = edit_zone(broken, .Delete, false, "test")?
+            assert Zones.reload()?.broken == 0
+        }
+    }
+}
