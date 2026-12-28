@@ -1,5 +1,5 @@
 /** Names for the parts of the generated page types. */
-import type { AccessPage, OverviewPage, QueriesPage, ZonePage, ZonesPage } from "../props";
+import type { AccessPage, FleetPage, OverviewPage, QueriesPage, ZonePage, ZonesPage } from "../props";
 
 export type Shell = OverviewPage["shell"];
 export type Traffic = OverviewPage["traffic"];
@@ -12,3 +12,4 @@ export type Signing = NonNullable<ZonePage["signing"]>;
 export type Query = QueriesPage["queries"][number];
 export type Key = AccessPage["keys"][number];
 export type Host = AccessPage["hosts"][number];
+export type Node = FleetPage["nodes"][number];

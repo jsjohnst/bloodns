@@ -1,0 +1,232 @@
+namespace bloodns
+
+priv fn fleet_zone(serial: u32, more: str) -> Zone fails { ZoneError, BadLines } {
+    Zone.new("test", read_records("@ 300 SOA ns1 h $serial 2h 30m 2w 5m\n@ 300 NS ns1\nns1 300 A 192.0.2.1\n$more", Name.parse("example.com.", Name.root()) ?? Name.root())?)?
+}
+
+test "a change turns the zone of a node into that of the manager" {
+    let old = fleet_zone(1, "a 60 A 192.0.2.10\nb 60 TXT \"one two\" \"three\"\nc 60 A 192.0.2.12\n")?
+    let new = fleet_zone(2, "a 90 A 192.0.2.10\nb 60 TXT \"one two\" \"three\"\nd 60 CNAME a\n")?
+    let digest = zone_digest(new)
+    let parts = zone_parts(new, .Some(old.clone()), digest)
+    assert parts.len() == 1 && !parts[0].whole && !parts[0].add.contains("one two")
+    assert zone_digest(join_parts(parts, .Some(old.clone()))?) == digest
+    assert zone_digest(join_parts(zone_parts(new, .None, digest), .None)?) == digest
+    // Another zone than the manager took it for.
+    assert (try join_parts(parts, .Some(new.clone()))) is .Err(_)
+    assert (try join_parts(parts, .None)) is .Err(_)
+    assert (try join_parts(zone_parts(new, .None, zone_digest(old)), .None)) is .Err(_)
+}
+
+test "the order of the records does not matter to the digest, and the key does" {
+    let one = fleet_zone(1, "a 60 A 192.0.2.10\na 60 A 192.0.2.11\n")?
+    let two = fleet_zone(1, "a 60 A 192.0.2.11\na 60 A 192.0.2.10\n")?
+    assert zone_digest(one) == zone_digest(two)
+    let secret: [u8; 32] = [7; 32]
+    let key = SigningKey.from_secret(secret) ?? return
+    let signed = one.signed_with(.Some(KeyInUse { key, period: 5 }))?
+    let digest = zone_digest(signed)
+    assert digest != zone_digest(one)
+    let there = join_parts(zone_parts(signed, .Some(one.clone()), digest), .Some(one.clone()))?
+    assert there.signing is .Some(_) && zone_digest(there) == digest
+    assert zone_digest(join_parts(zone_parts(one, .Some(signed.clone()), zone_digest(one)), .Some(signed.clone()))?) == zone_digest(one)
+}
+
+test "a big zone comes in parts" {
+    let lines = ""
+    for i in 0..40_000u64 { lines.push("host-$i 60 A 192.0.${i / 256 % 256}.${i % 256}\n") }
+    let big = fleet_zone(1, lines)?
+    let parts = zone_parts(big, .None, zone_digest(big))
+    assert parts.len() > 1 && parts[parts.len() - 1].is_last && !parts[0].is_last
+    assert join_parts(parts, .None)?.record_count == big.record_count
+}
+
+test "a node waits, serves, keeps what it has and lets it expire" {
+    provide { std.sys.Clock.Test, Replica.Live, Zones.Joined } {
+        let name = Name.parse("www.example.com.", Name.root())?
+        let waiting = Zones.current()
+        assert waiting.with { c => c.is_unavailable(name, .A) }
+        Shared.release(move waiting)
+        assert !Replica.status().is_ready
+        let zone = fleet_zone(1, "")?
+        let digest = zone_digest(zone)
+        Replica.heard()
+        let result = Replica.apply(zone_parts(zone, .None, digest), SyncDone { generation: 4, drop: [], broken: [] })?
+        assert result == SyncResult { generation: 4, faults: [] }
+        assert Replica.status().is_ready && Replica.held() == [HeldZone { origin: "example.com.", digest: digest.clone() }]
+        // One that is damaged is not taken over, and the rest is served on.
+        let bad = zone_parts(fleet_zone(2, "")?, .None, digest)
+        assert Replica.apply(bad, SyncDone { generation: 5, drop: [], broken: [] })?.faults.len() == 1
+        assert Replica.held().len() == 1 && Replica.expire().is_empty()
+        Replica.lost()
+        // The SOA record says two weeks.
+        std.sys.Clock.sleep(std.time.seconds(1_209_602))
+        assert Replica.expire() == ["example.com."]
+        let expired = Zones.current()
+        assert expired.with { c => c.is_unavailable(name, .A) && !c.is_unavailable(Name.parse("example.org.", Name.root()) ?? Name.root(), .A) }
+        Shared.release(move expired)
+        assert !Replica.status().is_ready && Replica.held().is_empty()
+    }
+}
+
+test "a manager knows its nodes" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Fleet.Stored } {
+            let key = Fleet.add("ns1")?
+            assert JoinKey.parse(key.text()) is .Some(_) && JoinKey.parse("ns1:AAAA") is .None && JoinKey.parse("Ns 1:${key.text()}") is .None
+            for name in ["ns1", "bad name"] {
+                let again: Option<JoinKey> = try Fleet.add(name)
+                assert again is .None
+            }
+            assert Fleet.list(1)[0].state == "waiting"
+            let hello = NodeHello { version: "1", started_at_ms: 5, zones: [] }
+            let first = Fleet.joined(key, "192.0.2.1", hello)?
+            Fleet.applied(first, SyncResult { generation: 1, faults: [] }, .Some(12))
+            assert Fleet.list(1)[0].state == "synced" && Fleet.list(2)[0].state == "syncing" && Fleet.list(1)[0].delay_ms == 12
+            // The later connection counts, and the end of the earlier one changes nothing.
+            assert Fleet.is_new_call(key, "aa") && !Fleet.is_new_call(key, "aa") && Fleet.is_new_call(key, "bb")
+            let second = Fleet.joined(key, "192.0.2.1", hello)?
+            assert !Fleet.is_current(first) && Fleet.is_current(second)
+            assert !Fleet.left(first) && Fleet.list(0)[0].state == "synced"
+            assert Fleet.left(second) && Fleet.list(0)[0].state == "offline"
+            // Two machines with one key.
+            for start in 6..9i64 { let _ = Fleet.joined(key, "192.0.2.2", NodeHello { version: "1", started_at_ms: start, zones: [] })? }
+            assert Fleet.list(0)[0].faults.len() == 1
+            let fourth: Option<NodeSession> = try Fleet.joined(key, "192.0.2.2", hello)
+            assert fourth is .None
+            Fleet.remove("ns1")?
+            assert Fleet.find("ns1") is .None && !Fleet.is_current(second)
+            // The old key is not that of a later node with the name.
+            let _ = Fleet.add("ns1")?
+            let old: Option<NodeSession> = try Fleet.joined(key, "192.0.2.1", hello)
+            assert old is .None
+        }
+    }
+}
+
+test "a report that makes no sense is refused" {
+    let most = 0xffff_ffff_ffff_ffffu64
+    let good = NodeReport {
+        now_ms: 5, generation: 1, summary: CatalogSummary { zones: 1, records: 1, broken: 0 }, totals: Totals.zero(), signatures: SignatureStats { reused: 0, made: 0, held: 0, limit: 0 },
+        minutes: [TrafficPoint { at_ms: 60_000, queries: 1, not_found: 0, errors: 0, limited: 0 }], queries: [],
+    }
+    assert good.makes_sense()
+    let bad = good.clone()
+    bad.totals.udp = most
+    assert !bad.makes_sense()
+    bad = good.clone()
+    bad.now_ms = -1
+    assert !bad.makes_sense()
+    bad = good.clone()
+    bad.minutes[0].queries = most
+    assert !bad.makes_sense()
+    bad = good.clone()
+    bad.minutes.push(good.minutes[0])
+    assert !bad.makes_sense()
+    bad = good.clone()
+    bad.totals.codes = [CodeCount { code: "NOERROR", count: most }]
+    assert !bad.makes_sense()
+}
+
+test "a zone that is missing is not answered from the one above it" {
+    provide { std.sys.Clock.Test, Replica.Live } {
+        let root = Name.root()
+        let above = fleet_zone(1, "")?
+        let below = Zone.new("test", read_records("@ 300 SOA ns1.example.com. h 1 2h 30m 2w 5m\n@ 300 NS ns1.example.com.\nwww 300 A 192.0.2.7\n", Name.parse("sub.example.com.", root)?)?)?
+        // The digest is wrong, so it cannot be taken over.
+        let parts = zone_parts(above, .None, zone_digest(above))
+        for p in zone_parts(below, .None, zone_digest(above)) { parts.push(p.clone()) }
+        Replica.heard()
+        assert Replica.apply(parts, SyncDone { generation: 1, drop: [], broken: [] })?.faults.len() == 1
+        // It is still told of after another change, and to the manager when the node calls again.
+        assert Replica.apply([], SyncDone { generation: 2, drop: [], broken: [] })?.faults[0].origin == "sub.example.com."
+        assert Replica.held().any({ z => z.origin == "sub.example.com." && z.digest.is_empty() })
+        let (www, sub, other) = (Name.parse("www.sub.example.com.", root)?, Name.parse("sub.example.com.", root)?, Name.parse("ns1.example.com.", root)?)
+        let catalog = Replica.current()
+        assert catalog.with { c => c.is_unavailable(www, .A) && c.is_unavailable(sub, .A) && !c.is_unavailable(sub, .Ds) && !c.is_unavailable(other, .A) }
+        Shared.release(move catalog)
+        assert Replica.apply(zone_parts(below, .None, zone_digest(below)), SyncDone { generation: 3, drop: [], broken: [] })?.faults.is_empty()
+        // One that does not load at the manager is missing here too, unless there is a copy.
+        let broken = SyncDone { generation: 4, drop: [], broken: ["sub.example.com.", "example.org."] }
+        assert Replica.apply([], broken)?.faults.map({ f => f.origin.clone() }) == ["example.org."]
+        let org = Replica.current()
+        assert org.with { c => c.is_unavailable(Name.parse("www.example.org.", root) ?? root, .A) }
+        Shared.release(move org)
+        assert Replica.apply([], SyncDone { generation: 5, drop: [], broken: [] })?.faults.is_empty()
+        let mended = Replica.current()
+        assert mended.with { c => !c.is_unavailable(www, .A) }
+        Shared.release(move mended)
+    }
+}
+
+test "the place of the manager is a name or an address with a port" {
+    for text in ["manager.example.net:8055", "192.0.2.1:8055", "[2001:db8::1]:8055"] {
+        let place = ManagerPlace.parse(text) ?? return
+        assert place.text() == text
+    }
+    for text in ["manager", "manager:0", "manager:x", ":8055", "http://manager:8055"] { assert ManagerPlace.parse(text) is .None }
+}
+
+priv fn send_lengths(socket: std.os.Fd, key: JoinKey, lengths: Vec<u64>) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Fault } {
+    let link = call_manager(socket, key)?
+    for n in lengths { send_message(socket, mut link.send, SAYS_ZONE, Vec.filled(n, 7u8))? }
+}
+
+/// The messages of these lengths that a node with `key` gets through to a manager that knows `ns1`.
+priv fn lengths_received(key: JoinKey, manager_key: JoinKey, lengths: Vec<u64>) -> Vec<u64> needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let caller = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move caller)
+    let answerer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move answerer)
+    scope {
+        let node = fork {
+            let _: Option<()> = try { with_timeout(std.time.seconds(2)) { send_lengths(caller, key, lengths)? } }
+        }
+        let out: Vec<u64> = []
+        try {
+            let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+            loop {
+                let left = greeting_left(bytes.view_of())?
+                if left == 0 { break }
+                read_exactly(answerer, mut bytes, bytes.len() + left) catch { _ => fail Fault { message: "no greeting" } }
+            }
+            let greeting = Greeting.read(bytes.view_of())?
+            if greeting.name == manager_key.name {
+                let link = answer_node(answerer, manager_key, greeting)?
+                for _ in lengths {
+                    let (kind, body) = read_message(answerer, mut link.receive)?
+                    if kind == SAYS_ZONE { out.push(body.len()) }
+                }
+            }
+        } catch { Fault { .. } => out = [] }
+        node.join_ok()
+        out
+    }
+}
+
+test "messages of any length come through to whoever has the key" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let (secret, other): ([u8; 32], [u8; 32]) = ([3; 32], [4; 32])
+        let lengths: Vec<u64> = [0, 1, 65_517, 65_518, 65_519, 1_000_000]
+        assert lengths_received(JoinKey.new("ns1", secret), JoinKey.new("ns1", secret), lengths)? == lengths
+        assert lengths_received(JoinKey.new("ns1", other), JoinKey.new("ns1", secret), lengths)?.is_empty()
+    }
+}
+
+test "a full cache of signatures keeps those in use" {
+    // All of these digests go to the same shelf, which has room for 8.
+    provide { Signatures.Cached(8 * SHELVES) } {
+        let key = SigningKey.from_secret([7; 32]) ?? return
+        for i in 0..40u64 {
+            let digest: [u8; 32] = [0; 32]
+            digest[1] = i.to_u8() + 1
+            let _ = Signatures.sign(key, digest)
+            assert Signatures.sign(key, [0; 32]) == key.sign([0; 32])
+        }
+        let stats = Signatures.stats()
+        assert stats.made == 41 && stats.reused == 39 && stats.held <= 8
+    }
+}

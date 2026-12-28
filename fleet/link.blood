@@ -1,0 +1,202 @@
+/// The connection between the manager of a fleet and one of its nodes. The node calls, says its name in the clear, and
+/// both prove that they know its key. All that follows is encrypted: messages of a kind and a body, cut into frames.
+namespace bloodns
+
+/// What a node says first. The last byte is the version of all that follows.
+priv const LINK_GREETING: str = "bloodns fleet 1"
+/// Each frame follows its length in two bytes.
+priv const MAX_FRAME_BYTES: u64 = 65_535
+/// A frame also holds a byte that says whether it is the last of its message, and the seal.
+priv const FRAME_ROOM: u64 = MAX_FRAME_BYTES - 1 - NOISE_TAG_BYTES
+/// How a node opens the handshake: a key of 32 bytes and a seal.
+priv const FIRST_FRAME_BYTES: u64 = 32 + NOISE_TAG_BYTES
+/// A longer message is a mistake, and must not use up the memory.
+priv const MAX_LINK_MESSAGE: u64 = 64_000_000
+/// The longest that a node has to say once it is connected: a week of counts.
+priv const MAX_NODE_MESSAGE: u64 = 4_000_000
+
+/// What lets one node join: its name, and a secret that only it and the manager know.
+pub struct JoinKey {
+    pub name: str,
+    priv secret: [u8; 32],
+}
+
+pub fn JoinKey.new(name: str, secret: [u8; 32]) -> JoinKey { JoinKey { name: name.clone(), secret } }
+
+pub fn JoinKey.text(k: JoinKey) -> str { "${k.name}:${std.enc.base64_str(k.secret, .Standard)}" }
+
+pub fn JoinKey.parse(text: str) -> Option<JoinKey> {
+    let split: Option<std.text.Pair> = try std.text.split_once(std.text.trim(text), ":")
+    let .Some(p) = split else { return .None }
+    let secret = std.enc.base64_decode_vec(std.bytes.of_str(p.after), .Standard) ?? return .None
+    if !is_node_name(p.before) || secret.len() != 32 { return .None }
+    .Some(JoinKey { name: p.before.clone(), secret: to_array32(secret) })
+}
+
+/// Whether they are the same, and not only for the same name.
+pub fn JoinKey.is_same(a: JoinKey, b: JoinKey) -> bool { a.name == b.name && a.secret == b.secret }
+
+/// Whether it can name a node: letters, digits, dots and hyphens, as in a host name.
+pub fn is_node_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.is_empty() || bytes.len() > 63 { return false }
+    for b in bytes { if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '.') { return false } }
+    true
+}
+
+/// The ciphers of an open connection.
+pub struct FleetLink {
+    pub send: NoiseCipher,
+    pub receive: NoiseCipher,
+}
+
+/// Opens the connection as a node.
+pub fn call_manager(socket: std.os.Fd, key: JoinKey) -> FleetLink needs { std.sys.Net, std.sys.Random } fails { Fault } {
+    let greeting = greeting_of(key.name)
+    let secret = link_secret()?
+    let (hello, first) = NoiseHello.start(key.secret, greeting, secret, []) catch { NoiseFault { .. } => fail Fault { message: "cannot begin a handshake" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(greeting)
+    push_frame(mut out, first)
+    send_all(socket, out)?
+    let answer = read_frame(socket) catch { Fault { .. } => fail Fault { message: "the manager hung up; check that it knows this key, and that both run the same version" } }
+    let (send, receive, _) = hello.finish(answer) catch { NoiseFault { .. } => fail Fault { message: "whoever answers there does not know this key" } }
+    FleetLink { send, receive }
+}
+
+/// Who is calling, and the first frame of the handshake. It is not proven until [[answer_node]] is done and a message
+/// has come.
+pub struct Greeting {
+    pub name: str,
+    priv first: Vec<u8>,
+}
+
+/// How many bytes are still missing from the greeting that starts with `bytes`. Fails as soon as it cannot be one.
+pub fn greeting_left(bytes: [u8]) -> u64 fails { Fault } {
+    let fixed = LINK_GREETING.len()
+    let start = std.num.min(bytes.len(), fixed)
+    if !bytes[..start].eq(std.bytes.of_str(LINK_GREETING).view_of()[..start]) { fail Fault { message: "not a node, or one of another version" } }
+    if bytes.len() <= fixed { return fixed + 1 - bytes.len() }
+    let name_bytes = bytes[fixed].to_u64()
+    if name_bytes == 0 || name_bytes > 63 { fail Fault { message: "no node can have that name" } }
+    let whole = fixed + 1 + name_bytes + 2 + FIRST_FRAME_BYTES
+    whole - std.num.min(bytes.len(), whole)
+}
+
+/// Reads a greeting of which nothing is missing.
+pub fn Greeting.read(bytes: [u8]) -> Greeting fails { Fault } {
+    let start = LINK_GREETING.len() + 1
+    let end = bytes.len() - FIRST_FRAME_BYTES - 2
+    let name = std.text.from_utf8(bytes[start..end].to_vec()) ?? fail Fault { message: "the name of the node is not text" }
+    if !is_node_name(name) { fail Fault { message: "no node can have that name" } }
+    if (bytes[end].to_u64() << 8) | bytes[end + 1].to_u64() != FIRST_FRAME_BYTES { fail Fault { message: "not a node, or one of another version" } }
+    Greeting { name, first: bytes[end + 2..].to_vec() }
+}
+
+/// The key that the caller made for this call alone. Whoever comes with it again has only recorded the call.
+pub fn Greeting.once(g: Greeting) -> str { std.enc.hex_str(g.first.view_of()[..32]) }
+
+/// Opens the connection to the node that `key` is for, as the manager.
+pub fn answer_node(socket: std.os.Fd, key: JoinKey, greeting: Greeting) -> FleetLink needs { std.sys.Net, std.sys.Random } fails { Fault } {
+    let secret = link_secret()?
+    let answer = answer_noise(key.secret, greeting_of(key.name), secret, greeting.first, []) catch { NoiseFault { .. } => fail Fault { message: "it has a wrong key" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    push_frame(mut out, answer.message)
+    send_all(socket, out)?
+    FleetLink { send: answer.send, receive: answer.receive }
+}
+
+priv fn greeting_of(name: str) -> Vec<u8> {
+    let out = std.bytes.of_str(LINK_GREETING)
+    out.push(name.len().to_u8())
+    for b in std.bytes.of_str(name) { out.push(b) }
+    out
+}
+
+priv fn link_secret() -> [u8; 32] needs { std.sys.Random } fails { Fault } {
+    to_array32(std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Fault { message: "the system gives no random bytes" } })
+}
+
+/// Sends a message of any length up to [[MAX_LINK_MESSAGE]]. Fails if the other side stops taking it.
+pub fn send_message(socket: std.os.Fd, mut cipher: NoiseCipher, kind: u8, body: [u8]) needs { std.sys.Net, std.tasks.Tasks } fails { Fault } {
+    let whole: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 1)
+    whole.push_byte(kind)
+    whole.push_bytes(body)
+    let at: u64 = 0
+    while at < whole.len() {
+        let end = std.num.min(at + FRAME_ROOM, whole.len())
+        let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - at + 1)
+        plain.push_byte(if end == whole.len() { 1 } else { 0 })
+        plain.push_bytes(whole.view_of()[at..end])
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + 32)
+        push_frame(mut out, cipher.seal(plain) catch { NoiseFault { .. } => fail Fault { message: "cannot seal a message" } })
+        with_timeout(std.time.seconds(SILENCE_SECONDS)) { send_all(socket, out)? } catch {
+            std.tasks.Timeout { .. } => fail Fault { message: "it takes no more messages" },
+            _ => ?,
+        }
+        at = end
+    }
+}
+
+/// Reads a message: its kind and its body. Fails if nothing comes for a while, but a long message may take its time.
+pub fn read_message(socket: std.os.Fd, mut cipher: NoiseCipher) -> (u8, Vec<u8>) needs { std.sys.Net, std.tasks.Tasks } fails { Fault } {
+    let whole = MessageInParts.none(MAX_LINK_MESSAGE)
+    loop {
+        let frame = with_timeout(std.time.seconds(SILENCE_SECONDS)) { read_frame(socket)? } catch {
+            std.tasks.Timeout { .. } => fail Fault { message: "it went silent" },
+            _ => ?,
+        }
+        if whole.add(mut cipher, frame)? is .Some(message) { return message }
+    }
+}
+
+/// The same from a node, and without a time limit, for whoever has another way to notice that nothing comes: `heard_ms` tells when
+/// something last did.
+pub fn read_message_noting(socket: std.os.Fd, mut cipher: NoiseCipher, heard_ms: std.sync.Atomic<i64>) -> (u8, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Fault } {
+    let whole = MessageInParts.none(MAX_NODE_MESSAGE)
+    loop {
+        let frame = read_frame(socket)?
+        heard_ms.store(steady_ms(), .Relaxed)
+        if whole.add(mut cipher, frame)? is .Some(message) { return message }
+    }
+}
+
+priv struct MessageInParts {
+    bytes: std.bytes.Bytes,
+    limit: u64,
+}
+
+priv fn MessageInParts.none(limit: u64) -> MessageInParts { MessageInParts { bytes: std.bytes.Bytes.new(), limit } }
+
+/// Adds what a frame holds: the message, if it was the last.
+priv fn MessageInParts.add(mut m: MessageInParts, mut cipher: NoiseCipher, frame: [u8]) -> Option<(u8, Vec<u8>)> fails { Fault } {
+    let plain = cipher.open(frame) catch { NoiseFault { .. } => fail Fault { message: "a message was damaged on the way" } }
+    if plain.is_empty() || m.bytes.len() + plain.len() > m.limit { fail Fault { message: "a message makes no sense" } }
+    m.bytes.push_bytes(plain.view_of()[1..])
+    if plain[0] != 1 { return .None }
+    if m.bytes.is_empty() { fail Fault { message: "a message makes no sense" } }
+    .Some((m.bytes.byte(0), m.bytes.view_of()[1..].to_vec()))
+}
+
+priv fn push_frame(mut out: std.bytes.Bytes, frame: [u8]) {
+    out.push_u16_be(frame.len().to_u16())
+    out.push_bytes(frame)
+}
+
+priv fn read_frame(socket: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { Fault } {
+    let head = read_bytes(socket, 2)?
+    read_bytes(socket, (head[0].to_u64() << 8) | head[1].to_u64())?
+}
+
+priv fn read_bytes(socket: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net } fails { Fault } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    read_exactly(socket, mut out, count) catch {
+        Hangup.Closed | Hangup.Ignored => fail Fault { message: "the other side hung up" },
+        std.sys.IoError { kind, .. } => fail Fault { message: "the connection broke: $kind" },
+    }
+    out.into_vec()
+}
+
+priv fn send_all(socket: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { Fault } {
+    std.sys.Net.send(socket, bytes) catch { std.sys.IoError { kind, .. } => fail Fault { message: "the connection broke: $kind" } }
+}

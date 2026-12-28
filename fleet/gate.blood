@@ -1,0 +1,187 @@
+/// The door of the fleet port. Anyone can knock there, so whoever has not yet said the first words of the handshake
+/// waits here, where that costs little, and not at one of the workers, which are for nodes.
+namespace bloodns
+
+/// Callers that may wait at once. One more takes the place of another. Each is an open file, of which a process may
+/// have only 256 on some systems.
+priv const MAX_CALLERS: u64 = 64
+priv const ACCEPT_PAUSE_MS: i64 = 100
+/// A node sends its first words along with the call.
+priv const CALLER_MS: i64 = 3000
+priv const GATE_WAIT_NS: u64 = 250_000_000
+/// Between two lines in the log about callers that were refused.
+priv const STRANGER_LOG_MS: i64 = 10_000
+priv const LISTENER_TOKEN: u64 = 0
+
+/// Someone who has connected.
+priv linear struct Knock {
+    socket: std.os.Fd,
+    number: u64,
+    from: str,
+    at_ms: i64,
+    bytes: std.bytes.Bytes,
+}
+
+/// Someone who has said all of the first words, true or not.
+pub linear struct Guest {
+    pub socket: std.os.Fd,
+    pub from: str,
+    pub greeting: Greeting,
+}
+
+/// Keeps strangers from filling the log.
+pub struct Strangers {
+    priv logged_ms: i64,
+    priv skipped: u64,
+}
+
+pub fn Strangers.none() -> Strangers { Strangers { logged_ms: -STRANGER_LOG_MS, skipped: 0 } }
+
+pub fn log_stranger(strangers: Mutex<Strangers>, from: str, reason: str) needs { std.Log, std.sys.Clock } {
+    let now_ms = steady_ms()
+    let skipped: Option<u64> = strangers.with { mut r =>
+        if now_ms - r.logged_ms < STRANGER_LOG_MS {
+            r.skipped += 1
+            return .None
+        }
+        let count = r.skipped
+        r = Strangers { logged_ms: now_ms, skipped: 0 }
+        .Some(count)
+    }
+    if skipped is .Some(count) { std.Log.warn("a connection to the fleet port was refused", [.Str("from", from), .Str("reason", reason), .Uint("others_not_logged", count)]) }
+}
+
+/// Lets callers in from `listener` to `guests`, until `stop` is cancelled.
+pub fn keep_gate(listener: std.os.Fd, guests: std.sync.Channel<Guest>, strangers: Mutex<Strangers>, stop: std.tasks.CancelToken)
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+{
+    while !stop.is_cancelled() {
+        try { watch_gate(listener, guests, strangers, stop)? } catch { e => report_socket_error("fleet", e, stop) }
+    }
+}
+
+priv fn watch_gate(listener: std.os.Fd, guests: std.sync.Channel<Guest>, strangers: Mutex<Strangers>, stop: std.tasks.CancelToken)
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    let callers: Vec<Knock> = Vec.new_linear<Knock>()
+    defer callers.drain_with({ move c => hang_up(move c) })
+    let events: Vec<std.sys.PollEvent> = []
+    let last: u64 = LISTENER_TOKEN
+    while !stop.is_cancelled() {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(GATE_WAIT_NS))?
+        let now_ms = steady_ms()
+        for event in events {
+            if event.token.raw == LISTENER_TOKEN {
+                let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+                let socket = match move accepted {
+                    .Ok(made) => move made,
+                    .Err(e) => {
+                        if e.kind is .WouldBlock { continue }
+                        // Mostly too many open files.
+                        log_stranger(strangers, "unknown", "cannot accept: ${e.kind}")
+                        if !callers.is_empty_linear() { dismiss(mut callers, most_pushy(callers)) }
+                        std.tasks.sleep(std.time.millis(ACCEPT_PAUSE_MS)) ?? ()
+                        continue
+                    },
+                }
+                if callers.len() >= MAX_CALLERS {
+                    let i = most_pushy(callers)
+                    log_stranger(strangers, callers.view_of()[i].from, "too many callers wait to say who they are")
+                    dismiss(mut callers, i)
+                }
+                last += 1
+                let from = if peer_of(socket) is .Some(ip) { ip.text() } else { "unknown" }
+                let registered: Option<()> = try std.sys.Poll.register_fd(mut poller, socket.borrow(), std.sys.Token { raw: last }, std.sys.Interest.of(.Readable))
+                if registered is .None {
+                    std.sys.Net.close_quiet(move socket)
+                    continue
+                }
+                callers.push_linear(Knock { socket: move socket, number: last, from, at_ms: now_ms, bytes: std.bytes.Bytes.new() })
+                continue
+            }
+            // One wait can tell of the same caller twice.
+            let i = callers.find_index({ c => c.number == event.token.raw }) ?? continue
+            let state: Result<bool, Fault> = try listen_to(mut callers[i])
+            match state {
+                .Ok(false) => {},
+                .Ok(true) => {
+                    let .Some(c) = callers.try_remove(i) else { continue }
+                    let Knock { socket, from, bytes, .. } = move c
+                    std.sys.Poll.deregister_fd(mut poller, socket.borrow()) ?? ()
+                    admit(move socket, from, bytes, guests, strangers)
+                },
+                .Err(Fault { message }) => {
+                    log_stranger(strangers, callers.view_of()[i].from, message)
+                    dismiss(mut callers, i)
+                },
+            }
+        }
+        while !callers.is_empty_linear() && now_ms - callers.view_of()[0].at_ms > CALLER_MS {
+            log_stranger(strangers, callers.view_of()[0].from, "it took too long to say who it is")
+            dismiss(mut callers, 0)
+        }
+    }
+}
+
+/// Reads what `c` has sent: whether that is all of a greeting.
+priv fn listen_to(mut c: Knock) -> bool needs { std.sys.Net } fails { Fault } {
+    let left = greeting_left(c.bytes.view_of())?
+    let count = std.sys.Net.recv_upto(c.socket, mut c.bytes, left) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock { return false }
+            fail Fault { message: "the connection broke: $kind" }
+        },
+    }
+    if count == 0 { fail Fault { message: "it hung up" } }
+    greeting_left(c.bytes.view_of())? == 0
+}
+
+priv fn admit(move socket: std.os.Fd, from: str, bytes: std.bytes.Bytes, guests: std.sync.Channel<Guest>, strangers: Mutex<Strangers>) needs { std.Log, std.sys.Net, std.sys.Clock } {
+    let greeting: Result<Greeting, Fault> = try {
+        std.sys.Net.set_nonblocking(socket, false) catch { _ => fail Fault { message: "the connection broke" } }
+        Greeting.read(bytes.view_of())?
+    }
+    match greeting {
+        .Ok(g) => match guests.try_send(Guest { socket: move socket, from: from.clone(), greeting: g.clone() }) {
+            .Ok(_) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                log_stranger(strangers, from, "all workers are busy")
+                let Guest { socket: unused, .. } = move item
+                std.sys.Net.close_quiet(move unused)
+            },
+        },
+        .Err(Fault { message }) => {
+            log_stranger(strangers, from, message)
+            std.sys.Net.close_quiet(move socket)
+        },
+    }
+}
+
+/// Whom to send away when all places are taken: the oldest of the address that has the most, so that one address
+/// cannot keep the others out.
+priv fn most_pushy(callers: Vec<Knock>) -> u64 {
+    let counts: Map<str, u64> = Map.new()
+    for c in callers.view_of() { counts.insert(c.from.clone(), (counts.get_cloned(c.from) ?? 0) + 1) }
+    let (most, out): (u64, u64) = (0, 0)
+    for i in 0..callers.len() {
+        let count = counts.get_cloned(callers.view_of()[i].from) ?? 0
+        if count > most {
+            most = count
+            out = i
+        }
+    }
+    out
+}
+
+/// A closed socket leaves the poller by itself.
+priv fn dismiss(mut callers: Vec<Knock>, i: u64) needs { std.sys.Net } { if callers.try_remove(i) is .Some(c) { hang_up(move c) } }
+
+priv fn hang_up(move c: Knock) needs { std.sys.Net } {
+    let Knock { socket, .. } = move c
+    std.sys.Net.close_quiet(move socket)
+}

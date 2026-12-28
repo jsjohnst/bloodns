@@ -103,6 +103,11 @@ pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
             up: "CREATE TABLE zone_keys(id INTEGER PRIMARY KEY, zone TEXT NOT NULL UNIQUE, secret TEXT NOT NULL, period INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)",
         },
         sql.Migration { version: 12, name: "backup seal", up: "CREATE TABLE backup_seal(id INTEGER PRIMARY KEY CHECK(id = 1), seal TEXT NOT NULL)" },
+        sql.Migration {
+            version: 13,
+            name: "fleet nodes",
+            up: "CREATE TABLE fleet_nodes(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, secret TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+        },
     ])?
 }
 
@@ -366,37 +371,39 @@ pub fn seed_store(dir: str, overwrite: bool) -> SeedSummary
 
 /// Zones from the database, which can be edited. With `reverse`, PTR records follow the addresses.
 pub layer Zones.Database(reverse: bool): Zones needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let active: Mutex<Shared<Catalog>> = open_store()?
-    defer close_catalog(move active)
+    let active: Mutex<ActiveCatalog> = open_store()?
+    defer close_active(move active)
     /// Held for a whole edit or reload, so each one starts from the result of the last.
     let writing: Mutex<()> = Mutex.new(())
 
-    fn current() -> Shared<Catalog> { active.with { held => held.share() } }
+    fn current() -> Shared<Catalog> { share_active(active) }
+
+    fn wait_change(seen: u64, limit_ms: u64) -> u64 { wait_active(active, seen, limit_ms) }
 
     fn reload() -> CatalogSummary fails { StoreError } {
         writing.with { _ =>
-            let old = active.with { held => held.share() }
+            let old = share_active(active)
             defer Shared.release(move old)
             let next = old.with { previous => try load_store(previous) } catch {
                 e => fail StoreError { message: "cannot read the database: $e" },
             }
-            swap_catalog(active, move next)
+            swap_active(active, move next)
         }
     }
 
     fn edit(origin: Name, edit: ZoneEdit, dry_run: bool, by: str) -> EditSummary fails { EditError } {
         if dry_run {
             // Nothing is written, so do not hold up those who write.
-            let held = active.with { held => held.share() }
+            let held = share_active(active)
             defer Shared.release(move held)
             let (summary, _) = held.with { catalog => try edit_with_reverse(catalog, origin, edit, reverse, true, by) }?
             return summary
         }
         writing.with { _ =>
-            let held = active.with { held => held.share() }
+            let held = share_active(active)
             defer Shared.release(move held)
             let (summary, next) = held.with { catalog => try edit_with_reverse(catalog, origin, edit, reverse, false, by) }?
-            if next is .Some(changed) { let _ = swap_catalog(active, move changed) }
+            if next is .Some(changed) { let _ = swap_active(active, move changed) }
             summary
         }
     }
@@ -415,9 +422,7 @@ pub layer Zones.Database(reverse: bool): Zones needs { sql.Db, std.sys.Clock } f
     }
 }
 
-priv fn open_store() -> Mutex<Shared<Catalog>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    Mutex.new(Shared.new(load_store(Catalog.empty())?))
-}
+priv fn open_store() -> Mutex<ActiveCatalog> needs { sql.Db, std.sys.Clock } fails { sql.Error } { open_active(load_store(Catalog.empty())?) }
 
 /// Fails unless `change` is the last one to its zone: it may have been dropped and made again since.
 priv fn check_newest(change: Change, origin: Name) needs { sql.Db } fails { EditError } {

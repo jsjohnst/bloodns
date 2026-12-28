@@ -91,7 +91,7 @@ test "the admin interface asks who is calling" {
         let (reader, reader_line) = new_token("prometheus", true)?
         std.sys.write_text("login", "$user\n$writer_line\n$reader_line\n")?
         provide { AdminAccess.File("login") } {
-            provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+            provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Fleet.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
                 for path in ["/api/status", "/api/zone?origin=example.com.", "/api/queries", "/api/export?origin=example.com.", "/metrics", "//api/status", "/api/session/"] {
                     assert http.call(.Get, path).status == 401
                 }

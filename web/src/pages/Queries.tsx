@@ -13,8 +13,9 @@ export default function Queries(props: QueriesPage) {
   const shown = createMemo(() => {
     const want = filter().toLowerCase();
     const all = isPaused() ? held() : data.queries;
-    return want ? all.filter(q => [q.name, q.record_type, q.code, q.client ?? "", q.transport].join(" ").toLowerCase().includes(want)) : all;
+    return want ? all.filter(q => [q.name, q.record_type, q.code, q.client ?? "", q.transport, q.node].join(" ").toLowerCase().includes(want)) : all;
   });
+  const hasNodes = () => data.shell.mode === "fleet";
   const pause = (on: boolean) => { setHeld(JSON.parse(JSON.stringify(data.queries))); setPaused(on); };
   const lookUp = (event: SubmitEvent) => {
     event.preventDefault();
@@ -55,11 +56,11 @@ export default function Queries(props: QueriesPage) {
         <input type="search" aria-label="Filter queries" placeholder="Filter queries" autocomplete="off" spellcheck={false} value={filter()} onInput={e => setFilter(e.currentTarget.value)} />
       </>}>
         <Table label="Recent queries" tall isEmpty={!shown().length} empty={filter() ? "No recent query matches the filter" : "No queries yet"}
-          columns={[{ title: "Time" }, { title: "Client" }, { title: "Via" }, { title: "Name" }, { title: "Type" }, { title: "Reply" }, { title: "Bytes", right: true }, { title: "µs", right: true }]}>
+          columns={[{ title: "Time" }, ...(hasNodes() ? [{ title: "Node" }] : []), { title: "Client" }, { title: "Via" }, { title: "Name" }, { title: "Type" }, { title: "Reply" }, { title: "Bytes", right: true }, { title: "µs", right: true }]}>
           <For each={shown()} keyed={false}>
             {q => (
               <tr>
-                <td>{time(q().at_ms)}</td><td class={{ quiet: !q().client }}>{q().client || "unknown"}</td><td>{q().transport}</td><td class={{ quiet: !q().name }}>{q().name || "unreadable"}</td>
+                <td>{time(q().at_ms)}</td><Show when={hasNodes()}><td class={{ quiet: !q().node }}>{q().node || "this server"}</td></Show><td class={{ quiet: !q().client }}>{q().client || "unknown"}</td><td>{q().transport}</td><td class={{ quiet: !q().name }}>{q().name || "unreadable"}</td>
                 <td>{q().record_type}</td><td class={codeClass(q().code)}>{q().truncated ? `${q().code}, truncated` : q().code}</td><td class="n">{number(q().bytes)}</td><td class="n">{number(q().micros)}</td>
               </tr>
             )}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" role="img" aria-labelledby="t d" font-family="system-ui, sans-serif" font-size="15">
+<title id="t">A fleet</title>
+<desc id="d">You edit zones at one manager, which has the database. It sends every change to three nodes, which answer the queries of resolvers from memory.</desc>
+<style>
+.box { fill: #ffffff; stroke: #a9b8c1; } .main { stroke: #b3122a; stroke-width: 2; } text { fill: #1b2730; } .small { font-size: 13px; fill: #536572; } .line { stroke: #536572; fill: none; stroke-width: 1.5; } .change { stroke: #b3122a; stroke-width: 2; } .head { fill: #536572; } .red { fill: #b3122a; }
+@media (prefers-color-scheme: dark) { .box { fill: #1b2226; stroke: #4a5a65; } .main { stroke: #ff9aa6; } text { fill: #e4eaee; } .small { fill: #9db0bd; } .line { stroke: #9db0bd; } .change { stroke: #ff9aa6; } .head { fill: #9db0bd; } .red { fill: #ff9aa6; } }
+</style>
+<defs>
+<marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="head" d="M0 0 8 4 0 8z"/></marker>
+<marker id="b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path class="red" d="M0 0 8 4 0 8z"/></marker>
+</defs>
+<text x="14" y="125">You, scripts</text><text x="14" y="145">and routers</text>
+<path class="line" marker-end="url(#a)" d="M112 134H168"/>
+<rect class="box main" x="172" y="84" width="172" height="104" rx="6"/>
+<text x="190" y="116" font-weight="700">Manager</text><text class="small" x="190" y="140">web interface and API</text><text class="small" x="190" y="160">database, backups</text>
+<path class="line change" marker-end="url(#b)" d="M344 118 446 56"/><path class="line change" marker-end="url(#b)" d="M344 136H446"/><path class="line change" marker-end="url(#b)" d="M344 154 446 216"/>
+<g><rect class="box" x="450" y="24" width="150" height="62" rx="6"/><text x="466" y="50" font-weight="700">ns1</text><text class="small" x="466" y="71">all zones in memory</text></g>
+<g><rect class="box" x="450" y="105" width="150" height="62" rx="6"/><text x="466" y="131" font-weight="700">ns2</text><text class="small" x="466" y="152">all zones in memory</text></g>
+<g><rect class="box" x="450" y="186" width="150" height="62" rx="6"/><text x="466" y="212" font-weight="700">ns3</text><text class="small" x="466" y="233">all zones in memory</text></g>
+<path class="line" marker-end="url(#a)" d="M668 55H604"/><path class="line" marker-end="url(#a)" d="M668 136H604"/><path class="line" marker-end="url(#a)" d="M668 217H604"/>
+<text x="676" y="132">Resolvers</text><text class="small" x="676" y="151">port 53</text>
+<text class="small" x="230" y="284">Red: encrypted connections, opened by the nodes</text>
+</svg>

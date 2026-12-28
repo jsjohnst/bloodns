@@ -11,6 +11,7 @@ const TABS: [string, string, string[]][] = [
   ["/", "Overview", ["Overview"]],
   ["/zones", "Zones", ["Zones", "Zone"]],
   ["/queries", "Queries", ["Queries"]],
+  ["/fleet", "Fleet", ["Fleet"]],
   ["/access", "Access", ["Access"]],
   ["/server", "Server", ["Server"]],
 ];
@@ -45,7 +46,8 @@ export default function Layout(props: ParentProps) {
     document.addEventListener("click", stay, true);
     return () => document.removeEventListener("click", stay, true);
   });
-  const tabs = () => TABS.filter(([href]) => href !== "/access" || shell()?.has_access);
+  const tabs = () => TABS.filter(([href]) => (href !== "/access" || shell()?.has_access) && (href !== "/fleet" || shell()?.mode === "fleet"));
+  const isBehind = () => (shell()?.synced_nodes ?? 0) < (shell()?.nodes ?? 0);
   const signOut = async () => {
     try { await post("/api/sign-out"); signedOutHere(); } catch (e) { notify(`Not signed out: ${(e as Error).message}`, "bad"); }
   };
@@ -60,6 +62,9 @@ export default function Layout(props: ParentProps) {
               <For each={tabs()}>{([href, title, names]) => <Link href={href} aria-current={names.includes(page().component) ? "page" : undefined}>{title}</Link>}</For>
             </nav>
             <span class="grow" />
+            <Show when={shell()?.nodes}>
+              <Link class={["link-state", { lost: isBehind() }]} href="/fleet">{`${shell()?.synced_nodes} of ${shell()?.nodes} nodes in sync`}</Link>
+            </Show>
             <span class={["link-state", connection()]} role="status">{connection() === "live" ? "Connected" : "Not responding"}</span>
             <Show when={shell()?.login}><button type="button" onClick={signOut}>Sign out</button></Show>
           </Show>

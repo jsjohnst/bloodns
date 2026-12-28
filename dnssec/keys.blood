@@ -99,23 +99,87 @@ pub fn current_period() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_
 /// Makes signatures, and remembers them: there are only so many in a zone, whatever is asked.
 pub shareable service Signatures {
     fn sign(key: SigningKey, digest: [u8; 32]) -> Vec<u8>
+    fn stats() -> SignatureStats
 }
 
-priv const MAX_SIGNATURES: u64 = 200_000
+/// How much work remembering saves.
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
+pub struct SignatureStats {
+    /// Signatures that were there already, and those that had to be made.
+    pub reused: u64,
+    pub made: u64,
+    pub held: u64,
+    pub limit: u64,
+}
 
-pub layer Signatures.Cached: Signatures {
-    let known: Mutex<Map<Vec<u8>, Vec<u8>>> = Mutex.new(Map.new())
+/// Enough for about 100,000 names.
+pub const USUAL_SIGNATURES: u64 = 200_000
+/// A node does little else than answer, and may use the memory: about 700 MB if it ever fills up.
+pub const NODE_SIGNATURES: u64 = 2_000_000
+
+/// Signatures by what they sign and with which key. `older` are those not asked for since `newer` was last empty, so
+/// that dropping them keeps what is in use.
+priv struct Signed {
+    newer: Map<Vec<u8>, Vec<u8>>,
+    older: Map<Vec<u8>, Vec<u8>>,
+    reused: u64,
+    made: u64,
+}
+
+/// Parts of the memory for signatures, each with a lock of its own, so that workers rarely wait for one another.
+pub const SHELVES: u64 = 64
+
+priv fn empty_shelves() -> Vec<Mutex<Signed>> {
+    let out: Vec<Mutex<Signed>> = []
+    for _ in 0..SHELVES { out.push(Mutex.new(Signed { newer: Map.new(), older: Map.new(), reused: 0, made: 0 })) }
+    out
+}
+
+priv fn drop_shelves(move shelves: Vec<Mutex<Signed>>) {
+    for shelf in move shelves { let _ = Mutex.into_inner(move shelf) }
+}
+
+pub layer Signatures.Cached(limit: u64): Signatures {
+    let shelves: Vec<Mutex<Signed>> = empty_shelves()
+    defer drop_shelves(move shelves)
 
     fn sign(key: SigningKey, digest: [u8; 32]) -> Vec<u8> {
         let place = digest.to_vec()
         for b in key.public { place.push(b) }
-        if known.with({ all => all.get_cloned(place) }) is .Some(signature) { return signature }
+        // The digest is as good as random.
+        let shelf = digest[0].to_u64() % SHELVES
+        let found: Option<Vec<u8>> = shelves[shelf].with { mut all =>
+            if all.newer.get_cloned(place) is .Some(signature) {
+                all.reused += 1
+                return .Some(signature)
+            }
+            let .Some(signature) = all.older.get_cloned(place) else { return .None }
+            all.reused += 1
+            all.put(place, signature, limit / SHELVES)
+            .Some(signature)
+        }
+        if found is .Some(signature) { return signature }
         let signature = key.sign(digest)
-        known.with { mut all =>
-            // Weekly, the old ones are of no more use.
-            if all.len() >= MAX_SIGNATURES { all = Map.new() }
-            let _ = all.insert(place.clone(), signature.clone())
+        shelves[shelf].with { mut all =>
+            all.made += 1
+            all.put(place, signature, limit / SHELVES)
         }
         signature
     }
+
+    fn stats() -> SignatureStats {
+        let sum = SignatureStats { reused: 0, made: 0, held: 0, limit }
+        for i in 0..SHELVES {
+            let (reused, made, held) = shelves[i].with { all => (all.reused, all.made, all.newer.len() + all.older.len()) }
+            sum.reused += reused
+            sum.made += made
+            sum.held += held
+        }
+        sum
+    }
+}
+
+priv fn Signed.put(mut s: Signed, place: Vec<u8>, signature: Vec<u8>, limit: u64) {
+    if s.newer.len() >= std.num.max(limit / 2, 1) { s.older = std.mem.replace(mut s.newer, Map.new()) }
+    s.newer.insert(place.clone(), signature.clone())
 }

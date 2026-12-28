@@ -1,0 +1,25 @@
+# The manager of a fleet: /etc/systemd/system/bloodns-manager.service
+# It holds the zones and the admin interface. Only the nodes need to reach port 8055.
+[Unit]
+Description=bloodns fleet manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bloodns --db ${STATE_DIRECTORY}/bloodns.db \
+    --fleet 0.0.0.0:8055 --listen none \
+    --admin 127.0.0.1:8053 --admin-login /etc/bloodns/admin-login \
+    --backup-dir ${STATE_DIRECTORY}/backups
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+User=bloodns
+StateDirectory=bloodns
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

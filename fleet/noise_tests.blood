@@ -1,0 +1,51 @@
+namespace bloodns
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+test "the handshake agrees with the published vectors of cacophony" {
+    let psk = to_array32(hex("54686973206973206d7920417573747269616e20706572737065637469766521"))
+    let context = hex("4a6f686e2047616c74")
+    let (hello, first) = NoiseHello.start(psk, context, to_array32(hex("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")), hex("4c756477696720766f6e204d69736573"))?
+    assert first == hex("ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794479b962b8aff8485742ac32f905ba45369e2465fb59e138a93d67a0d1266b6a54")
+    let answer = answer_noise(psk, context, to_array32(hex("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")), first, hex("4d757272617920526f746862617264"))?
+    assert answer.payload == hex("4c756477696720766f6e204d69736573")
+    assert answer.message == hex("95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f144808843d6062704d5a9c422a8e834423f8c1feada7e8d0d910a1a2cd030fb584221e3")
+    let (send, receive, payload) = hello.finish(answer.message)?
+    assert payload == hex("4d757272617920526f746862617264")
+    let theirs = answer.receive.clone()
+    let ours = answer.send.clone()
+    for (plain, sealed) in [("462e20412e20486179656b", "e632c3763d7669067383433197a3baddf146e9e70ad4b4e9e59e0f"), ("4a65616e2d426170746973746520536179", "e2fa0bed0603b62d3ccac2ecabbf3fe33f3e86514909b323361626266cb2471cc8")] {
+        assert send.seal(hex(plain))? == hex(sealed)
+        assert theirs.open(hex(sealed))? == hex(plain)
+    }
+    for (plain, sealed) in [("4361726c204d656e676572", "64c6bee32ea91c8474bb4c21d7a700109ad45af77b29764ba5eb1e"), ("457567656e2042f6686d20766f6e2042617765726b", "0c01dc9cec1fe4ddd692e8dd32188aa351088dc91183639a53b57aa4692b5ebdef8b8ca111")] {
+        assert ours.seal(hex(plain))? == hex(sealed)
+        assert receive.open(hex(sealed))? == hex(plain)
+    }
+}
+
+test "a handshake fails with another key, another context or a changed message" {
+    let (psk, other): ([u8; 32], [u8; 32]) = ([7; 32], [8; 32])
+    let (_, first) = NoiseHello.start(psk, b"node-a", [1; 32], [])?
+    assert (try answer_noise(other, b"node-a", [2; 32], first, [])) is .Err(_)
+    assert (try answer_noise(psk, b"node-b", [2; 32], first, [])) is .Err(_)
+    let changed = first.clone()
+    changed[40] ^= 1
+    assert (try answer_noise(psk, b"node-a", [2; 32], changed, [])) is .Err(_)
+    // A public key of all zeros would give a secret that anyone knows.
+    assert (try std.crypto.x25519_shared([1; 32], [0; 32])) is .Err(_)
+}
+
+test "messages that are repeated or left out do not open" {
+    let (hello, first) = NoiseHello.start([7; 32], [], [1; 32], [])?
+    let answer = answer_noise([7; 32], [], [2; 32], first, [])?
+    let (send, _, _) = hello.finish(answer.message)?
+    let receive = answer.receive.clone()
+    let (one, two, three) = (send.seal(b"one")?, send.seal(b"two")?, send.seal(b"three")?)
+    assert receive.open(one)? == b"one".to_vec()
+    let again = receive.clone()
+    assert (try again.open(one)) is .Err(_)
+    let ahead = receive.clone()
+    assert (try ahead.open(three)) is .Err(_)
+    assert receive.open(two)? == b"two".to_vec()
+}

@@ -7,6 +7,7 @@ rule_files:
 scrape_configs:
   - job_name: bloodns
     static_configs:
+      # In a fleet, list the manager and every node.
       - targets: ["127.0.0.1:8053"]
     # With --admin-login, make a token with `bloodns --new-token prometheus --read-only`, add its line to
     # the login file, and put the token itself in this file:

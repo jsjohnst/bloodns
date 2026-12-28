@@ -1,6 +1,9 @@
 /// The command line: reads options, wires the services together and starts the server.
 namespace bloodns
 
+/// Also in the attribute below, which takes only text, and in `package.blood`.
+pub const VERSION: str = "0.1.0"
+
 @derive(cli.Command)
 @cli.Command(
     name: "bloodns", version: "bloodns 0.1.0", about: "An authoritative DNS server.",
@@ -19,10 +22,12 @@ pub struct Options {
     no_reverse: bool,
     @cli.Command(section: "Zones", value_name: "ADDR", help: "ask this resolver about the targets of ALIAS records [default: the system's]")
     resolver: Option<str>,
-    @cli.Command(section: "DNS", default: "127.0.0.1:5300", env: "BLOODNS_LISTEN", value_name: "ADDR", help: "address for DNS over UDP and TCP")
+    @cli.Command(section: "DNS", default: "127.0.0.1:5300", env: "BLOODNS_LISTEN", value_name: "ADDR", help: "address for DNS over UDP and TCP; none, with --fleet, to leave it to the nodes")
     listen: str,
     @cli.Command(section: "DNS", default: "20", value_name: "N", help: "send each network at most this many of the same UDP reply a second, 0 for no limit")
     rate_limit: u32,
+    @cli.Command(section: "DNS", value_name: "N", help: "keep up to this many DNSSEC signatures in memory [default: 200000, or 2000000 with --join]")
+    signatures: Option<u64>,
     @cli.Command(section: "DNS", value_name: "FILE", help: "also accept the TSIG keys in this file, for dynamic updates and zone transfers")
     update_keys: Option<str>,
     @cli.Command(section: "DNS", value_name: "TARGETS", help: "tell these secondaries when a zone changes: [KEY@]ADDR, with commas between")
@@ -33,6 +38,12 @@ pub struct Options {
     admin: str,
     @cli.Command(section: "Admin interface", value_name: "FILE", help: "let in only the account and the tokens that this file lists")
     admin_login: Option<str>,
+    @cli.Command(section: "Fleet", env: "BLOODNS_FLEET", value_name: "ADDR", help: "manage a fleet of DNS servers, its nodes, which connect to this address (needs --db)")
+    fleet: Option<str>,
+    @cli.Command(section: "Fleet", env: "BLOODNS_JOIN", value_name: "HOST:PORT", help: "be a node: serve the zones of the manager there from memory, and keep nothing on disk")
+    join: Option<str>,
+    @cli.Command(section: "Fleet", env: "BLOODNS_JOIN_KEY_FILE", value_name: "FILE", help: "the node's key, from the Fleet page of the manager; or put the key itself in BLOODNS_JOIN_KEY")
+    join_key_file: Option<str>,
     @cli.Command(section: "Log", help: "log more, such as dropped TCP clients")
     verbose: bool,
     @cli.Command(section: "Backups", value_name: "DIR", help: "back up every zone to zone files in this directory")
@@ -49,13 +60,15 @@ pub struct Options {
     new_token: Option<str>,
     @cli.Command(section: "Do one thing and exit", require: "new_token", help: "with --new-token: a token that can change nothing")
     read_only: bool,
+    @cli.Command(section: "Do one thing and exit", value_name: "NAME", help: "add a node to the fleet, and print its key (needs --db)")
+    new_node: Option<str>,
     @cli.Command(section: "Do one thing and exit", value_name: "FILE", help: "ask for the admin password and put the DNSSEC keys from this backup file into the database (needs --db)")
     restore_keys: Option<str>,
 }
 
 /// The parts of the operating system this program touches, and no others.
 priv bundle HostServices = {
-    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+    std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
     std.sys.Stdio, std.sys.Tty,
 }
 
@@ -147,10 +160,21 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, ZoneKeys.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web_files()?, web_options()), Admin.Headers, Admin.HostCheck } {
-            warn_if_empty(options)
-            run(info.addresses)?
+        if info.addresses.fleet is .Some(_) {
+            provide { Fleet.Stored } { serve_stored(options, plan, info)? }
+        } else {
+            provide { Fleet.None } { serve_stored(options, plan, info)? }
         }
+    }
+}
+
+priv fn serve_stored(options: Options, plan: Option<BackupPlan>, info: ServerInfo)
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, Signatures, SeenUpdates, ReplyLimit, AdminAccess, Fleet, sql.Db }
+    fails { sql.Error, StoreError, std.sys.IoError }
+{
+    provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, ZoneKeys.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web_files()?, web_options()), Admin.Headers, Admin.HostCheck } {
+        warn_if_empty(options)
+        run(info.addresses)?
     }
 }
 
@@ -161,7 +185,7 @@ priv fn serve(options: Options, info: ServerInfo)
 {
     let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, CopiedZones.None, ZoneKeys.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web_files()?, web_options()), Admin.Headers, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, CopiedZones.None, ZoneKeys.None, Fleet.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web_files()?, web_options()), Admin.Headers, Admin.HostCheck } { run(info.addresses)? }
         return
     }
     try { serve_database(path, options, plan, info)? } catch {
@@ -301,6 +325,57 @@ priv fn print_token(name: str, is_read_only: bool) needs { std.sys.Stdio, std.sy
     std.sys.Stdio.write_out("$line\n")?
 }
 
+/// Adds a node to the database at `path`. A manager that runs with it finds the node when it calls.
+priv fn print_new_node(path: str, name: str) needs { HostServices } fails { Stop, std.sys.IoError } {
+    make_private(path)?
+    let key = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            prepare_store()?
+            provide { Fleet.Stored } { Fleet.add(name)? }
+        }
+    } catch {
+        Fault { message } => fail Stop { message },
+        StoreError { message } => fail Stop { message },
+        e => fail Stop { message: "database $path: $e" },
+    }
+    std.sys.Stdio.write_out("${key.text()}\n")?
+}
+
+/// The key of this node, from the file or the environment.
+priv fn read_join_key(file: Option<str>) -> JoinKey needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    let text = if file is .Some(path) {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { path: place, kind } => fail Stop { message: "$place: $kind" },
+            std.Malformed { .. } => fail Stop { message: "$path is not text" },
+        }
+    } else { std.sys.Env.var("BLOODNS_JOIN_KEY") ?? "" }
+    if std.text.trim(text).is_empty() { fail Stop { message: "--join needs the key of this node, in --join-key-file or BLOODNS_JOIN_KEY; the Fleet page of the manager makes one" } }
+    JoinKey.parse(text) ?? fail Stop { message: "the key of this node is damaged; it looks like ns1:BASE64" }
+}
+
+/// Serves as a node of the fleet that is managed at `place`.
+priv fn start_node(options: Options, place: str) -> u8 needs { HostServices, std.tasks.Tasks } fails { Stop, StoreError, std.sys.IoError, metrics.Error } {
+    let own: [(bool, str); 9] = [
+        (options.db is .Some(_), "--db"), (options.fleet is .Some(_), "--fleet"), (options.seed || options.overwrite, "--seed and --overwrite"),
+        (options.no_reverse, "--no-reverse"), (options.update_keys is .Some(_), "--update-keys"), (options.notify is .Some(_), "--notify"),
+        (options.dyndns is .Some(_), "--dyndns"), (options.backup_dir is .Some(_), "--backup-dir"), (options.admin_login is .Some(_), "--admin-login"),
+    ]
+    for (is_given, name) in own { if is_given { fail Stop { message: "a node takes everything from its manager, so give $name to the manager and not with --join" } } }
+    let manager = ManagerPlace.parse(place) ?? fail Stop { message: "--join (or BLOODNS_JOIN) needs the manager's host and port, such as manager.example.net:8055, not `$place`" }
+    let key = read_join_key(options.join_key_file)?
+    let (dns, status, resolver) = (read_address("listen", options.listen)?, read_address("admin", options.admin)?, read_resolver(options.resolver)?)
+    let started_at_ms = std.time.wall_ns() / 1_000_000
+    let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
+    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, Aliases.Live, Signatures.Cached(options.signatures ?? NODE_SIGNATURES), SeenUpdates.Live, Replica.Live, Zones.Joined, UpdateTurn.Live, UpdateKeys.File(.None), CopiedZones.None, NodeStatus.Live(key.name, place), NodeStatus.Http.App } {
+        if options.rate_limit == 0 {
+            provide { ReplyLimit.Off } { run_node(dns, status, resolver, manager, key, started_at_ms)? }
+        } else {
+            provide { ReplyLimit.PerNetwork(options.rate_limit) } { run_node(dns, status, resolver, manager, key, started_at_ms)? }
+        }
+    }
+    0
+}
+
 priv fn start(options: Options) -> u8
     needs { HostServices, std.tasks.Tasks }
     fails { Stop, StoreError, std.sys.IoError, metrics.Error }
@@ -317,19 +392,30 @@ priv fn start(options: Options) -> u8
         print_token(name, options.read_only)?
         return 0
     }
+    if options.new_node is .Some(name) {
+        print_new_node(options.db ?? fail Stop { message: "--new-node needs --db" }, name)?
+        return 0
+    }
     if options.check { return if check_zones(options.zones)? { 0 } else { 1 } }
+    if options.join is .Some(text) { return start_node(options, text)? }
+    if options.join_key_file is .Some(_) { fail Stop { message: "--join-key-file needs --join" } }
     if options.db is .None && (options.seed || options.overwrite || options.no_reverse || options.dyndns is .Some(_)) {
         fail Stop { message: "--seed, --overwrite, --no-reverse and --dyndns need --db" }
     }
     let dyndns: Option<std.sys.SocketAddr> = if options.dyndns is .Some(text) { .Some(read_address("dyndns", text)?) } else { .None }
-    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)?, dyndns, secondaries: read_secondaries(options.notify)?, resolver: read_resolver(options.resolver)? }
+    if options.fleet is .Some(_) && options.db is .None { fail Stop { message: "--fleet needs --db, where the zones and the keys of the nodes are kept" } }
+    if options.listen == "none" && options.fleet is .None { fail Stop { message: "--listen none leaves DNS to the nodes of a fleet, so it needs --fleet" } }
+    if options.listen == "none" && options.notify is .Some(_) { fail Stop { message: "--notify tells other servers to copy zones from here, so it needs a DNS address; leave --listen none out" } }
+    let fleet: Option<std.sys.SocketAddr> = if options.fleet is .Some(text) { .Some(read_address("fleet", text)?) } else { .None }
+    let dns: Option<std.sys.SocketAddr> = if options.listen == "none" { .None } else { .Some(read_address("listen", options.listen)?) }
+    let addresses = Addresses { dns, fleet, admin: read_address("admin", options.admin)?, dyndns, secondaries: read_secondaries(options.notify)?, resolver: read_resolver(options.resolver)? }
     let info = ServerInfo {
         addresses,
         zone_source: options.db.clone() ?? options.zones.clone(),
         started_at_ms: std.time.wall_ns() / 1_000_000,
     }
     let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
-    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, Aliases.Live, Signatures.Cached, SeenUpdates.Live } {
+    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, Aliases.Live, Signatures.Cached(options.signatures ?? USUAL_SIGNATURES), SeenUpdates.Live } {
         if options.rate_limit == 0 {
             provide { ReplyLimit.Off } { serve_to_callers(options, info)? }
         } else {
@@ -344,6 +430,9 @@ pub fn main() -> u8 needs { HostServices } {
         let options = cli.try_parse_env_as<Options>("", "") catch { usage => return cli.report(usage) }
         // An empty variable means the same as none.
         if options.db == .Some("") { options.db = .None }
+        if options.fleet == .Some("") { options.fleet = .None }
+        if options.join == .Some("") { options.join = .None }
+        if options.join_key_file == .Some("") { options.join_key_file = .None }
         let problem: str = try { return start(options)? } catch {
             Stop { message } => message,
             StoreError { message } => message,

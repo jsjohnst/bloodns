@@ -50,3 +50,32 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "The zones on {{ $labels.instance }} were last backed up {{ $value | humanizeDuration }} ago"
+      # The rest is about fleets. These numbers come from the manager.
+      - alert: BloodnsNodeAway
+        expr: bloodns_fleet_node_connected == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "The node {{ $labels.node }} is not connected to its manager"
+          description: "If it runs, it serves the zones it had, until they expire. If it does not, the other nodes do its work."
+      - alert: BloodnsNodeBehind
+        expr: bloodns_fleet_node_connected == 1 and bloodns_fleet_node_synced == 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "The node {{ $labels.node }} has not taken over the latest changes"
+      - alert: BloodnsNodeFaults
+        expr: bloodns_fleet_node_faults > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Something is wrong with the node {{ $labels.node }}"
+          description: "The Fleet page of the manager says what."
+      - alert: BloodnsNodeNotReady
+        # Counted by the nodes themselves.
+        expr: bloodns_node_ready == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} lacks zones, and answers SERVFAIL for them"
+          description: "It has not reached its manager since it started, or for longer than the zones may be served without."

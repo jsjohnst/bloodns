@@ -34,7 +34,7 @@ priv enum Hangup { Closed, Ignored }
 /// time.
 priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, Signatures, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
     let reason: str = try {
-        send_in_time(client, converse_in_time(client)?)?
+        send_in_time(client, converse(client)?)?
         return
     } catch {
         Hangup.Closed => return,
@@ -45,13 +45,6 @@ priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, Up
     std.Log.debug("tcp client dropped", [.Str("reason", reason)])
 }
 
-priv fn converse_in_time(client: std.os.Fd) -> Vec<u8>
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, Signatures, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
-    fails { Hangup, std.tasks.Timeout, std.sys.IoError }
-{
-    with_timeout(std.time.seconds(CONNECTION_SECONDS)) { converse(client)? }
-}
-
 priv fn send_in_time(client: std.os.Fd, request: Vec<u8>)
     needs { Zones, Telemetry, UpdateKeys, Signatures, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
     fails { std.tasks.Timeout, std.sys.IoError }
@@ -59,13 +52,16 @@ priv fn send_in_time(client: std.os.Fd, request: Vec<u8>)
     with_timeout(std.time.seconds(TRANSFER_SECONDS)) { send_zone(client, request)? }
 }
 
-/// Answers query after query, up to one that asks for a whole zone, which is given back.
+/// Answers query after query, up to one that asks for a whole zone, which is given back. One time limit and not two,
+/// one in the other: each takes a thread, and there are only so many.
 priv fn converse(client: std.os.Fd) -> Vec<u8>
     needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, Signatures, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
     fails { Hangup, std.tasks.Timeout, std.sys.IoError }
 {
+    let end_ms = steady_ms() + CONNECTION_SECONDS * 1000
     loop {
-        let request = with_timeout(std.time.seconds(QUERY_TIMEOUT_SECONDS)) { exchange(client)? }
+        let limit_ms = std.num.min(QUERY_TIMEOUT_SECONDS * 1000, end_ms - steady_ms())
+        let request = with_timeout(std.time.millis(limit_ms)) { exchange(client)? }
         if !request.is_empty() { return request }
     }
 }

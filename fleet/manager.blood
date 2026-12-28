@@ -1,0 +1,240 @@
+/// The manager's side of the connections to the nodes: sends them the zones, and hears how they are doing.
+namespace bloodns
+
+/// Connections served at once: some more than there can be nodes, for those that are just ending.
+priv const NODE_WORKERS: u64 = MAX_NODES + 14
+/// Guests that wait for a worker.
+priv const MAX_GUESTS: u64 = 64
+/// For opening a connection.
+pub const OPENING_SECONDS: i64 = 5
+/// A side that has been silent for this long is gone. Both say something every second.
+pub const SILENCE_SECONDS: i64 = 10
+pub const SAY_EVERY_MS: u64 = 1000
+/// A change to a zone is kept for the other nodes if it has no more parts than this.
+priv const MAX_KEPT_PARTS: u64 = 16
+
+/// What was worked out about a zone for one node, and is the same for the next.
+priv struct ZoneWork {
+    /// [[ZoneFile.version]] of what the digest is for.
+    version: u64,
+    digest: str,
+    /// `parts` lead from this version to that one, 0 for none.
+    from: u64,
+    parts: Vec<ZonePart>,
+}
+
+/// Lets nodes connect to `listener` until `stop` is cancelled.
+pub fn serve_nodes(listener: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { Fleet, Zones, std.Log, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let guests: std.sync.Channel<Guest> = std.sync.Channel.new(MAX_GUESTS)
+    defer std.sync.Channel.close_drain(move guests, { move g => see_off(move g) })
+    let strangers: Mutex<Strangers> = Mutex.new(Strangers.none())
+    let work: Mutex<Map<str, ZoneWork>> = Mutex.new(Map.new())
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..NODE_WORKERS { workers.push(fork { serve_guests(guests, strangers, work, stop) }) }
+        keep_gate(listener, guests, strangers, stop)
+        std.sync.Channel.close(guests)
+        for worker in move workers { worker.join_ok() }
+    }
+    let _ = Mutex.into_inner(move strangers)
+    let _ = Mutex.into_inner(move work)
+}
+
+priv fn see_off(move g: Guest) needs { std.sys.Net } {
+    let Guest { socket, .. } = move g
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn serve_guests(guests: std.sync.Channel<Guest>, strangers: Mutex<Strangers>, work: Mutex<Map<str, ZoneWork>>, stop: std.tasks.CancelToken)
+    needs { Fleet, Zones, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    while !stop.is_cancelled() {
+        let received: Result<Guest, std.sync.ChannelClosed> = try guests.recv()
+        let .Ok(guest) = move received else { return }
+        let Guest { socket, from, greeting } = move guest
+        defer std.sys.Net.close_quiet(move socket)
+        serve_node(socket, from, greeting, work, stop) catch { Fault { message } => if !stop.is_cancelled() { log_stranger(strangers, from, message) } }
+    }
+}
+
+/// Serves one node until the connection ends. Fails if it did not get as far as that.
+priv fn serve_node(socket: std.os.Fd, from: str, greeting: Greeting, work: Mutex<Map<str, ZoneWork>>, stop: std.tasks.CancelToken)
+    needs { Fleet, Zones, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Fault }
+{
+    let name = greeting.name.clone()
+    let key = Fleet.find(name) ?? fail Fault { message: "there is no node $name" }
+    let link = with_timeout(std.time.seconds(OPENING_SECONDS)) { answer_node(socket, key, greeting)? } catch {
+        std.tasks.Timeout { .. } => fail Fault { message: "it does not take the answer" },
+        Fault { message } => fail Fault { message: "node $name: $message" },
+    }
+    if !Fleet.is_new_call(key, greeting.once()) { fail Fault { message: "node $name: someone repeats an earlier call" } }
+    // Only this proves that it is the node, and not someone who repeats what the node once said.
+    let (kind, body) = read_message(socket, mut link.receive) catch { Fault { message } => fail Fault { message: "node $name: $message" } }
+    if kind != SAYS_HELLO { fail Fault { message: "node $name began with something else than its zones" } }
+    let hello = read_json<NodeHello>(body)?
+    let session = Fleet.joined(key, from, hello)?
+    std.Log.info("node connected", [.Str("node", name), .Str("from", from), .Str("version", hello.version)])
+    if session.has_rival { std.Log.warn("two machines use the key of this node, and push each other out", [.Str("node", name), .Str("from", from)]) }
+    let acks: std.sync.Channel<SyncResult> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move acks)
+    let heard_ms: std.sync.Atomic<i64> = std.sync.Atomic.new(steady_ms())
+    let reason: str = race {
+        feed_node(socket, link.send, hello, session, acks, work, heard_ms),
+        hear_node(socket, link.receive, session, acks, heard_ms),
+    }
+    if Fleet.left(session) && !stop.is_cancelled() { std.Log.warn("node disconnected", [.Str("node", name), .Str("from", from), .Str("reason", reason)]) }
+}
+
+pub fn read_json<T: std.Json>(body: Vec<u8>) -> T fails { Fault } {
+    std.json.decode_bytes(body) catch { std.json.Bad { .. } => fail Fault { message: "a message cannot be read" } }
+}
+
+/// Listens to a node: why that ended. [[check_session]] ends it if nothing comes.
+priv fn hear_node(socket: std.os.Fd, cipher: NoiseCipher, session: NodeSession, acks: std.sync.Channel<SyncResult>, heard_ms: std.sync.Atomic<i64>) -> str
+    needs { Fleet, std.sys.Net, std.sys.Clock }
+{
+    let receive = cipher.clone()
+    try {
+        loop {
+            let (kind, body) = read_message_noting(socket, mut receive, heard_ms)?
+            check_session(session, heard_ms)?
+            if kind == SAYS_REPORT {
+                Fleet.reported(session, read_json<NodeReport>(body)?)?
+            } else if kind == SAYS_APPLIED {
+                let _ = acks.try_send(read_json<SyncResult>(body)?)
+            }
+        }
+    } catch { Fault { message } => message }
+}
+
+/// Fails if the connection should end. Whoever sends to the node asks at least once a second.
+priv fn check_session(session: NodeSession, heard_ms: std.sync.Atomic<i64>) needs { Fleet, std.sys.Clock } fails { Fault } {
+    if steady_ms() - heard_ms.load(.Relaxed) > SILENCE_SECONDS * 1000 { fail Fault { message: "it went silent" } }
+    if !Fleet.is_current(session) { fail Fault { message: "it was removed, or has called again" } }
+}
+
+/// Keeps the zones of a node like those here: why that ended.
+priv fn feed_node(socket: std.os.Fd, cipher: NoiseCipher, hello: NodeHello, session: NodeSession, acks: std.sync.Channel<SyncResult>, work: Mutex<Map<str, ZoneWork>>, heard_ms: std.sync.Atomic<i64>) -> str
+    needs { Fleet, Zones, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    scope {
+        // Also cancelled when the node hangs up.
+        let stop = std.tasks.scope_token()
+        try { feed(socket, cipher, hello, session, acks, work, heard_ms, stop)? } catch { Fault { message } => message }
+    }
+}
+
+priv fn feed(socket: std.os.Fd, cipher: NoiseCipher, hello: NodeHello, session: NodeSession, acks: std.sync.Channel<SyncResult>, work: Mutex<Map<str, ZoneWork>>, heard_ms: std.sync.Atomic<i64>, stop: std.tasks.CancelToken) -> str
+    needs { Fleet, Zones, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { Fault }
+{
+    let send = cipher.clone()
+    // The digests of the zones that the node has, empty for one that is not as it should be.
+    let held: Map<str, str> = Map.new()
+    for z in hello.zones { held.insert(z.origin.clone(), z.digest.clone()) }
+    let known: Shared<Catalog> = Shared.new(Catalog.empty())
+    defer Shared.release(move known)
+    let is_first = true
+    loop {
+        let now = Zones.current()
+        let old = std.mem.replace(mut known, move now)
+        let sent = try send_changes(socket, mut send, known, old, mut held, session, work, heard_ms)
+        Shared.release(move old)
+        sent?
+        let (generation, since_ms) = known.with { c => (c.generation, c.since_ms) }
+        // Its next changes wait for this, so that a slow node gets many in one.
+        loop {
+            match acks.recv_timeout(SAY_EVERY_MS * 1_000_000) {
+                .Ok(result) => {
+                    if result.generation != generation { continue }
+                    for f in result.faults { if held.contains(f.origin) { held.insert(f.origin.clone(), "") } }
+                    Fleet.applied(session, result, if is_first { .None } else { .Some(steady_ms() - since_ms) })
+                    break
+                },
+                .Err(.Timeout) => {
+                    check_session(session, heard_ms)?
+                    send_message(socket, mut send, SAYS_NOTHING, [])?
+                },
+                .Err(.Closed) => return "stopping",
+            }
+        }
+        is_first = false
+        while Zones.wait_change(generation, SAY_EVERY_MS) == generation {
+            if stop.is_cancelled() { return "stopping" }
+            check_session(session, heard_ms)?
+            send_message(socket, mut send, SAYS_NOTHING, [])?
+        }
+    }
+}
+
+/// Sends what is in `now` but not in `old`, nor in `held` by its digest, and brings `held` up to date.
+priv fn send_changes(socket: std.os.Fd, mut send: NoiseCipher, now: Shared<Catalog>, old: Shared<Catalog>, mut held: Map<str, str>, session: NodeSession, work: Mutex<Map<str, ZoneWork>>, heard_ms: std.sync.Atomic<i64>)
+    needs { Fleet, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { Fault }
+{
+    let count = now.with { c => c.files.len() }
+    let said_ms = steady_ms()
+    for i in 0..count {
+        let change: Option<(str, str, Vec<ZonePart>)> = now.with { c => old.with { o => change_to(c.files[i], o, held, work) } }
+        if change is .Some((origin, digest, parts)) {
+            for p in parts {
+                check_session(session, heard_ms)?
+                send_message(socket, mut send, SAYS_ZONE, std.bytes.of_str(std.json.encode(p)))?
+                said_ms = steady_ms()
+            }
+            held.insert(origin.clone(), digest.clone())
+        }
+        // Working out many zones takes a while.
+        if steady_ms() - said_ms > SAY_EVERY_MS.to_i64() {
+            check_session(session, heard_ms)?
+            send_message(socket, mut send, SAYS_NOTHING, [])?
+            said_ms = steady_ms()
+        }
+    }
+    // A zone that does not load here is no reason to drop a good copy of it there.
+    let broken: Vec<str> = now.with { c => [name.text() for name in c.failed_origins()] }
+    let gone: Vec<str> = now.with { c => [name.clone() for name in held.keys() if !is_served(c, name) && !broken.contains(name)] }
+    let done = SyncDone { generation: now.with({ c => c.generation }), drop: gone.clone(), broken }
+    check_session(session, heard_ms)?
+    send_message(socket, mut send, SAYS_DONE, std.bytes.of_str(std.json.encode(done)))?
+    for name in gone { let _ = held.remove(name) ?? "" }
+    if !gone.is_empty() { work.with { mut all => for name in gone { let _ = all.remove(name) } } }
+}
+
+priv fn is_served(c: Catalog, origin: str) -> bool {
+    let name = Name.parse(origin, Name.root()) ?? return false
+    c.zone(name) is .Some(_)
+}
+
+/// What the node lacks of the zone in `file`: its origin, its digest, and the parts to send. None if it has not
+/// changed since `old`.
+priv fn change_to(file: ZoneFile, old: Catalog, held: Map<str, str>, work: Mutex<Map<str, ZoneWork>>) -> Option<(str, str, Vec<ZonePart>)> {
+    let .Some(zone) = file.zone() else { return .None }
+    let origin = zone.origin.text()
+    let last: u64 = if old.file_of(zone.origin) is .Some(f) { f.version } else { 0 }
+    if last == file.version { return .None }
+    let there = held.get_cloned(origin) ?? ""
+    // The other nodes wait here, and then find the work done.
+    let (digest, delta): (str, Option<Vec<ZonePart>>) = work.with { mut all =>
+        let mine: ZoneWork = all.get_cloned(origin) ?? ZoneWork { version: 0, digest: "", from: 0, parts: [] }
+        if mine.version != file.version {
+            mine = ZoneWork { version: file.version, digest: zone_digest(zone), from: 0, parts: [] }
+            all.insert(origin.clone(), mine.clone())
+        }
+        if there == mine.digest { return (mine.digest, .Some([])) }
+        let .Some(before) = old.zone(zone.origin) else { return (mine.digest, .None) }
+        if there.is_empty() { return (mine.digest, .None) }
+        if mine.from != last {
+            mine.parts = zone_parts(zone, .Some(before.to_owned()), mine.digest)
+            mine.from = last
+            if mine.parts.len() <= MAX_KEPT_PARTS { all.insert(origin.clone(), mine.clone()) }
+        }
+        (mine.digest, .Some(mine.parts))
+    }
+    // All of a zone can be much, and must not keep the other nodes waiting.
+    let parts = delta ?? zone_parts(zone, .None, digest)
+    .Some((origin, digest, parts))
+}

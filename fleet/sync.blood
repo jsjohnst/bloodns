@@ -1,0 +1,152 @@
+/// How the zones get from the manager to its nodes. A node says which zones it has, by digest, and gets only what is
+/// different: whole zones at first, and after that the records that change. A set of changes is put in force at once,
+/// and only when all of it has arrived.
+namespace bloodns
+
+/// Kinds of messages. From a node:
+pub const SAYS_HELLO: u8 = 'H'
+pub const SAYS_APPLIED: u8 = 'A'
+pub const SAYS_REPORT: u8 = 'R'
+/// From the manager:
+pub const SAYS_ZONE: u8 = 'Z'
+pub const SAYS_DONE: u8 = 'D'
+pub const SAYS_NOTHING: u8 = 'N'
+
+/// Records are sent in parts of about this many bytes, so that something arrives often enough over a slow line.
+priv const PART_BYTES: u64 = 60_000
+
+@derive(std.Json, Eq, Show)
+pub struct HeldZone {
+    pub origin: str,
+    pub digest: str,
+}
+
+/// A zone that a node could not take over, and why.
+@derive(std.Json, Eq, Show)
+pub struct ZoneFault {
+    pub origin: str,
+    pub message: str,
+}
+
+/// What a node says first.
+@derive(std.Json, Eq, Show)
+pub struct NodeHello {
+    /// Of the program.
+    pub version: str,
+    pub started_at_ms: i64,
+    /// Those that it lacks or that got damaged have an empty digest.
+    pub zones: Vec<HeldZone>,
+}
+
+/// A change to one zone, or a part of it.
+@derive(std.Json, Eq, Show)
+pub struct ZonePart {
+    pub origin: str,
+    /// Whether the zone is made of `add` alone. Otherwise this changes the zone that the node has.
+    pub whole: bool,
+    /// Records, one on each line as in a zone file.
+    pub remove: str,
+    pub add: str,
+    /// Of the key that signs the zone, or empty.
+    pub secret: str,
+    pub period: i64,
+    /// What [[zone_digest]] gives for the result.
+    pub digest: str,
+    /// Whether nothing more comes for this zone.
+    pub is_last: bool,
+}
+
+/// Puts all that came before in force.
+@derive(std.Json, Eq, Show)
+pub struct SyncDone {
+    pub generation: u64,
+    pub drop: Vec<str>,
+    /// Zones that do not load at the manager. The node keeps what it has of them.
+    pub broken: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SyncResult {
+    pub generation: u64,
+    /// All that are not as they should be, also from earlier changes.
+    pub faults: Vec<ZoneFault>,
+}
+
+/// Tells the contents of a zone from others, whatever the order of its records: the sum of the hashes of them all.
+pub fn zone_digest(z: Zone) -> str {
+    let sum: [u64; 4] = [0; 4]
+    for r in z.records() { add_hash(mut sum, r.text()) }
+    if z.signing is .Some(s) { add_hash(mut sum, "signed ${s.held.key.secret_text()} ${s.held.period}") }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for part in sum { out.push_u64_be(part) }
+    std.enc.hex_str(out)
+}
+
+priv fn add_hash(mut sum: [u64; 4], text: str) {
+    let hash = std.hash.blake3(std.bytes.of_str(text))
+    for i in 0..4u64 { sum[i] = sum[i].wrapping_add(std.bytes.load_u64_le(hash, i * 8)) }
+}
+
+/// What turns `old`, the zone that a node has, into `new`. Without `old`, that is all of it.
+pub fn zone_parts(new: Zone, old: Option<Zone>, digest: str) -> Vec<ZonePart> {
+    let nothing: Vec<Record> = []
+    let (added, removed) = if old is .Some(z) { difference(new.records(), z.records()) } else { (new.records(), nothing) }
+    let (secret, period) = if new.signing is .Some(s) { (s.held.key.secret_text(), s.held.period) } else { ("", 0i64) }
+    let (adds, removes) = (record_parts(added), record_parts(removed))
+    let out: Vec<ZonePart> = []
+    let count = std.num.max(1, std.num.max(adds.len(), removes.len()))
+    for i in 0..count {
+        out.push(ZonePart {
+            origin: new.origin.text(), whole: old is .None, secret: secret.clone(), period, digest: digest.clone(), is_last: i + 1 == count,
+            add: if i < adds.len() { adds[i].clone() } else { "" }, remove: if i < removes.len() { removes[i].clone() } else { "" },
+        })
+    }
+    out
+}
+
+priv fn record_parts(records: Vec<Record>) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = ""
+    for r in records {
+        part.push(r.text())
+        part.push("\n")
+        if part.len() >= PART_BYTES {
+            out.push(part)
+            part = ""
+        }
+    }
+    if !part.is_empty() { out.push(part) }
+    out
+}
+
+/// The zone that `parts` make of `old`. They are all for one zone.
+pub fn join_parts(parts: Vec<ZonePart>, old: Option<Zone>) -> Zone fails { Fault } {
+    let first = parts[0].clone()
+    let origin = Name.parse(first.origin, Name.root()) ?? fail Fault { message: "bad zone name" }
+    let removed: Vec<Record> = []
+    let added: Vec<Record> = []
+    for p in parts {
+        for r in read_part(p.remove)? { removed.push(r.clone()) }
+        for r in read_part(p.add)? { added.push(r.clone()) }
+    }
+    let records = if first.whole { added } else {
+        let .Some(z) = old else { fail Fault { message: "the zone to change is not here" } }
+        let next = z.clone()
+        for r in removed { if !next.remove(r.owner, r.data) { fail Fault { message: "a record to remove is not here" } } }
+        for r in added { next.put(r) }
+        next.records()
+    }
+    let zone = Zone.new("zone", move records) catch { e => fail Fault { message: e.message } }
+    if zone.origin != origin { fail Fault { message: "the SOA record is at ${zone.origin}" } }
+    let held: Option<KeyInUse> = if first.secret.is_empty() { .None } else {
+        .Some(KeyInUse { key: SigningKey.parse(first.secret) ?? fail Fault { message: "the signing key is damaged" }, period: first.period })
+    }
+    let signed = zone.signed_with(held) catch { e => fail Fault { message: e.message } }
+    if zone_digest(signed) != first.digest { fail Fault { message: "the records here are not those of the manager" } }
+    signed
+}
+
+priv fn read_part(text: str) -> Vec<Record> fails { Fault } {
+    if text.is_empty() { return [] }
+    read_records(text, Name.root()) catch { BadLines { faults } => fail Fault { message: "cannot read a record: ${faults[0].message}" } }
+}

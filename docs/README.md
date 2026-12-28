@@ -16,6 +16,7 @@ New here? [Get started](getting-started.md) takes you from nothing to a running 
 - [Dynamic DNS](dynamic-dns.md): let laptops, scripts and routers update their own addresses
 - [Secondaries](secondaries.md): copy zones to other servers, or from them
 - [DNSSEC](dnssec.md): sign a zone, so that resolvers can check the answers
+- [Run a fleet](fleet.md): one manager, and several servers that answer from memory
 
 ## Look after it
 
@@ -31,17 +32,23 @@ New here? [Get started](getting-started.md) takes you from nothing to a running 
 - [HTTP API](api.md): what the admin page does, for scripts
 - [Development](development.md): how the code is laid out, how to test it, and where to learn Blood
 
-## Two ways to run it
+## Three ways to run it
 
-Most of this manual depends on one choice, so make it first:
+It is one program, and its options decide how it runs. Make this choice first, because much of this manual depends on it:
 
-| | Zone files | Database (`--db`) |
-| --- | --- | --- |
-| Zones live in | text files that you edit | one SQLite file |
-| Change a record by | editing the file, then reloading | the admin page, the API or a dynamic update |
-| Good for | zones kept in Git, or made by another tool | everything else |
-| History and undo | no | yes |
-| Dynamic DNS, DNSSEC, copying zones from another server | no | yes |
-| Secondaries can copy zones | yes | yes |
+| | Static | Live | Fleet |
+| --- | --- | --- | --- |
+| Start it with | `--zones DIR` | `--db FILE` | `--db FILE --fleet ADDR` on the manager, `--join ADDR` on each node |
+| Zones live in | text files that you edit | one SQLite file | the manager's SQLite file, and the memory of every node |
+| Runs as | one server | one server | one manager and up to 32 nodes |
+| Change a record by | editing the file, then reloading | the web interface, the API or a dynamic update | the same, at the manager |
+| Web interface | shows zones, queries and charts | edits as well | edits as well, and shows every node |
+| History and undo | no | yes | yes |
+| Dynamic DNS, DNSSEC, copying zones from another server | no | yes | yes |
+| Other servers can copy zones | yes | yes | yes, from the manager |
+| If a server fails | [secondaries](secondaries.md) answer, if you have any | the same | the other nodes answer |
+| Good for | zones kept in Git, or made by another tool | a home, a lab, or a few domains | domains that need several servers, managed in one place |
 
-You can move from one to the other: `--seed` copies [zone files into a database](database.md), and [backups](backups.md) are zone files again.
+**Static** needs nothing but the program and the files. **Live** is what most of this manual describes. **Fleet** does all that Live does.
+
+You can move between them. `--seed` copies [zone files into a database](database.md#start-from-zone-files), and [backups](backups.md) are zone files again. A Live server becomes the manager of a fleet when you add `--fleet` to its options; its zones, keys and history stay.

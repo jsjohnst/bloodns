@@ -94,6 +94,16 @@ The `SOA` record counts as one out and one in, because its serial moves. `revers
 | `POST /api/stop-signing` | stop signing it, in the same form. **[Read this first](dnssec.md#stop-signing)** |
 | `GET /api/aliases` | the targets of ALIAS records, with their addresses |
 
+## Nodes
+
+On the manager of a [fleet](fleet.md):
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/nodes` | every node: its `state` (`synced`, `syncing`, `offline` or `waiting`), its totals, and what is wrong with it |
+| `POST /api/new-node` | add one: `{"name": "ns1"}`. The answer has its key, which is not shown again |
+| `POST /api/remove-node` | remove one, in the same form |
+
 ## The server
 
 | Request | What it does |
