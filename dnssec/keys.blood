@@ -6,6 +6,9 @@ priv const KEY_ALGORITHM: u8 = 13
 /// Signatures hold for a whole number of these, so all servers of a zone give out the same ones.
 pub const PERIOD_SECONDS: i64 = 604_800
 
+/// The week of a key that came from a backup and has not signed since.
+pub const RESTORED_PERIOD: i64 = -1
+
 /// One key that signs both the zone and the key set itself.
 pub struct SigningKey {
     priv secret: [u8; 32],

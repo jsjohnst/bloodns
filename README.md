@@ -313,7 +313,7 @@ With DNSSEC, resolvers can check that answers come from you and were not changed
 
 1. On the admin page, under **Signed zones**, choose **Sign a zone**. The server makes a key, and from then on signs what it sends to anyone who asks for signatures. For everyone else nothing changes.
 2. If the zone has [secondaries](#secondaries), wait until all of them have the signed version.
-3. Give the DS record that the page shows to the registrar of your domain. Some ask for the DNSKEY record instead. For a zone below another one of yours, add the DS record to that one.
+3. Give the DS record that the page shows to the registrar of your domain. Some ask for the DNSKEY record instead. For a zone below another one of yours, add the DS record to that one, beside the NS records for it that must be there.
 4. Check the result at [dnsviz.net](https://dnsviz.net).
 
 **To stop, go the other way round.** First have the registrar remove the DS record, wait a day or two until resolvers have forgotten it, and only then choose **Stop**. While the registrar still has a DS record that does not match, much of the internet cannot reach the domain at all. For the same reason the key of a deleted zone is kept, and signs the zone again if it comes back.
@@ -326,7 +326,7 @@ The keys are in the database. A [backup](#backups) has them in `dnssec-keys.seal
 - After you change the password, sign in once. Until then, backups are still sealed for the old one.
 - Whoever has a backup can try passwords on it, so choose one that cannot be guessed. Without the password nobody can get the keys back.
 
-To put the keys back, stop the server and run this. Then start it with the zones of the same backup:
+To put the keys back, stop the server and run this. Then start it with the zones of the same backup. The serial jumps to the current time, so that secondaries take the zone. If your serials are dates (`2026122701`), they may still be behind: raise the serial above the one that the secondaries have.
 
 ```sh
 ./build/bloodns --db bloodns.db --restore-keys backups/2026-12-28T030000Z/dnssec-keys.sealed   # type the password, Enter, Ctrl-D

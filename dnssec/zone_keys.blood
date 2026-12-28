@@ -10,6 +10,8 @@ pub struct SignedZoneView {
     /// The data of the `DNSKEY` record, which some registrars want instead.
     pub dnskey: str,
     pub created_at_ms: i64,
+    /// What is wrong with the key, empty if nothing is.
+    pub error: str,
 }
 
 /// What a backup can hold of the keys.
@@ -26,7 +28,7 @@ pub service ZoneKeys {
     fn list() -> Vec<SignedZoneView> fails { StoreError }
     /// A new key, which is not in use yet.
     fn create() -> SigningKey fails { Fault }
-    /// Drops the key of a zone that is no longer here.
+    /// Drops the key of a zone that is no longer here, or a damaged one.
     fn forget(origin: Name) fails { Fault, StoreError }
     /// Has backups sealed for `password`, which was just found to be right.
     fn seal_for(password: str) fails { StoreError }
@@ -41,14 +43,19 @@ pub layer ZoneKeys.None: ZoneKeys {
     fn sealed() -> SealedKeys fails { StoreError } { .Nothing }
 }
 
-pub layer ZoneKeys.Stored: ZoneKeys needs { sql.Db, std.sys.Clock, std.sys.Random } {
+pub layer ZoneKeys.Stored: ZoneKeys needs { sql.Db, std.Log, std.sys.Random } {
     fn list() -> Vec<SignedZoneView> fails { StoreError } {
         let out: Vec<SignedZoneView> = []
         for row in key_rows() catch { e => fail StoreError { message: "$e" } } {
-            let (origin, held) = row.parse() catch { Fault { message } => fail StoreError { message } }
+            let (origin, held) = row.parse() catch {
+                Fault { message } => {
+                    out.push(SignedZoneView { zone: row.zone.clone(), ds: "", dnskey: "", created_at_ms: row.created_at_ms, error: message })
+                    continue
+                },
+            }
             let public = held.key.dnskey()
             out.push(SignedZoneView {
-                zone: origin.text(), ds: held.key.ds_text(origin), created_at_ms: row.created_at_ms,
+                zone: origin.text(), ds: held.key.ds_text(origin), created_at_ms: row.created_at_ms, error: "",
                 dnskey: "257 3 13 ${std.enc.base64_str(public[4..], .Standard)}",
             })
         }
@@ -61,6 +68,12 @@ pub layer ZoneKeys.Stored: ZoneKeys needs { sql.Db, std.sys.Clock, std.sys.Rando
 
     fn forget(origin: Name) fails { Fault, StoreError } {
         let zone = origin.text()
+        // A zone with a damaged key is not served, and this is how to give up on the key.
+        let is_damaged = try { stored_key(zone)? is .None } catch { Fault { .. } => true, e => fail StoreError { message: "$e" } }
+        if is_damaged {
+            let _ = sql"DELETE FROM zone_keys WHERE zone = $zone".exec() catch { e => fail StoreError { message: "$e" } }
+            return
+        }
         let gone = sql"DELETE FROM zone_keys WHERE zone = $zone AND NOT EXISTS (SELECT 1 FROM zones WHERE name = $zone)".exec() catch { e => fail StoreError { message: "$e" } }
         if gone == 0 { fail Fault { message: "$origin is not signed here" } }
     }
@@ -80,7 +93,12 @@ pub layer ZoneKeys.Stored: ZoneKeys needs { sql.Db, std.sys.Clock, std.sys.Rando
         let .Some(seal) = read_seal() catch { e => fail StoreError { message: "cannot read how to seal the DNSSEC keys: $e" } } else { return .NoPassword }
         let lines: Vec<str> = []
         for row in rows {
-            let (origin, held) = row.parse() catch { Fault { message } => fail StoreError { message } }
+            let (origin, held) = row.parse() catch {
+                Fault { message } => {
+                    std.Log.error("a DNSSEC key is not in the backup", [.Str("zone", row.zone), .Str("error", message)])
+                    continue
+                },
+            }
             lines.push("$origin 13 ${held.key.secret_text()}")
         }
         .Sealed(seal.close(std.text.join(lines, "\n")) ?? fail StoreError { message: "cannot seal the DNSSEC keys" })
@@ -111,6 +129,9 @@ pub fn stored_key(zone: str) -> Option<KeyInUse> needs { sql.Db } fails { sql.Er
     if rows.is_empty() { return .None }
     .Some(rows[0].parse()?.1.clone())
 }
+
+/// The stored secret of the key of `zone`, empty without one.
+pub fn stored_secret(zone: str) -> sql.Query { sql"SELECT ifnull(max(secret), '') FROM zone_keys WHERE zone = $zone" }
 
 /// What an edit does to the key of its zone.
 pub enum KeyChange {
@@ -156,12 +177,13 @@ pub fn restore_keys(text: str, password: str) -> RestoredKeys needs { sql.Db, st
     for (origin, key) in found {
         let zone = origin.text()
         if sql"SELECT count(*) FROM copied_zones WHERE name = $zone".scalar<i64>()? != 0 { fail Fault { message: "$origin is copied from another server, so it cannot be signed here" } }
-        if stored_key(zone)? is .Some(held) {
+        // A damaged one is replaced.
+        let present: Option<KeyInUse> = stored_key(zone) catch { Fault { .. } => .None, e => fail e }
+        if present is .Some(held) {
             if !held.key.is_same(key) { out.kept.push(origin.clone()) }
             continue
         }
-        // Week 0 has the server sign anew at once, with a newer serial.
-        sql.tx_write(|mut tx: sql.Tx| -> () { change_key(mut tx, zone, .Put(KeyInUse { key: key.clone(), period: 0 }), now_ms)? })?
+        sql.tx_write(|mut tx: sql.Tx| -> () { change_key(mut tx, zone, .Put(KeyInUse { key: key.clone(), period: RESTORED_PERIOD }), now_ms)? })?
         out.added.push(origin.clone())
     }
     out

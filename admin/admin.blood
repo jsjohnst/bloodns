@@ -609,6 +609,8 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             Fault { message } => fail problem(422, "bad_signing", message, []),
             StoreError { message } => fail problem(500, "storage", message, []),
         }
+        // A zone that did not load because of its key does now.
+        let _ = reload_zones(caller_name(authorization, cookie)) catch { StoreError { message } => fail problem(500, "storage", message, []) }
         http.Response.no_content()
     }
 

@@ -102,9 +102,13 @@ pub fn Zone.signing_answer(z: Zone, name: Name, record_type: RecordType) -> Opti
         return .Some(Answer { code: .NoError, authoritative: true, sections: Sections { answers: [z.dnskey_record(s)] } })
     }
     if !(record_type is .Nsec) || z.delegation(name, record_type) is .Some(_) { return .None }
-    let place = s.place(name)
-    if s.chain[place].name != name { return .None }
-    .Some(Answer { code: .NoError, authoritative: true, sections: Sections { answers: [z.nsec_record(s, place, .None)] } })
+    // A name that a wildcard answers for has its link too.
+    let source = z.source_of(name, record_type)
+    let place = s.place(source)
+    if s.chain[place].name != source || source != name && !source.is_wildcard() { return .None }
+    let link = z.nsec_record(s, place, .None)
+    link.owner = name.clone()
+    .Some(Answer { code: .NoError, authoritative: true, sections: Sections { answers: [link] } })
 }
 
 priv fn Zone.dnskey_record(z: Zone, s: ZoneSigning) -> Record {
@@ -115,7 +119,7 @@ priv fn Zone.dnskey_record(z: Zone, s: ZoneSigning) -> Record {
 priv fn Zone.nsec_record(z: Zone, s: ZoneSigning, place: u64, missing: Option<RecordType>) -> Record needs { Aliases } {
     let name = s.chain[place].name.clone()
     let codes: Vec<u16> = []
-    if z.nodes.get_view(name) is .Some(node) {
+    if !z.is_cut(name) && z.nodes.get_view(name) is .Some(node) {
         // Beside an ALIAS there are the addresses of its target, which can change at any time.
         if node.set(.Alias) is .Some(set) && set.data[0] is .Alias(target) {
             for kind in [RecordType.A, RecordType.Aaaa] {
@@ -129,13 +133,20 @@ priv fn Zone.nsec_record(z: Zone, s: ZoneSigning, place: u64, missing: Option<Re
     z.link_record(s, place, codes)
 }
 
+/// Whether the zone hands `name` over to other servers.
+priv fn Zone.is_cut(z: Zone, name: Name) -> bool { name != z.origin && !z.record_set(name, .Ns).is_empty() }
+
 /// The link at `place`, with the types that the zone has there and `more`.
-priv fn Zone.link_record(z: Zone, s: ZoneSigning, place: u64, more: Vec<u16>) -> Record {
+pub fn Zone.link_record(z: Zone, s: ZoneSigning, place: u64, more: Vec<u16>) -> Record {
     let name = s.chain[place].name.clone()
     let codes: Vec<u16> = [46, 47]
     if name == z.origin { codes.push(48) }
     for code in more { codes.push(code) }
-    if z.nodes.get_view(name) is .Some(node) { for set in node.sets { codes.push(set.record_type.code()) } }
+    let is_cut = z.is_cut(name)
+    if z.nodes.get_view(name) is .Some(node) {
+        // At a delegation the other records belong to the other zone.
+        for set in node.sets { if !is_cut || set.record_type is .Ns | .Ds { codes.push(set.record_type.code()) } }
+    }
     codes.sort()
     let bytes = s.chain[(place + 1) % s.chain.len()].name.as_wire().to_vec()
     push_type_bitmap(mut bytes, codes)
@@ -290,7 +301,7 @@ pub fn Zone.transfer_records(z: Zone) -> Vec<Record> needs { Signatures, std.sys
     let nodes = z.nodes.values_view()
     for i in 0..names.len() {
         let is_foreign = z.delegation(names[i], .Ds) is .Some(_)
-        let is_cut = names[i] != z.origin && nodes[i].set(.Ns) is .Some(_)
+        let is_cut = z.is_cut(names[i])
         for set in nodes[i].sets {
             let records: Vec<Record> = []
             push_set(mut records, names[i], set)
@@ -314,10 +325,10 @@ pub fn keep_signed(stop: std.tasks.CancelToken) needs { Zones, Telemetry, std.Lo
     // When to try a zone again that could not be stored.
     let later: Map<str, i64> = Map.new()
     while !stop.is_cancelled() {
-        for origin in stale_zones() {
+        for (origin, least_serial) in stale_zones() {
             let zone = origin.text()
             if (later.get_cloned(zone) ?? i64.MIN) > steady_ms() { continue }
-            let _ = edit_zone(origin, .Renew, false, "weekly DNSSEC signatures") catch {
+            let _ = edit_zone(origin, .Renew { least_serial }, false, "weekly DNSSEC signatures") catch {
                 e => {
                     let error = e.text()
                     std.Log.error("signatures not renewed; trying again in ten minutes", [.Str("zone", zone), .Str("error", error)])
@@ -330,13 +341,19 @@ pub fn keep_signed(stop: std.tasks.CancelToken) needs { Zones, Telemetry, std.Lo
     }
 }
 
-priv fn stale_zones() -> Vec<Name> needs { Zones, std.sys.Clock } {
+/// The zones that need new signatures, with the serial to have at least, or 0. A backup is older than what the
+/// secondaries of its zones have, so after a restore the serial jumps to the time.
+priv fn stale_zones() -> Vec<(Name, u32)> needs { Zones, std.sys.Clock } {
     let now = current_period()
     let catalog = Zones.current()
     defer Shared.release(move catalog)
     catalog.with { c =>
-        let out: Vec<Name> = []
-        for f in c.files { if f.zone() is .Some(z) && z.signing is .Some(s) && s.held.period != now { out.push(z.origin.clone()) } }
+        let out: Vec<(Name, u32)> = []
+        for f in c.files {
+            if f.zone() is .Some(z) && z.signing is .Some(s) && s.held.period != now {
+                out.push((z.origin.clone(), if s.held.period == RESTORED_PERIOD { clock_field(std.time.wall_ns() / 1_000_000_000) } else { 0 }))
+            }
+        }
         out
     }
 }

@@ -209,6 +209,8 @@ priv struct ChangeNote {
     /// Which copied zone this is, 0 for none.
     copy_id: i64 = 0,
     key: KeyChange = .Keep,
+    /// The secret of the key that the edit went by, empty for none. Without this, any will do.
+    secret_before: Option<str> = .None,
 }
 
 /// Stores the change from `old` to `new` in one transaction. Without `old`, any rows the zone has are
@@ -221,6 +223,8 @@ priv fn write_zone_rows(origin: Name, old: Option<Zone>, new: Option<Zone>, note
     sql.tx_write(|mut tx: sql.Tx| -> () {
         // It may have become a copy, or stopped being one, since the edit was worked out.
         if tx.scalar<i64>(sql"SELECT ifnull(max(id), 0) FROM copied_zones WHERE name = $name")? != note.copy_id { fail sql.Error.Constraint }
+        // The key may have been dropped since.
+        if note.secret_before is .Some(secret) && tx.scalar<str>(stored_secret(name))? != secret { fail sql.Error.Constraint }
         record_change(mut tx, origin, note.before, new, note.by, note.at_ms)?
         change_key(mut tx, name, note.key, note.at_ms)?
         let ids = [z.id for z in tx.query_as<StoredZone>(zones_query())? if z.origin() == name]
@@ -520,7 +524,7 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     // A stored zone that never loaded can still be dropped.
     let is_broken = old is .None && catalog.files.any({ f => f.file == source })
     let made: Option<Zone> = if edit is .Delete | .Expire { .. } && is_broken { .None } else { edit.apply(origin, old)? }
-    let (signing, key_change) = signing_after(origin, edit)?
+    let (signing, key_change, secret_before) = signing_after(origin, edit)?
     let new: Option<Zone> = if made is .Some(zone) { .Some(zone.signed_with(signing) catch { e => fail .Invalid { message: e.message } }) } else { .None }
     let (added, removed) = difference(records_of(new), records_of(old))
     let summary = EditSummary {
@@ -530,13 +534,20 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
         warnings: if new is .Some(zone) { zone.warnings() } else { [] },
         reverse: [],
     }
+    let after = catalog.with_zone(source, origin, new.clone(), std.time.wall_ns() / 1_000_000)
+    for (child, parent) in after.lost_children() {
+        if child != origin && parent != origin { continue }
+        let problem = "$parent is signed and has no NS records for $child, which this server has too; resolvers that check signatures will not find $child until $parent has them"
+        if edit is .Sign(_) { fail .Invalid { message: problem } }
+        summary.warnings.push(problem)
+    }
     check_storable(added)?
     // While an older version is served the rows are something else, so write them all.
     let is_stored = catalog.files.any({ f => f.holds(origin) && f.error() is .None })
     if is_stored && new is .Some(_) && added.is_empty() && removed.is_empty() { return StoredEdit { summary, added, removed, catalog: .None } }
     let now_ms = std.time.wall_ns() / 1_000_000
     if !dry_run {
-        let note = ChangeNote { before: old.clone(), by: by.clone(), at_ms: now_ms, copy_id: asked, key: key_change }
+        let note = ChangeNote { before: old.clone(), by: by.clone(), at_ms: now_ms, copy_id: asked, key: key_change, secret_before }
         write_zone_rows(origin, if is_stored { old } else { .None }, new, note) catch {
             e => fail .Storage { message: "cannot write the database: $e" },
         }
@@ -546,27 +557,31 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
 
 /// The key that signs the zone after `edit`, and what to store about it. The key of a dropped zone stays: its
 /// parent may still say that the zone is signed when it comes back.
-priv fn signing_after(origin: Name, edit: ZoneEdit) -> (Option<KeyInUse>, KeyChange) needs { sql.Db, std.sys.Clock } fails { EditError } {
+priv fn signing_after(origin: Name, edit: ZoneEdit) -> (Option<KeyInUse>, KeyChange, Option<str>) needs { sql.Db, std.sys.Clock } fails { EditError } {
+    // Even with a damaged key.
+    if edit is .Delete | .Expire { .. } { return (.None, .Keep, .None) }
+    if edit is .StopSigning {
+        let is_signed = has_key(origin) catch { e => fail .Storage { message: "cannot read the DNSSEC keys: $e" } }
+        if is_signed { return (.None, .Drop, .None) }
+    }
     let held = stored_key(origin.text()) catch {
         Fault { message } => fail .Storage { message },
         e => fail .Storage { message: "cannot read the DNSSEC keys: $e" },
     }
+    let secret: Option<str> = .Some(if held is .Some(h) { h.key.secret_text() } else { "" })
     match edit {
         .Sign(key) => {
             if held is .Some(_) { fail .Invalid { message: "$origin is signed already" } }
             let next = KeyInUse { key: key.clone(), period: current_period() }
-            (.Some(next.clone()), .Put(next))
+            (.Some(next.clone()), .Put(next), secret)
         },
-        .StopSigning => {
-            if held is .None { fail .Invalid { message: "$origin is not signed here" } }
-            (.None, .Drop)
-        },
-        .Renew => {
+        .StopSigning => fail .Invalid { message: "$origin is not signed here" },
+        .Renew { .. } => {
             let .Some(h) = held else { fail .Invalid { message: "$origin is not signed here" } }
             let next = KeyInUse { key: h.key.clone(), period: current_period() }
-            (.Some(next.clone()), .Put(next))
+            (.Some(next.clone()), .Put(next), secret)
         },
-        _ => (held, .Keep),
+        _ => (held, .Keep, secret),
     }
 }
 

@@ -689,7 +689,7 @@ async function loadSigned() {
   signedShown = latest;
   signed = found;
   fill($("signed"), signed.map(z => {
-    const tr = row(cell(z.zone), cell(new Date(z.created_at_ms).toLocaleString()), cell(z.ds, "data"), cell(z.dnskey, "data"), cell("", "actions"));
+    const tr = row(cell(z.zone), cell(new Date(z.created_at_ms).toLocaleString()), cell(z.error || z.ds, z.error ? "bad" : "data"), cell(z.dnskey, "data"), cell("", "actions"));
     tr.lastChild.append(action("Stop", "Stop signing " + z.zone, () => stopSigning(z)));
     return tr;
   }), 5, "No zone is signed");

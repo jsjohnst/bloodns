@@ -21,7 +21,7 @@ pub enum ZoneEdit {
     Sign(SigningKey),
     StopSigning,
     /// Makes new signatures. As with the two before, the serial moves, so that secondaries fetch the zone again.
-    Renew,
+    Renew { least_serial: u32 },
 }
 
 @derive(Eq, Show)
@@ -108,10 +108,11 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
             let .Some(zone) = old else { fail .NoZone }
             request.apply(zone)?
         },
-        .Sign(_) | .StopSigning | .Renew => {
+        .Sign(_) | .StopSigning | .Renew { .. } => {
             let .Some(zone) = old else { fail .NoZone }
             let records = zone.records()
             raise_serial(mut records, zone)
+            if edit is .Renew { least_serial } { raise_serial_to(mut records, least_serial) }
             return .Some(assemble(origin, move records)?)
         },
     }
@@ -140,6 +141,18 @@ pub fn is_newer_serial(a: u32, b: u32) -> bool {
 /// Raises the serial past the one in `old` if the records changed and the edit did not do so itself.
 priv fn advance_serial(mut records: Vec<Record>, old: Zone) {
     if has_changed(records, old.records()) { raise_serial(mut records, old) }
+}
+
+/// Makes `serial` the zone's, if it is newer.
+priv fn raise_serial_to(mut records: Vec<Record>, serial: u32) {
+    if serial == 0 { return }
+    for i in 0..records.len() {
+        if records[i].data is .Soa(soa) && is_newer_serial(serial, soa.serial) {
+            let next = soa.clone()
+            next.serial = serial
+            records[i].data = .Soa(next)
+        }
+    }
 }
 
 priv fn raise_serial(mut records: Vec<Record>, old: Zone) {

@@ -23,7 +23,7 @@ test "names sort as RFC 4034 wants" {
     }
 }
 
-priv const SIGNED_ZONE: str = "$$TTL 300\n@ SOA ns . 1 7200 3600 1209600 60\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.2\nalias CNAME gone\n*.wild A 192.0.2.3\nwild TXT x\na.b.c TXT deep\nsub NS ns.sub\nns.sub A 192.0.2.4\nsafe NS ns.sub\nsafe DS 1 13 2 B4C8C1FE2E7477127B27115656AD6256F424625BF5C1E2770CE6D6E37DF61D17\nold DNAME www\ntop ALIAS www\n"
+priv const SIGNED_ZONE: str = "$$TTL 300\n@ SOA ns . 1 7200 3600 1209600 60\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.2\nalias CNAME gone\n*.wild A 192.0.2.3\nwild TXT x\na.b.c TXT deep\nsub NS ns.sub\nsub A 192.0.2.5\nns.sub A 192.0.2.4\nsafe NS ns.sub\nsafe DS 1 13 2 B4C8C1FE2E7477127B27115656AD6256F424625BF5C1E2770CE6D6E37DF61D17\nold DNAME www\ntop ALIAS www\n"
 
 /// `answer` as `OWNER TYPE`, and for a signature or a link of the chain what it covers or the next name.
 priv fn outline(records: Vec<Record>) -> str fails { NameError } {
@@ -72,6 +72,7 @@ test "each kind of answer comes with the proof it needs" {
             ("@", RecordType.Dnskey, "@ DNSKEY, sig(DNSKEY)", ""),
             ("sub", RecordType.Nsec, "", "sub NS, sub>top, sig(NSEC)"),
             ("www", RecordType.Nsec, "www>@, sig(NSEC)", ""),
+            ("x.wild", RecordType.Nsec, "x.wild>www, sig(NSEC)", "*.wild>www, sig(NSEC)"),
             ("www", RecordType.Any, "www HINFO, sig(HINFO)", ""),
         ] {
             let answer = zone.sign_answer(kind, answer_question(catalog, Name.parse(name, origin)?, kind, CLASS_IN))
@@ -81,6 +82,9 @@ test "each kind of answer comes with the proof it needs" {
         // A secondary gets a signature for each set of the zone's own, and none for what belongs to others.
         let all = outline(zone.transfer_records())?
         assert all.contains("ns.sub A, ") && !all.contains("ns.sub A, sig") && !all.contains("sub NS, sig") && all.contains("safe DS, sig(DS)")
+        // Glue at the cut itself is not in its list of types.
+        let cut = zone.link_record(zone.signing ?? fail std.NotFound {}, 6, [])
+        assert cut.owner == Name.parse("sub", origin)? && cut.data == .Raw { record_type: .Nsec, bytes: [3, 't', 'o', 'p', 1, 'z', 4, 't', 'e', 's', 't', 0, 0, 6, 0x20, 0, 0, 0, 0, 3] }
         assert all.contains("@ NS, sig(NS)") && all.contains("@ DNSKEY, sig(DNSKEY)") && all.contains("www>@")
     }
 }
@@ -136,8 +140,8 @@ test "a zone stays signed across edits, reloads and its removal, and a backup br
             // The week turns.
             assert stale_zones().is_empty()
             std.sys.Clock.sleep(std.time.seconds(PERIOD_SECONDS))
-            assert stale_zones() == [example()?]
-            let _ = Zones.edit(example()?, .Renew, false, "test")?
+            assert stale_zones() == [(example()?, 0)]
+            let _ = Zones.edit(example()?, .Renew { least_serial: 0 }, false, "test")?
             assert stale_zones().is_empty()
 
             assert ZoneKeys.sealed()? is .NoPassword
@@ -155,9 +159,40 @@ test "a zone stays signed across edits, reloads and its removal, and a backup br
             let _ = import_zone(plain, true)?
             let _ = Zones.reload()?
             // The restored key asks for new signatures, and so for a new serial.
-            assert stale_zones() == [example()?]
+            let restored = stale_zones()
+            assert restored.len() == 1 && restored[0].1 == (PERIOD_SECONDS).to_u32()
+            assert Zones.edit(example()?, .Renew { least_serial: restored[0].1 }, false, "test")?.serial == PERIOD_SECONDS.to_u32()
             let _ = Zones.edit(example()?, .StopSigning, false, "test")?
             assert ZoneKeys.list()?.is_empty() && stale_zones().is_empty()
+        }
+    }
+}
+
+test "a signed zone must delegate the zones below it, and a damaged key harms no other zone" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        provide { Zones.Database(true), ZoneKeys.Stored } {
+            let plain = "@ 60 SOA ns . 1 2 3 4 5\n@ 60 NS ns\nns 60 A 192.0.2.1"
+            let _ = import_zone(plain, true)?
+            let child = Name.parse("sub.example.com.", Name.root())?
+            let _ = Zones.edit(child, .Import { records: read_records(plain, child)?, replace: true }, false, "test")?
+            let refused = (try Zones.edit(example()?, .Sign(ZoneKeys.create()?), false, "test")).err()
+            assert refused is .Some(e) && e.text().contains("no NS records for sub.example.com.")
+            let ns = line("sub 60 NS ns.sub")?
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [ns.clone()] }, false, "test")?
+            let _ = Zones.edit(example()?, .Sign(ZoneKeys.create()?), false, "test")?
+            let _ = Zones.edit(child, .Sign(ZoneKeys.create()?), false, "test")?
+            assert Zones.edit(example()?, .Change { remove: [ns], add: [] }, true, "test")?.warnings.any({ w => w.contains("no NS records") })
+
+            ZoneKeys.seal_for("correct horse battery")?
+            let _ = sql"UPDATE zone_keys SET secret = 'AAAA' WHERE zone = ${child.text()}".exec()?
+            assert Zones.reload()?.broken == 1
+            let listed = ZoneKeys.list()?
+            assert listed.len() == 2 && listed[0].error.is_empty() && !listed[1].error.is_empty()
+            let .Sealed(text) = ZoneKeys.sealed()? else { fail std.NotFound {} }
+            assert !open_sealed(text, "correct horse battery")?.contains("sub.")
+            ZoneKeys.forget(child)?
+            assert Zones.reload()?.broken == 0 && ZoneKeys.list()?.len() == 1
         }
     }
 }

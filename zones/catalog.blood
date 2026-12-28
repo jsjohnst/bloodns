@@ -124,6 +124,19 @@ pub fn Catalog.zone_answering(c: Catalog, name: Name, record_type: RecordType) -
     c.zone_for(name)
 }
 
+/// Zones here below a signed zone here that does not delegate them, each with that zone. The signed one proves that
+/// they do not exist.
+pub fn Catalog.lost_children(c: Catalog) -> Vec<(Name, Name)> {
+    let out: Vec<(Name, Name)> = []
+    for f in c.files {
+        let .Some(child) = f.zone() else { continue }
+        let above = child.origin.parent() ?? continue
+        let .Some(parent) = c.zone_for(above) else { continue }
+        if parent.signing is .Some(_) && parent.delegation(child.origin, .A) is .None { out.push((child.origin.clone(), parent.origin.clone())) }
+    }
+    out
+}
+
 /// Counts for logs, metrics and the admin interface.
 @derive(Copy, Eq, Show, std.Json)
 pub struct CatalogSummary {
