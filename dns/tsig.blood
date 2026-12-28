@@ -59,7 +59,7 @@ pub struct Tsig {
     pub key: Name,
     algorithm: Name,
     /// Unix seconds.
-    signed_at: u64,
+    pub signed_at: u64,
     fudge: u16,
     mac: Vec<u8>,
     original_id: u16,
@@ -116,6 +116,9 @@ priv fn read_block(packet: [u8], mut at: u64) -> Vec<u8> fails { NameError } {
     at += size
     block
 }
+
+/// The MAC as text. No two messages share it, unless one is a copy of the other.
+pub fn Tsig.mac_text(t: Tsig) -> str { std.enc.hex_str(t.mac) }
 
 /// The most bytes that [[sign_reply]] adds.
 pub fn Tsig.reply_bytes(t: Tsig) -> u64 { t.key.as_wire().len() + t.algorithm.as_wire().len() + 96 }

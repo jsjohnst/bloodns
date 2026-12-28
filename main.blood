@@ -68,7 +68,7 @@ priv fn import_files(options: Options) needs { sql.Db, std.sys.Fs, std.sys.Clock
 
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, ReplyLimit, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, SeenUpdates, ReplyLimit, AdminAccess }
     fails { sql.Error, std.sys.IoError }
 {
     provide { sql.sqlite.Open(path, .{}) } {
@@ -80,7 +80,7 @@ priv fn serve_database(path: str, options: Options, info: ServerInfo)
 
 /// Serves the zones from the database or from zone files, as asked.
 priv fn serve(options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, ReplyLimit, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, SeenUpdates, ReplyLimit, AdminAccess }
     fails { Stop, std.sys.IoError }
 {
     let .Some(path) = options.db else {
@@ -98,7 +98,7 @@ priv fn serve(options: Options, info: ServerInfo)
 
 /// Decides who may use the admin interface, and serves.
 priv fn serve_to_callers(options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, ReplyLimit }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, SeenUpdates, ReplyLimit }
     fails { Stop, StoreError, std.sys.IoError }
 {
     if options.admin_login is .Some(path) {
@@ -155,7 +155,7 @@ priv fn start(options: Options) -> u8
         started_at_ms: std.time.wall_ns() / 1_000_000,
     }
     let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
-    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, UpdateKeys.File(options.update_keys) } {
+    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, UpdateKeys.File(options.update_keys), SeenUpdates.Live } {
         if options.rate_limit == 0 {
             provide { ReplyLimit.Off } { serve_to_callers(options, info)? }
         } else {

@@ -176,7 +176,7 @@ send
 END
 ```
 
-`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. A captured update could be sent again within those 5 minutes; a client that minds can add a `prereq` line. The file holds secrets, so make it readable only by the server. `SIGHUP` reads it again. The `http` update protocols of commercial Dynamic DNS services are not supported.
+`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. Each update is carried out once: a copy of it, sent by a client that missed the reply or by someone who captured it, only gets the first result again. An update signed before the server started is refused with `BADTIME`, since the server may have carried it out before; send it again. A client whose clock runs ahead is not protected across a restart. The file holds secrets, so make it readable only by the server. `SIGHUP` reads it again. The `http` update protocols of commercial Dynamic DNS services are not supported.
 
 ## Signals
 

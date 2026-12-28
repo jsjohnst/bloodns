@@ -87,7 +87,7 @@ pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, cl
 /// Answers `packet`, a query or a dynamic update, and records it for the admin interface. No reply comes
 /// back if there is none to give, or if the client has had enough of them.
 pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Option<Vec<u8>>
-    needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, SeenUpdates, ReplyLimit, std.Log, std.sys.Clock }
 {
     let started = std.sys.Clock.now()
     let from: Option<str> = if client is .Some(address) { .Some(address.text()) } else { .None }
