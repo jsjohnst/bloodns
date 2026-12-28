@@ -1,0 +1,14 @@
+# An example configuration for Prometheus. Start it next to this file:
+#   prometheus --config.file=prometheus.yml
+global:
+  scrape_interval: 15s
+rule_files:
+  - bloodns-alerts.yml
+scrape_configs:
+  - job_name: bloodns
+    static_configs:
+      - targets: ["127.0.0.1:8053"]
+    # With --admin-login, make a token with `bloodns --new-token prometheus`, end its line in the login
+    # file with ` read`, and put the token itself in this file:
+    # authorization:
+    #   credentials_file: bloodns.token

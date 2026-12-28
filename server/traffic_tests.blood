@@ -1,0 +1,32 @@
+namespace bloodns
+
+priv const MINUTE_MS: i64 = 60_000
+
+test "traffic is counted by the minute and summed into points" {
+    let t = Traffic.empty()
+    t.count_reply(100 * MINUTE_MS, "NOERROR")
+    t.count_reply(100 * MINUTE_MS + 59_999, "NXDOMAIN")
+    t.count_reply(102 * MINUTE_MS, "REFUSED")
+    // The clock was set back.
+    t.count_limited(90 * MINUTE_MS)
+    let hour = t.view(103 * MINUTE_MS, 99 * MINUTE_MS + 5, 60)
+    assert hour.step_minutes == 1 && hour.points.map({ p => p.queries }) == [0u64, 2, 0, 1, 0]
+    assert hour.points[1].not_found == 1 && hour.points[1].at_ms == 100 * MINUTE_MS
+    assert hour.points[3].errors == 1 && hour.points[3].limited == 1
+    let day = t.view(103 * MINUTE_MS, 0, 1440)
+    assert day.step_minutes == 8 && day.points.len() == 13 && day.points[12].queries == 3
+    assert t.view(103 * MINUTE_MS, 0, 2).points.len() == 2
+    // Whatever a caller asks for, there are only so many points.
+    for minutes in [i64.MIN, -1, 0, 1, 179, 180, 181, 10_080, i64.MAX] {
+        assert t.view(20_000 * MINUTE_MS, 0, minutes).points.len() <= 181
+    }
+}
+
+test "traffic keeps a week" {
+    let t = Traffic.empty()
+    for i in 0..12_500i64 { t.count_reply(i * MINUTE_MS, "NOERROR") }
+    assert t.minutes.len() <= MAX_MINUTES + 1000 && t.minutes.len() >= MAX_MINUTES
+    let total: u64 = 0
+    for p in t.view(12_499 * MINUTE_MS, 0, 10_080).points { total += p.queries }
+    assert total >= 10_000
+}

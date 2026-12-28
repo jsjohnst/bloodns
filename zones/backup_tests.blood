@@ -91,3 +91,8 @@ test "the last backup of a zone that does not load is kept, and the root zone ha
         provide { Zones.Directory("zones") } { assert make_backup(test_plan(2), 9 * DAY_MS)?.0 == "1970-01-10T000000Z" }
     }
 }
+
+test "the name of a backup tells when it was made" {
+    for seconds in [0i64, 1_798_425_005, 951_868_799] { assert backup_seconds(backup_name(seconds * 1000)) == .Some(seconds) }
+    assert backup_seconds("2026-13-45T000000Z") is .None && backup_seconds("notes") is .None
+}

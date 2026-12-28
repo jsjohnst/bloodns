@@ -1,0 +1,85 @@
+/// What the server was asked, minute by minute, for the charts of the admin page.
+namespace bloodns
+
+/// A week. It is kept in memory only.
+priv const MAX_MINUTES: u64 = 10_080
+/// Points in one chart at most.
+priv const MAX_POINTS: i64 = 180
+
+@derive(Copy)
+priv struct Minute {
+    /// Minutes since 1970.
+    at: i64,
+    queries: u64,
+    not_found: u64,
+    errors: u64,
+    limited: u64,
+}
+
+/// Minutes in which something happened, oldest first.
+pub struct Traffic {
+    minutes: Vec<Minute>,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct TrafficPoint {
+    /// When the point starts.
+    pub at_ms: i64,
+    pub queries: u64,
+    /// Answered with NXDOMAIN.
+    pub not_found: u64,
+    /// Answered with any other error, such as REFUSED or SERVFAIL.
+    pub errors: u64,
+    /// UDP replies dropped or cut short.
+    pub limited: u64,
+}
+
+/// Counts over some time, each for `step_minutes`. The last one is still being counted.
+@derive(std.Json, Eq, Show)
+pub struct TrafficView {
+    pub step_minutes: i64,
+    pub points: Vec<TrafficPoint>,
+}
+
+pub fn Traffic.empty() -> Traffic { Traffic { minutes: [] } }
+
+/// The minute to count in now. A clock that was set back goes on in the latest one.
+priv fn Traffic.current(mut t: Traffic, at_ms: i64) -> u64 {
+    let at = at_ms / 60_000
+    if t.minutes.is_empty() || t.minutes[t.minutes.len() - 1].at < at {
+        if t.minutes.len() >= MAX_MINUTES + 1000 { t.minutes = t.minutes.view_of()[1000..].to_vec() }
+        t.minutes.push(Minute { at, queries: 0, not_found: 0, errors: 0, limited: 0 })
+    }
+    t.minutes.len() - 1
+}
+
+pub fn Traffic.count_reply(mut t: Traffic, at_ms: i64, code: str) {
+    let i = t.current(at_ms)
+    t.minutes[i].queries += 1
+    if code == "NXDOMAIN" { t.minutes[i].not_found += 1 } else if code != "NOERROR" { t.minutes[i].errors += 1 }
+}
+
+pub fn Traffic.count_limited(mut t: Traffic, at_ms: i64) {
+    let i = t.current(at_ms)
+    t.minutes[i].limited += 1
+}
+
+/// The last `minutes` up to `now_ms`, but nothing before `since_ms`, when counting began.
+pub fn Traffic.view(t: Traffic, now_ms: i64, since_ms: i64, minutes: i64) -> TrafficView {
+    let wanted = std.num.clamp(minutes, 1, MAX_MINUTES.to_i64())
+    let step = (wanted + MAX_POINTS - 1) / MAX_POINTS
+    let last = now_ms / 60_000 / step
+    let first = std.num.max(last - wanted / step + 1, since_ms / 60_000 / step)
+    let points: Vec<TrafficPoint> = []
+    for i in first..last + 1 { points.push(TrafficPoint { at_ms: i * step * 60_000, queries: 0, not_found: 0, errors: 0, limited: 0 }) }
+    for m in t.minutes {
+        let i = m.at / step
+        if i < first || i > last { continue }
+        let at = (i - first).to_u64()
+        points[at].queries += m.queries
+        points[at].not_found += m.not_found
+        points[at].errors += m.errors
+        points[at].limited += m.limited
+    }
+    TrafficView { step_minutes: step, points }
+}

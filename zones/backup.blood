@@ -72,7 +72,14 @@ pub layer Backups.Scheduled(plan: Option<BackupPlan>): Backups needs { Zones, Te
         // The newest name tells when that one was made, even by an earlier run of the server.
         let names: Vec<str> = list_backups(p.dir) ?? []
         let (from, to) = (backup_name(since), backup_name(now_ms))
-        if checked == 0 && names.any({ n => n > from && n <= to }) { return }
+        if checked == 0 {
+            for name in names {
+                if name > to { continue }
+                if backup_seconds(name) is .Some(at) { Telemetry.backup_found(at) }
+                if name > from { return }
+                break
+            }
+        }
         // A failure is in the log already, and another try follows.
         let _ = try_backup(p, state, making) catch { StoreError { .. } => return }
     }
@@ -119,6 +126,16 @@ priv fn try_backup(p: BackupPlan, state: Mutex<BackupState>, making: Mutex<()>) 
 priv fn backup_name(at_ms: i64) -> str {
     std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at_ms * 1_000_000 }), "%Y-%m-%dT%H%M%SZ")
 }
+
+/// When the backup of this name was made, in Unix seconds.
+priv fn backup_seconds(name: str) -> Option<i64> {
+    if !is_backup_name(name) { return .None }
+    let date: Option<std.time.Date> = try std.time.parse_date(name[..10])
+    let .Some(day) = date else { return .None }
+    .Some(std.time.days_from_civil(day) * 86_400 + two_digits(name, 11) * 3600 + two_digits(name, 13) * 60 + two_digits(name, 15))
+}
+
+priv fn two_digits(text: str, at: u64) -> i64 { (text.byte(at) - '0').to_i64() * 10 + (text.byte(at + 1) - '0').to_i64() }
 
 /// Whether this looks like one of our names. Nothing else in the directory is ever touched.
 priv fn is_backup_name(name: str) -> bool {

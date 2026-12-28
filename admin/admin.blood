@@ -179,6 +179,10 @@ pub service Admin {
     @http.get(path: "/api/queries")
     fn queries() -> Vec<QueryEvent>
 
+    /// How many queries, errors and limited replies there were over the last `minutes`, at most a week.
+    @http.get(path: "/api/traffic")
+    fn traffic(minutes: i64) -> TrafficView
+
     @http.get(path: "/api/lookup")
     fn lookup(name: str, record_type: str) -> LookupView fails { http.Answered }
 
@@ -296,6 +300,8 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
     }
 
     fn queries() -> Vec<QueryEvent> { Telemetry.recent() }
+
+    fn traffic(minutes: i64) -> TrafficView { Telemetry.traffic(std.time.wall_ns() / 1_000_000, info.started_at_ms, minutes) }
 
     fn lookup(name: str, record_type: str) -> LookupView fails { http.Answered } {
         let owner = Name.parse(name, Name.root()) catch {
