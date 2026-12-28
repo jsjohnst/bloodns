@@ -176,7 +176,7 @@ If nothing changed since the last backup, no new one is made, so old states are 
 ./build/bloodns --db bloodns.db --zones backups/2026-12-28T030000Z --overwrite
 ```
 
-A backup holds the zones, and not their history, the login file or the update keys. Keep the directory on another disk, or copy it elsewhere. A backup that fails is logged, shown on the admin page and counted in `bloodns_backups_total`, and tried again after five minutes.
+A backup holds the zones, and not their history, the login file or the update keys. Keep the directory on another disk, or copy it elsewhere. A zone that does not load cannot be backed up: the admin page says so, and the newest backup that has it is kept for as long as that lasts. A backup that fails is logged, shown on the admin page and counted in `bloodns_backups_total`, and tried again after five minutes.
 
 ## Dynamic DNS
 

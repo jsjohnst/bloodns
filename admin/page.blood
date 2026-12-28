@@ -290,7 +290,7 @@ function showStatus(s) {
   $("backups-section").hidden = !b.dir;
   facts($("backups"), [
     ["Directory", b.dir], ["Every", duration(b.every_seconds * 1000)], ["Copies", `${b.copies.length}, at most ${b.keep}`], ["Latest", b.copies[0] || "none yet"],
-    ["Up to date at", b.checked_at_ms ? new Date(b.checked_at_ms).toLocaleString() : "not checked yet"], ...(b.error ? [["Latest try failed", b.error, "bad"]] : []),
+    ["Up to date at", b.checked_at_ms ? new Date(b.checked_at_ms).toLocaleString() : "not checked yet"], ...(b.error ? [["Latest try failed", b.error, "bad"]] : []), ...(b.missing.length ? [["Lacks, did not load", b.missing.join(", "), "bad"]] : []),
   ]);
   fill($("zones"), s.zones.map(z => {
     let name = "not loaded";
@@ -587,7 +587,7 @@ $("import").onsubmit = async event => {
   }
 };
 $("backup-now").onclick = async () => {
-  try { notify("Backed up as " + await post("/api/backup", {}), "good"); }
+  try { notify("Backed up as " + (await post("/api/backup", {})).name, "good"); }
   catch (e) { notify("Not backed up: " + e.message, "bad"); }
   refresh();
 };

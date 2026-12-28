@@ -26,6 +26,9 @@ pub struct BackupStatus {
     pub checked_at_ms: i64,
     /// Why the latest try failed.
     pub error: Option<str>,
+    /// Zones that the latest backup does not have, because they did not load. The newest one that has them
+    /// is kept until they do.
+    pub missing: Vec<str>,
 }
 
 pub service Backups {
@@ -39,18 +42,19 @@ pub service Backups {
 pub layer Backups.Off: Backups {
     fn make() -> str fails { StoreError } { fail StoreError { message: "backups are off; start the server with --backup-dir" } }
     fn make_if_due() {}
-    fn status() -> BackupStatus { BackupStatus { dir: "", every_seconds: 0, keep: 0, copies: [], checked_at_ms: 0, error: .None } }
+    fn status() -> BackupStatus { BackupStatus { dir: "", every_seconds: 0, keep: 0, copies: [], checked_at_ms: 0, error: .None, missing: [] } }
 }
 
 priv struct BackupState {
     checked_at_ms: i64,
     tried_at_ms: i64,
     error: Option<str>,
+    missing: Vec<str>,
 }
 
 /// Follows `plan`, or without one makes no backups.
 pub layer Backups.Scheduled(plan: Option<BackupPlan>): Backups needs { Zones, Telemetry, std.sys.Fs, std.sys.Clock, std.Log } {
-    let state: Mutex<BackupState> = Mutex.new(BackupState { checked_at_ms: 0, tried_at_ms: 0, error: .None })
+    let state: Mutex<BackupState> = Mutex.new(BackupState { checked_at_ms: 0, tried_at_ms: 0, error: .None, missing: [] })
     /// Held while a backup is made.
     let making: Mutex<()> = Mutex.new(())
 
@@ -67,18 +71,19 @@ pub layer Backups.Scheduled(plan: Option<BackupPlan>): Backups needs { Zones, Te
         if checked != 0 && checked > since || now_ms < retry_at { return }
         // The newest name tells when that one was made, even by an earlier run of the server.
         let names: Vec<str> = list_backups(p.dir) ?? []
-        if checked == 0 && !names.is_empty() && names[0] > backup_name(since) { return }
+        let (from, to) = (backup_name(since), backup_name(now_ms))
+        if checked == 0 && names.any({ n => n > from && n <= to }) { return }
         // A failure is in the log already, and another try follows.
         let _ = try_backup(p, state, making) catch { StoreError { .. } => return }
     }
 
     fn status() -> BackupStatus {
-        let .Some(p) = plan else { return BackupStatus { dir: "", every_seconds: 0, keep: 0, copies: [], checked_at_ms: 0, error: .None } }
+        let .Some(p) = plan else { return BackupStatus { dir: "", every_seconds: 0, keep: 0, copies: [], checked_at_ms: 0, error: .None, missing: [] } }
         let copies: Vec<str> = list_backups(p.dir) ?? []
         state.with { s =>
             BackupStatus {
                 dir: p.dir.clone(), every_seconds: p.every_seconds, keep: p.keep, copies: copies.clone(), checked_at_ms: s.checked_at_ms,
-                error: s.error.clone(),
+                error: s.error.clone(), missing: s.missing.clone(),
             }
         }
     }
@@ -92,7 +97,7 @@ priv fn try_backup(p: BackupPlan, state: Mutex<BackupState>, making: Mutex<()>) 
     making.with { _ =>
         let now_ms = std.time.wall_ns() / 1_000_000
         state.with { mut s => s.tried_at_ms = now_ms }
-        let name = make_backup(p, now_ms) catch {
+        let (name, missing) = make_backup(p, now_ms) catch {
             e => {
                 let error = e.message.clone()
                 Telemetry.backed_up(.None)
@@ -105,6 +110,7 @@ priv fn try_backup(p: BackupPlan, state: Mutex<BackupState>, making: Mutex<()>) 
         state.with { mut s => {
             s.checked_at_ms = now_ms
             s.error = .None
+            s.missing = missing.clone()
         } }
         name
     }
@@ -128,33 +134,41 @@ priv fn is_backup_name(name: str) -> bool {
 /// The backups in `dir`, newest first.
 priv fn list_backups(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(dir)? { return [] }
-    let names = [e.name.clone() for e in std.sys.Fs.list(dir)? if is_backup_name(e.name)]
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir)? if e.kind is .Dir && is_backup_name(e.name)]
     names.sort()
     names.reverse()
     names
 }
 
-priv fn make_backup(plan: BackupPlan, now_ms: i64) -> str
+/// The name of the backup, and the zones it lacks.
+priv fn make_backup(plan: BackupPlan, now_ms: i64) -> (str, Vec<str>)
     needs { Zones, std.sys.Fs, std.sys.Clock, std.Log }
     fails { StoreError }
 {
     let catalog = Zones.current()
     defer Shared.release(move catalog)
     let files = catalog.with { c => [(zone_file_name(z.origin), std.text.join(zone_lines(z), "\n")) for f in c.files if f.zone() is .Some(z)] }
-    let broken = catalog.with { c => c.summary().broken }
+    // A zone file that never loaded does not say which zone it has, so go by the file.
+    let missing = catalog.with { c => [(std.text.strip_prefix(f.file, store_source("")) ?? f.file).clone() for f in c.files if f.zone() is .None] }
     let records = catalog.with { c => c.summary().records }
-    try { save_backup(plan, now_ms, files, records, broken)? } catch {
+    let name = try { save_backup(plan, now_ms, files, records, missing)? } catch {
         std.sys.IoError { path, kind } => fail StoreError { message: "$path: $kind" },
         StoreError { message } => fail StoreError { message },
     }
+    (name, missing)
 }
 
-priv fn save_backup(plan: BackupPlan, now_ms: i64, files: Vec<(str, str)>, records: u64, broken: u64) -> str
+priv fn save_backup(plan: BackupPlan, now_ms: i64, files: Vec<(str, str)>, records: u64, missing: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Clock, std.Log }
     fails { StoreError, std.sys.IoError }
 {
     std.sys.Fs.make_dir_all(plan.dir)?
-    let old = list_backups(plan.dir)?
+    let there = list_backups(plan.dir)?
+    let at_ms = now_ms
+    let name = backup_name(at_ms)
+    // After a wrong clock there can be some from the future. They are left alone and do not count.
+    let old = [n.clone() for n in there if n <= name]
+    if old.len() < there.len() { std.Log.warn("the backup directory has backups from the future, which are ignored", [.Str("dir", plan.dir), .Str("newest", there[0])]) }
     if !old.is_empty() && holds_same(std.path.join(plan.dir, old[0]), files) { return old[0].clone() }
 
     let partial = std.path.join(plan.dir, PARTIAL)
@@ -166,17 +180,37 @@ priv fn save_backup(plan: BackupPlan, now_ms: i64, files: Vec<(str, str)>, recor
     if back.broken != 0 || back.zones != files.len() || back.records != records {
         fail StoreError { message: "the backup does not read back as it was written; it is in $partial" }
     }
-    let name = backup_name(now_ms)
+    // Two in one second need two names.
+    while there.contains(name) {
+        at_ms += 1000
+        name = backup_name(at_ms)
+    }
     std.sys.Fs.rename(partial, std.path.join(plan.dir, name))?
-    if broken > 0 { std.Log.warn("some zones did not load, so the backup has their last good version or none", [.Uint("broken", broken)]) }
+    for zone in missing { std.Log.warn("the backup lacks a zone that did not load", [.Str("name", name), .Str("zone", zone)]) }
     std.Log.info("zones backed up", [.Str("dir", plan.dir), .Str("name", name), .Uint("zones", files.len()), .Uint("records", records)])
 
+    let needed = last_with(plan.dir, old, missing)?
     let kept: u64 = 1
     for stale in old {
         kept += 1
-        if kept > plan.keep.to_u64() { std.sys.Fs.remove_tree(std.path.join(plan.dir, stale))? }
+        if kept > plan.keep.to_u64() && !needed.contains(stale) { std.sys.Fs.remove_tree(std.path.join(plan.dir, stale))? }
     }
     name
+}
+
+/// For each of the `missing` zones, the newest of the backups that has it.
+priv fn last_with(dir: str, backups: Vec<str>, missing: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for zone in missing {
+        let origin: Option<Name> = try Name.parse(zone, Name.root())
+        let file = if zone.ends_with(".zone") { zone.clone() } else if origin is .Some(name) { zone_file_name(name) } else { continue }
+        for backup in backups {
+            if !std.sys.Fs.exists(std.path.join(std.path.join(dir, backup), file))? { continue }
+            if !out.contains(backup) { out.push(backup.clone()) }
+            break
+        }
+    }
+    out
 }
 
 /// Whether the backup at `dir` holds just these files.
@@ -195,7 +229,7 @@ priv fn holds_same(dir: str, files: Vec<(str, str)>) -> bool needs { std.sys.Fs 
 priv fn zone_file_name(origin: Name) -> str {
     let text = origin.text()
     let stem = text[..text.len() - 1].clone()
-    let is_plain = stem.len() <= 200 && !stem.starts_with(".")
+    let is_plain = !stem.is_empty() && stem.len() <= 200 && !stem.starts_with(".")
     for i in 0..stem.len() {
         let b = stem.byte(i)
         if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { is_plain = false }

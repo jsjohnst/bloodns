@@ -100,6 +100,11 @@ pub struct ChangeDetail {
     pub removed: Vec<RecordView>,
 }
 
+@derive(std.Json, Eq, Show)
+pub struct BackupMade {
+    pub name: str,
+}
+
 @derive(std.Json, Copy, Eq, Show)
 pub struct UndoRequest {
     pub id: i64,
@@ -208,7 +213,7 @@ pub service Admin {
     /// Backs the zones up now: the name of the backup.
     @http.post(path: "/api/backup")
     @http.headers(_requested_by: "X-Requested-By")
-    fn backup(_requested_by: str) -> str fails { http.Answered }
+    fn backup(_requested_by: str) -> BackupMade fails { http.Answered }
 
     /// Another site's page cannot send the header without a CORS preflight, which this server never
     /// grants. [[Admin.HostCheck]] stops a site that passes itself off as this one.
@@ -347,8 +352,8 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         change_zone(read_origin(request.origin)?, .Delete, false, caller_name(authorization, cookie))?
     }
 
-    fn backup(_requested_by: str) -> str fails { http.Answered } {
-        Backups.make() catch { StoreError { message } => fail problem(500, "backup", message, []) }
+    fn backup(_requested_by: str) -> BackupMade fails { http.Answered } {
+        BackupMade { name: Backups.make() catch { StoreError { message } => fail problem(500, "backup", message, []) } }
     }
 
     fn reload(_requested_by: str, authorization: Option<str>, cookie: Option<str>) -> CatalogSummary fails { http.Answered } {
