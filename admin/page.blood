@@ -270,6 +270,7 @@ function showStatus(s) {
     ["TCP", number(t.tcp)],
     ["Truncated", number(t.truncated)],
     ["Ignored packets", number(t.ignored)],
+    ["Rate limited", number(t.limited), t.limited ? "warn" : ""],
     ["Zones", number(s.summary.zones)],
     ["Records", number(s.summary.records)],
     ["Broken files", number(s.summary.broken), s.summary.broken ? "bad" : ""],

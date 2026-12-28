@@ -83,6 +83,7 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--overwrite` | | at startup, copy in every zone file, replacing zones the database has |
 | `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns) signed with these keys; needs `--db` |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
+| `--rate-limit N` | `20` | send each client network at most this many of the same UDP reply a second, `0` for no limit; see [Limits](#limits) |
 | `--admin ADDR` | `127.0.0.1:8053` | admin interface address |
 | `--admin-login FILE` | | let only those whom this file lists into the admin interface; see [Login](#login) |
 | `--hash-password` | | read a password from standard input, print its line for that file and exit |
@@ -254,7 +255,9 @@ The query log shows no client address for TCP, because Blood's socket library do
 
 ## Limits
 
-TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. There is no limit per client address, because the socket library does not report one, so a determined client can still crowd out others over TCP. Put a firewall or rate limiter in front of a public server.
+Anyone can send UDP queries with a forged address, so that the replies flood someone else. The server therefore counts its UDP replies to each client network (a /24 for IPv4, a /56 for IPv6): 20 a second of any one reply, and 200 replies in all. `--rate-limit` changes the 20, and with it the 200. Names count as one reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them. Beyond a limit, half of the replies are dropped and half go out empty and marked as truncated, which makes a real client ask again over TCP. A signature does not lift the limit for queries, since a signed query can be captured and sent again; updates with a good signature are not limited. The log, the admin page and `bloodns_limited_responses_total` show when this happens. Clients behind one address, such as those that reach a container through a published port, share a limit.
+
+TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. There is no limit per client address over TCP, because the socket library does not report one, so a determined client can still crowd out others there. Put a firewall in front of a public server.
 
 ## Troubleshooting
 

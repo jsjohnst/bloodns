@@ -34,6 +34,8 @@ pub struct Totals {
     pub udp: u64,
     pub tcp: u64,
     pub ignored: u64,
+    /// Replies over UDP dropped or cut short, because one network was asking too much.
+    pub limited: u64,
     pub truncated: u64,
     pub reloads: u64,
     pub failed_reloads: u64,
@@ -43,6 +45,7 @@ pub struct Totals {
 pub shareable service Telemetry {
     fn replied(event: QueryEvent)
     fn ignored()
+    fn limited()
     /// A reload finished, or with `None` could not read the zone directory at all.
     fn reloaded(summary: Option<CatalogSummary>)
     /// The zones in force changed without a reload: the first load.
@@ -86,6 +89,7 @@ priv struct Meters {
     transports: metrics.CounterVec,
     responses: metrics.CounterVec,
     ignored: metrics.Counter,
+    limited: metrics.Counter,
     truncated: metrics.Counter,
     latency: metrics.Histogram,
     reloads: metrics.CounterVec,
@@ -105,6 +109,8 @@ priv fn Meters.open() -> Meters fails { metrics.Error } {
     errdefer metrics.CounterVec.close(move responses)
     let ignored = registry.counter("ignored_packets_total", "Packets that were not queries and got no reply.")?
     errdefer metrics.Counter.close(move ignored)
+    let limited = registry.counter("limited_responses_total", "UDP replies dropped or cut short because one network was asking too much.")?
+    errdefer metrics.Counter.close(move limited)
     let truncated = registry.counter("truncated_responses_total", "UDP replies cut short so the client retries over TCP.")?
     errdefer metrics.Counter.close(move truncated)
     let latency = registry.histogram("response_seconds", "Time to build a reply.", LATENCY_BUCKETS)?
@@ -116,15 +122,16 @@ priv fn Meters.open() -> Meters fails { metrics.Error } {
     let records = registry.gauge("records", "Records being served.")?
     errdefer metrics.Gauge.close(move records)
     let broken = registry.gauge("broken_zone_files", "Zone files that failed their last load.")?
-    Meters { registry, queries, transports, responses, ignored, truncated, latency, reloads, zones, records, broken }
+    Meters { registry, queries, transports, responses, ignored, limited, truncated, latency, reloads, zones, records, broken }
 }
 
 priv fn Meters.close(move m: Meters) {
-    let Meters { registry, queries, transports, responses, ignored, truncated, latency, reloads, zones, records, broken } = move m
+    let Meters { registry, queries, transports, responses, ignored, limited, truncated, latency, reloads, zones, records, broken } = move m
     queries.close()
     transports.close()
     responses.close()
     ignored.close()
+    limited.close()
     truncated.close()
     latency.close()
     reloads.close()
@@ -162,6 +169,8 @@ pub layer Telemetry.Live: Telemetry fails { metrics.Error } {
 
     fn ignored() { meters.ignored.inc() }
 
+    fn limited() { meters.limited.inc() }
+
     fn reloaded(summary: Option<CatalogSummary>) {
         count(meters.reloads, [if summary is .Some(_) { "ok" } else { "failed" }])
         if summary is .Some(s) { meters.show_serving(s) }
@@ -174,6 +183,7 @@ pub layer Telemetry.Live: Telemetry fails { metrics.Error } {
             udp: read_count(meters.transports, Transport.Udp.text()),
             tcp: read_count(meters.transports, Transport.Tcp.text()),
             ignored: meters.ignored.get(),
+            limited: meters.limited.get(),
             truncated: meters.truncated.get(),
             reloads: read_count(meters.reloads, "ok"),
             failed_reloads: read_count(meters.reloads, "failed"),

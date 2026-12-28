@@ -245,6 +245,17 @@ priv fn Zone.node_for(z: Zone, name: Name) -> Option<view Node> from { z } {
     z.nodes.get_view(wildcard)
 }
 
+/// The name whose records decide what is said about `name`: a delegation, `DNAME` or wildcard that covers
+/// it, or itself.
+pub fn Zone.source_of(z: Zone, name: Name, record_type: RecordType) -> Name {
+    if z.delegation(name, record_type) is .Some(cut) { return cut.clone() }
+    if z.redirect(name) is .Some(above) { return above.clone() }
+    if z.nodes.contains(name) { return name.clone() }
+    let encloser = name.clone()
+    while !z.nodes.contains(encloser) { encloser = encloser.parent() ?? return name.clone() }
+    encloser.wildcard() ?? name.clone()
+}
+
 /// Answers a question about `name`, which must lie within the zone.
 pub fn Zone.answer(z: Zone, name: Name, record_type: RecordType) -> Answer {
     let sections = Sections {}

@@ -314,7 +314,13 @@ pub fn reply_limit(edns: Option<Edns>, transport: Transport) -> u64 {
 /// a courtesy and only fill what room is left, except in a referral, which is useless without its glue
 /// (RFC 9471).
 pub fn write_reply(query: Query, answer: Answer, transport: Transport) -> Reply {
-    let limit = reply_limit(query.edns, transport)
+    write_within(query, answer, reply_limit(query.edns, transport))
+}
+
+/// Writes only that the client should ask again over TCP.
+pub fn write_cut_reply(query: Query, answer: Answer) -> Reply { write_within(query, answer, 0) }
+
+priv fn write_within(query: Query, answer: Answer, limit: u64) -> Reply {
     let signature = if query.tsig is .Some(t) { t.reply_bytes() } else { 0 }
     let reserved = signature + if query.edns is .Some(_) { OPT_BYTES } else { 0 }
     let room = if reserved < limit { limit - reserved } else { 0 }
@@ -327,7 +333,7 @@ pub fn write_reply(query: Query, answer: Answer, transport: Transport) -> Reply 
     let sections = answer.sections
     let answers = w.section(sections.answers, room)
     let authority: Option<u16> = if answers is .Some(_) { w.section(sections.authority, room) } else { .None }
-    let truncated = authority is .None
+    let truncated = authority is .None || limit == 0
     let additional: u16 = 0
     if !truncated {
         for record in sections.additional {

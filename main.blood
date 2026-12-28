@@ -16,6 +16,8 @@ pub struct Options {
     update_keys: Option<str>,
     @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
     listen: str,
+    @cli.Command(default: "20", value_name: "N", help: "send each network at most this many of the same UDP reply a second, 0 for no limit")
+    rate_limit: u32,
     @cli.Command(default: "127.0.0.1:8053", value_name: "ADDR", help: "address for the admin interface")
     admin: str,
     @cli.Command(value_name: "FILE", help: "let only those whom this file lists into the admin interface")
@@ -66,7 +68,7 @@ priv fn import_files(options: Options) needs { sql.Db, std.sys.Fs, std.sys.Clock
 
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, ReplyLimit, AdminAccess }
     fails { sql.Error, std.sys.IoError }
 {
     provide { sql.sqlite.Open(path, .{}) } {
@@ -78,7 +80,7 @@ priv fn serve_database(path: str, options: Options, info: ServerInfo)
 
 /// Serves the zones from the database or from zone files, as asked.
 priv fn serve(options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, ReplyLimit, AdminAccess }
     fails { Stop, std.sys.IoError }
 {
     let .Some(path) = options.db else {
@@ -92,6 +94,19 @@ priv fn serve(options: Options, info: ServerInfo)
         },
         e => fail Stop { message: "database $path: $e" },
     }
+}
+
+/// Decides who may use the admin interface, and serves.
+priv fn serve_to_callers(options: Options, info: ServerInfo)
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, ReplyLimit }
+    fails { Stop, StoreError, std.sys.IoError }
+{
+    if options.admin_login is .Some(path) {
+        provide { AdminAccess.File(path) } { serve(options, info)? }
+        return
+    }
+    if options.db is .Some(_) { std.Log.warn("anyone who can reach the admin interface can change the zones; add --admin-login") }
+    provide { AdminAccess.Open } { serve(options, info)? }
 }
 
 /// Prints the line for a new password, which comes from standard input so that no one sees it in the
@@ -141,11 +156,10 @@ priv fn start(options: Options) -> u8
     }
     let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
     provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, UpdateKeys.File(options.update_keys) } {
-        if options.admin_login is .Some(path) {
-            provide { AdminAccess.File(path) } { serve(options, info)? }
+        if options.rate_limit == 0 {
+            provide { ReplyLimit.Off } { serve_to_callers(options, info)? }
         } else {
-            if options.db is .Some(_) { std.Log.warn("anyone who can reach the admin interface can change the zones; add --admin-login") }
-            provide { AdminAccess.Open } { serve(options, info)? }
+            provide { ReplyLimit.PerNetwork(options.rate_limit) } { serve_to_callers(options, info)? }
         }
     }
     0
