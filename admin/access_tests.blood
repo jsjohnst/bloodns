@@ -10,10 +10,11 @@ test "a login file holds one account and any number of tokens" {
         let hash = logins.password_of("admin") ?? fail std.NotFound {}
         assert hash.matches(PASSWORD) && !hash.matches("correct horse batter") && !hash.matches("")
         assert logins.password_of("root") is .None
-        let caller = logins.token_holder("Bearer $token") ?? fail std.NotFound {}
+        let caller = logins.token_holder(token) ?? fail std.NotFound {}
         assert caller == Caller { name: "token backup", can_write: false }
-        assert logins.token_holder("Bearer ${token}0") is .None
-        assert logins.token_holder(token) is .None
+        assert logins.token_holder("${token}0") is .None
+        assert bearer_token(.Some("bearer  $token")) == .Some(token.clone())
+        for other in ["Basic YTpi", "", "Bearer", token.clone()] { assert bearer_token(.Some(other.clone())) is .None }
     }
 }
 
@@ -53,8 +54,10 @@ test "a bad login file is refused without quoting it" {
 
 test "short passwords and odd token names are refused" {
     provide { std.sys.Random.Live } {
-        let short: Option<str> = try hash_password("short")
-        assert short is .None
+        for password in ["short", "éééééé"] {
+            let short: Option<str> = try hash_password(password)
+            assert short is .None
+        }
         for name in ["", "two words", "a:b"] {
             let made: Option<(str, str)> = try new_token(name)
             assert made is .None
@@ -109,12 +112,16 @@ test "the admin interface asks who is calling" {
                 assert set.contains("; HttpOnly; SameSite=Strict")
                 let cookie = "Cookie: ${[p.clone() for p in std.text.split(set, ";")][0]}"
                 assert http.call(.Get, "/api/status", cookie).status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Basic YTpi").status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Bearer nonsense").status == 401
                 let api = Admin.Http.Client { base: "http://localhost" }
                 assert !api.session(.None, .None)?.can_write
                 assert api.session(.None, .Some(std.text.strip_prefix(cookie, "Cookie: ")?))? == SessionView { login: true, user: "admin", can_write: true }
 
                 AdminAccess.reload()?
                 assert http.call(.Get, "/api/status", cookie).status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Basic YTpi").status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Bearer nonsense").status == 401
                 assert http.call(.Post, "/api/sign-out", "$POST_HEADERS\r\n$cookie").status == 204
                 assert http.call(.Get, "/api/status", cookie).status == 401
             }

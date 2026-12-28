@@ -98,8 +98,9 @@ priv fn serve(options: Options, info: ServerInfo)
 /// list of processes.
 priv fn print_password_hash() needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
     let typed = std.sys.Stdio.read_all_bytes(4096)?
-    let text = std.text.from_utf8_lossy(typed)
-    let password = std.text.strip_suffix(text, "\n") ?? text
+    let text = std.text.from_utf8(typed.into_vec()) ?? fail Stop { message: "the password is not UTF-8 text" }
+    let line_end = std.text.strip_suffix(text, "\n") ?? text
+    let password = std.text.strip_suffix(line_end, "\r") ?? line_end
     let line = hash_password(password) catch {
         Fault { message } => fail Stop { message },
         std.os.Errno { .. } => fail Stop { message: "the system gives no random bytes" },

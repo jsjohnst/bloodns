@@ -21,7 +21,7 @@ priv const MAX_SESSIONS: u64 = 100
 /// does not say who asks.
 priv const MAX_FAILURES: u64 = 10
 priv const FAILURE_WINDOW: i64 = 60
-priv const MIN_PASSWORD_BYTES: u64 = 12
+priv const MIN_PASSWORD_LENGTH: u64 = 12
 priv const SECRET_BYTES: u64 = 32
 
 /// What OWASP recommends for Argon2id. About 20 MB, so only one password is checked at a time.
@@ -117,7 +117,7 @@ pub layer AdminAccess.File(path: str): AdminAccess needs { std.sys.Fs, std.sys.C
     fn identify(authorization: Option<str>, cookie: Option<str>) -> Option<Caller> {
         let now = std.time.wall_ns() / 1_000_000_000
         state.with { s =>
-            if authorization is .Some(header) { return s.logins.token_holder(header) }
+            if bearer_token(authorization) is .Some(token) { return s.logins.token_holder(token) }
             let key = session_key(session_secret(cookie) ?? return .None)
             let session = s.sessions.get_cloned(key) ?? return .None
             if session.ends > now { .Some(Caller { name: session.user, can_write: true }) } else { .None }
@@ -138,10 +138,16 @@ pub layer AdminAccess.File(path: str): AdminAccess needs { std.sys.Fs, std.sys.C
                 fail .WrongPassword
             }
             let secret = new_secret() catch { _ => fail .Unavailable }
-            state.with { mut s =>
-                s.failures = []
-                add_session(mut s, session_key(secret), Session { user: user.clone(), ends: now + SESSION_SECONDS }, now)
+            // The password may have changed while this one was checked.
+            let is_current = state.with { mut s =>
+                let is_current = if s.logins.password_of(user) is .Some(latest) && found is .Some(checked) { latest.is_same(checked) } else { false }
+                if is_current {
+                    s.failures = []
+                    add_session(mut s, session_key(secret), Session { user: user.clone(), ends: now + SESSION_SECONDS }, now)
+                }
+                is_current
             }
+            if !is_current { fail .WrongPassword }
             secret
         }
     }
@@ -194,11 +200,20 @@ pub fn Logins.password_of(l: Logins, user: str) -> Option<PasswordHash> {
 }
 
 priv fn Logins.has_same_password(l: Logins, account: Account) -> bool {
-    if l.password_of(account.name) is .Some(p) { p.salt == account.password.salt && p.hash == account.password.hash } else { false }
+    if l.password_of(account.name) is .Some(p) { p.is_same(account.password) } else { false }
 }
 
-pub fn Logins.token_holder(l: Logins, authorization: str) -> Option<Caller> {
-    let token = std.text.strip_prefix(authorization, "Bearer ") ?? return .None
+/// The token in an `Authorization` header. A proxy may send one with another scheme, which is not for us.
+priv fn bearer_token(authorization: Option<str>) -> Option<str> {
+    let header = authorization.clone() ?? return .None
+    let scheme = "bearer "
+    if header.len() < scheme.len() || !header.is_char_boundary(scheme.len()) { return .None }
+    let given = header[..scheme.len()].clone()
+    if std.text.ascii_lower_str(given) != scheme { return .None }
+    .Some(std.text.trim(header[scheme.len()..]).clone())
+}
+
+pub fn Logins.token_holder(l: Logins, token: str) -> Option<Caller> {
     let hash = std.crypto.sha256(std.bytes.of_str(token)).to_vec()
     for t in l.tokens {
         if std.crypto.ct_eq(t.hash, hash) { return .Some(Caller { name: "token ${t.name}", can_write: t.can_write }) }
@@ -230,7 +245,10 @@ pub fn session_cookie(secret: str) -> str {
 
 /// Hashes a new password, as the line for the file.
 pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { Fault, std.os.Errno } {
-    if password.len() < MIN_PASSWORD_BYTES { fail Fault { message: "the password needs at least $MIN_PASSWORD_BYTES characters" } }
+    // The bytes that continue a character do not count.
+    let characters: u64 = 0
+    for i in 0..password.len() { if password.byte(i) & 0xc0 != 0x80 { characters += 1 } }
+    if characters < MIN_PASSWORD_LENGTH { fail Fault { message: "the password needs at least $MIN_PASSWORD_LENGTH characters" } }
     let salt = std.sys.Random.bytes(16)?
     let p = PasswordHash { memory_kib: ARGON2_MEMORY_KIB, passes: ARGON2_PASSES, lanes: 1, salt, hash: [] }
     let hash = p.derive(password, 32) ?? fail Fault { message: "the password cannot be hashed" }
@@ -254,6 +272,9 @@ priv fn is_token_name(name: str) -> bool {
     }
     true
 }
+
+/// Whether both were made from the same password at the same time.
+priv fn PasswordHash.is_same(p: PasswordHash, other: PasswordHash) -> bool { p.salt == other.salt && p.hash == other.hash }
 
 priv fn PasswordHash.derive(p: PasswordHash, password: str, size: u64) -> Option<Vec<u8>> {
     match (try std.crypto.argon2id(std.bytes.of_str(password), p.salt, p.memory_kib, p.passes, p.lanes, size)) {

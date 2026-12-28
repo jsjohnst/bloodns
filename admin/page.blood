@@ -411,8 +411,10 @@ async function start() {
 async function refresh() {
   if ($("content").hidden) return;
   try {
-    showStatus(await get("/api/status"));
-    if (!$("pause").checked) { queries = await get("/api/queries"); showQueries(); }
+    const status = await get("/api/status"), latest = $("pause").checked ? null : await get("/api/queries");
+    if ($("content").hidden) return; // signed out meanwhile
+    showStatus(status);
+    if (latest) { queries = latest; showQueries(); }
     $("link").textContent = "Live";
     $("link").className = "good";
   } catch {
