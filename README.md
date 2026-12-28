@@ -61,7 +61,7 @@ To serve real clients, publish the standard port instead: `-p 53:5300/udp -p 53:
 
 This serves the zone files as they are, and nothing can change them over the network. To edit zones in the admin interface or take dynamic updates, use a [database](#database).
 
-**The admin interface has no login, and with a database it can change your zones.** Publish its port on `127.0.0.1` only, as above. Other containers on the same container network, and your Mac, can also reach it at the container's own address. It answers only to an IP address or `localhost` in the URL, so that a hostile web page cannot reach it under a name of its own.
+**The admin interface has no login unless you [add one](#login), and with a database it can change your zones.** Publish its port on `127.0.0.1` only, as above. Other containers on the same container network, and your Mac, can also reach it at the container's own address. It answers only to an IP address or `localhost` in the URL, so that a hostile web page cannot reach it under a name of its own.
 
 ## Run it directly
 
@@ -84,6 +84,9 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns) signed with these keys; needs `--db` |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
 | `--admin ADDR` | `127.0.0.1:8053` | admin interface address |
+| `--admin-login FILE` | | let only those whom this file lists into the admin interface; see [Login](#login) |
+| `--hash-password` | | read a password from standard input, print its line for that file and exit |
+| `--new-token NAME` | | print a new API token and its line for that file, and exit |
 | `--check` | | check the zone files, report problems and exit (status 1 if any is broken) |
 | `--verbose` | | also log dropped TCP clients and replies that could not be sent |
 
@@ -178,7 +181,7 @@ END
 
 | Signal | Effect |
 | --- | --- |
-| `SIGHUP` | reload every zone file, and pick up added and removed ones; with `--db`, read the database and the update keys again |
+| `SIGHUP` | reload every zone file, and pick up added and removed ones; with `--db`, read the database again; also reads the admin login and update key files again |
 | `SIGUSR1` | log the query totals |
 | `SIGINT`, `SIGTERM` | stop |
 
@@ -215,6 +218,29 @@ curl http://127.0.0.1:8053/api/import -H 'X-Requested-By: me' -H 'Content-Type: 
 
 A change applies as a whole or not at all, and `dry_run` only checks it. The records of one type at one name must fit in a 64 KB reply. An import reports every bad line, up to 50, and does not accept `$INCLUDE`. On the page, open a zone to edit its records, or choose **Import records** to paste or load a zone file. To create a zone, import its records with "Replace the whole zone, or create it".
 
+### Login
+
+`--admin-login FILE` makes people sign in, and programs send a token. Make the file with the server itself:
+
+```sh
+(umask 077; ./build/bloodns --hash-password > admin-login)      # type a password of 12 or more characters, Return, Ctrl-D
+./build/bloodns --new-token deploy >> admin-login               # shows the token once; the file gets only its hash
+./build/bloodns --new-token prometheus | sed 's/$/ read/' >> admin-login    # a token that can change nothing
+./build/bloodns --db bloodns.db --admin-login admin-login
+```
+
+The password shows as you type it; `(read -rs p; printf %s "$p") | ./build/bloodns --hash-password` hides it. For now there is one account, `admin`. A program sends its token with every request:
+
+```sh
+curl -H 'Authorization: Bearer bloodns_...' http://127.0.0.1:8053/metrics
+```
+
+Only the page itself, `/healthz` and what signing in needs stay open to everyone. A session lasts 12 hours, or until the server stops. `SIGHUP` reads the file again: a changed password ends all sessions, and a removed token stops working. After 10 wrong passwords in a minute, nobody can sign in until the minute has passed; sessions and tokens go on working. The log names who made each change, `admin` or `token deploy`.
+
+The interface speaks plain HTTP, so a password or token sent across a network can be read on the way. From another machine, go through an SSH tunnel: `ssh -L 8053:127.0.0.1:8053 server`.
+
+### Query log
+
 The query log shows no client address for TCP, because Blood's socket library does not expose it.
 
 ## Limits
@@ -226,6 +252,7 @@ TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 w
 - **The published ports reset or time out, but the container's own address works.** macOS is probably blocking Apple's port forwarder, and `container system logs` shows `No route to host`. Look for `container` under System Settings > Privacy & Security > Local Network. Meanwhile, use the address in the IP column of `container list`, for example `dig @192.168.64.4 -p 5300 www.example.com`.
 - **Queries get `REFUSED`.** No loaded zone holds that name. The admin page lists the zones and any file that did not load.
 - **The admin page answers `wrong_host`.** Open it by IP address or as `localhost`.
+- **The admin API answers `sign_in`.** The server runs with `--admin-login`: sign in on the page, or send a token.
 - **`database ... cannot be opened`.** The server's user cannot write to the directory. In a container, run the `chown` command under [Database](#database).
 - **An update gets `NOTAUTH`.** With `BADKEY`, the server has no key of that name and algorithm; with `BADSIG`, the secrets differ; with `BADTIME`, a clock is wrong. Without any of these, the server does not hold the zone.
 - **An update gets `REFUSED`.** It was not signed, the key's `allow` line does not cover the name, or the change would break the zone. The log says which.

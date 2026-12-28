@@ -1,0 +1,155 @@
+namespace bloodns
+
+priv const PASSWORD: str = "correct horse battery"
+
+test "a login file holds one account and any number of tokens" {
+    provide { std.sys.Random.Live } {
+        let user = hash_password(PASSWORD)?
+        let (token, line) = new_token("backup")?
+        let logins = parse_logins("# who may sign in\n\n$user\n$line read\n")?
+        let hash = logins.password_of("admin") ?? fail std.NotFound {}
+        assert hash.matches(PASSWORD) && !hash.matches("correct horse batter") && !hash.matches("")
+        assert logins.password_of("root") is .None
+        let caller = logins.token_holder(token) ?? fail std.NotFound {}
+        assert caller == Caller { name: "token backup", can_write: false }
+        assert logins.token_holder("${token}0") is .None
+        assert bearer_token(.Some("bearer  $token")) == .Some(token.clone())
+        for other in ["Basic YTpi", "", "Bearer", token.clone()] { assert bearer_token(.Some(other.clone())) is .None }
+    }
+}
+
+test "a hash made by the reference Argon2 program is understood" {
+    // printf password | argon2 somesalt -id -t 2 -k 65536 -p 1 -l 32
+    let hash = parse_password_hash("$$argon2id$$v=19$$m=65536,t=2,p=1$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc")
+        ?? fail std.NotFound {}
+    assert hash.matches("password") && !hash.matches("Password")
+}
+
+test "a bad login file is refused without quoting it" {
+    provide { std.sys.Random.Live } {
+        let user = hash_password(PASSWORD)?
+        let (_, line) = new_token("one")?
+        let cases: Vec<(str, str)> = [
+            ("", "there is no `user` line"),
+            (line.clone(), "there is no `user` line"),
+            ("hunter2", "line 1: expected"),
+            ("user admin hunter2", "line 1: not a hash"),
+            ("user admin $$argon2id$$v=19$$m=99999999,t=2,p=1$$c29tZXNhbHQ$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc", "line 1: not a hash"),
+            ("$user\n$user", "line 2: only one account"),
+            (std.text.replace(user, "user admin", "user bob"), "line 1: only one account"),
+            ("$user\n$line\n$line", "line 3: bad or repeated"),
+            ("$user\ntoken x hunter2", "line 2: not a line from --new-token"),
+            ("$user\n$line write", "line 2: expected"),
+        ]
+        for (text, want) in cases {
+            let message = match (try parse_logins(text)) {
+                .Ok(_) => "accepted",
+                .Err(Fault { message }) => message.clone(),
+            }
+            assert message.starts_with(want)
+            assert !message.contains("hunter2")
+        }
+    }
+}
+
+test "short passwords and odd token names are refused" {
+    provide { std.sys.Random.Live } {
+        for password in ["short", "éééééé"] {
+            let short: Option<str> = try hash_password(password)
+            assert short is .None
+        }
+        for name in ["", "two words", "a:b"] {
+            let made: Option<(str, str)> = try new_token(name)
+            assert made is .None
+        }
+    }
+}
+
+test "a session is found in the Cookie header" {
+    assert session_secret(.Some("a=b; bloodns_session=abc; c=d")) == .Some("abc")
+    assert session_secret(.Some("xbloodns_session=abc")) is .None
+    assert session_secret(.None) is .None
+}
+
+test "only so many sessions are kept, and the oldest makes room" {
+    provide { std.sys.Random.Live } {
+        let logins = parse_logins(hash_password(PASSWORD)?)?
+        let state = AccessState { logins, sessions: Map.new(), failures: [] }
+        for i in 0..MAX_SESSIONS + 1 { add_session(mut state, "s$i", Session { user: "admin", ends: 1000 + i.to_i64() }, 0) }
+        assert state.sessions.len() == MAX_SESSIONS
+        assert state.sessions.get_cloned("s0") is .None && state.sessions.get_cloned("s1") is .Some(_)
+        add_session(mut state, "late", Session { user: "admin", ends: 9000 }, 5000)
+        assert state.sessions.len() == 1
+    }
+}
+
+test "the admin interface asks who is calling" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let user = hash_password(PASSWORD)?
+        let (writer, writer_line) = new_token("deploy")?
+        let (reader, reader_line) = new_token("prometheus")?
+        std.sys.write_text("login", "$user\n$writer_line\n$reader_line read\n")?
+        provide { AdminAccess.File("login") } {
+            provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+                for path in ["/api/status", "/api/zone?origin=example.com.", "/api/queries", "/api/export?origin=example.com.", "/metrics", "/nowhere", "//api/status", "/api/session/"] {
+                    assert http.call(.Get, path).status == 401
+                }
+                for path in ["/", "/healthz", "/api/session"] { assert http.call(.Get, path).status == 200 }
+                assert http.call(.Post, "/api/reload", "X-Requested-By: test").status == 401
+
+                assert http.call(.Get, "/metrics", "Authorization: Bearer $reader").status == 200
+                assert http.call(.Post, "/api/reload", "X-Requested-By: test\r\nAuthorization: Bearer $reader").status == 403
+                assert http.call(.Post, "/api/reload", "X-Requested-By: test\r\nAuthorization: Bearer $writer").status == 200
+                assert http.call(.Get, "/metrics", "Authorization: Bearer nonsense").status == 401
+
+                let wrong = http.call(.Post, "/api/sign-in", POST_HEADERS, r#"{"user":"admin","password":"wrong"}"#)
+                assert wrong.status == 403 && wrong.header("Set-Cookie") is .None
+                assert http.call(.Post, "/api/sign-in", POST_HEADERS, "{\"user\":\"root\",\"password\":\"$PASSWORD\"}").status == 403
+                let right = http.call(.Post, "/api/sign-in", POST_HEADERS, "{\"user\":\"admin\",\"password\":\"$PASSWORD\"}")
+                assert right.status == 204
+                let set = right.header("Set-Cookie") ?? ""
+                assert set.contains("; HttpOnly; SameSite=Strict")
+                let cookie = "Cookie: ${[p.clone() for p in std.text.split(set, ";")][0]}"
+                assert http.call(.Get, "/api/status", cookie).status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Basic YTpi").status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Bearer nonsense").status == 401
+                let api = Admin.Http.Client { base: "http://localhost" }
+                assert !api.session(.None, .None)?.can_write
+                assert api.session(.None, .Some(std.text.strip_prefix(cookie, "Cookie: ")?))? == SessionView { login: true, user: "admin", can_write: true }
+
+                AdminAccess.reload()?
+                assert http.call(.Get, "/api/status", cookie).status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Basic YTpi").status == 200
+                assert http.call(.Get, "/api/status", "$cookie\r\nAuthorization: Bearer nonsense").status == 401
+                assert http.call(.Post, "/api/sign-out", "$POST_HEADERS\r\n$cookie").status == 204
+                assert http.call(.Get, "/api/status", cookie).status == 401
+            }
+        }
+    }
+}
+
+test "a changed password ends sessions, and a bad file changes nothing" {
+    provide { TestHost } {
+        std.sys.write_text("login", hash_password(PASSWORD)?)?
+        provide { AdminAccess.File("login") } {
+            let cookie = "bloodns_session=${AdminAccess.sign_in("admin", PASSWORD)?}"
+            std.sys.write_text("login", "broken")?
+            assert (try AdminAccess.reload()) is .Err(_)
+            assert AdminAccess.identify(.None, .Some(cookie.clone())) is .Some(_)
+            std.sys.write_text("login", hash_password("another long password")?)?
+            AdminAccess.reload()?
+            assert AdminAccess.identify(.None, .Some(cookie)) is .None
+        }
+    }
+}
+
+test "guessing passwords is slowed down" {
+    provide { TestHost } {
+        std.sys.write_text("login", hash_password(PASSWORD)?)?
+        provide { AdminAccess.File("login") } {
+            for _ in 0..MAX_FAILURES { assert (try AdminAccess.sign_in("admin", "wrong")) == .Err(SignInError.WrongPassword) }
+            assert (try AdminAccess.sign_in("admin", PASSWORD)) == .Err(SignInError.TooManyAttempts)
+        }
+    }
+}

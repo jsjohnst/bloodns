@@ -16,8 +16,14 @@ pub struct Options {
     update_keys: Option<str>,
     @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
     listen: str,
-    @cli.Command(default: "127.0.0.1:8053", value_name: "ADDR", help: "address for the admin interface, which has no login")
+    @cli.Command(default: "127.0.0.1:8053", value_name: "ADDR", help: "address for the admin interface")
     admin: str,
+    @cli.Command(value_name: "FILE", help: "let only those whom this file lists into the admin interface")
+    admin_login: Option<str>,
+    @cli.Command(help: "read a password from standard input, print its line for the --admin-login file and exit")
+    hash_password: bool,
+    @cli.Command(value_name: "NAME", help: "print a new API token and its line for the --admin-login file and exit")
+    new_token: Option<str>,
     @cli.Command(help: "check the zone files, report problems and exit")
     check: bool,
     @cli.Command(help: "also log client-level detail")
@@ -26,7 +32,8 @@ pub struct Options {
 
 /// The parts of the operating system this program touches, and no others.
 priv bundle HostServices = {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+    std.sys.Stdio,
 }
 
 /// Why the server could not start.
@@ -59,20 +66,69 @@ priv fn import_files(options: Options) needs { sql.Db, std.sys.Fs, std.sys.Clock
 
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, AdminAccess }
     fails { sql.Error, std.sys.IoError }
 {
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { Zones.Database, Admin.Live(info), Admin.Http.App, Admin.HostCheck } { run(info.addresses)? }
+        provide { Zones.Database, Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
     }
+}
+
+/// Serves the zones from the database or from zone files, as asked.
+priv fn serve(options: Options, info: ServerInfo)
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, AdminAccess }
+    fails { Stop, std.sys.IoError }
+{
+    let .Some(path) = options.db else {
+        provide { Zones.Directory(options.zones), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        return
+    }
+    try { serve_database(path, options, info)? } catch {
+        std.sys.IoError { path, kind } => fail Stop { message: "$path: $kind" },
+        sql.Error.Connection => fail Stop {
+            message: "database $path cannot be opened: is its directory writable, and is the file an SQLite database?",
+        },
+        e => fail Stop { message: "database $path: $e" },
+    }
+}
+
+/// Prints the line for a new password, which comes from standard input so that no one sees it in the
+/// list of processes.
+priv fn print_password_hash() needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
+    let typed = std.sys.Stdio.read_all_bytes(4096)?
+    let text = std.text.from_utf8(typed.into_vec()) ?? fail Stop { message: "the password is not UTF-8 text" }
+    let line_end = std.text.strip_suffix(text, "\n") ?? text
+    let password = std.text.strip_suffix(line_end, "\r") ?? line_end
+    let line = hash_password(password) catch {
+        Fault { message } => fail Stop { message },
+        std.os.Errno { .. } => fail Stop { message: "the system gives no random bytes" },
+    }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn print_token(name: str) needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
+    let (token, line) = new_token(name) catch {
+        Fault { message } => fail Stop { message },
+        std.os.Errno { .. } => fail Stop { message: "the system gives no random bytes" },
+    }
+    std.sys.Stdio.eprintln("The token, shown only now: $token\nIts line for the --admin-login file:")
+    std.sys.Stdio.write_out("$line\n")?
 }
 
 priv fn start(options: Options) -> u8
     needs { HostServices, std.tasks.Tasks }
     fails { Stop, StoreError, std.sys.IoError, metrics.Error }
 {
+    if options.hash_password {
+        print_password_hash()?
+        return 0
+    }
+    if options.new_token is .Some(name) {
+        print_token(name)?
+        return 0
+    }
     if options.check { return if check_zones(options.zones)? { 0 } else { 1 } }
     if options.db is .None && (options.seed || options.overwrite || options.update_keys is .Some(_)) {
         fail Stop { message: "--seed, --overwrite and --update-keys need --db" }
@@ -85,16 +141,11 @@ priv fn start(options: Options) -> u8
     }
     let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
     provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, UpdateKeys.File(options.update_keys) } {
-        if options.db is .Some(path) {
-            try { serve_database(path, options, info)? } catch {
-                std.sys.IoError { path, kind } => fail Stop { message: "$path: $kind" },
-                sql.Error.Connection => fail Stop {
-                    message: "database $path cannot be opened: is its directory writable, and is the file an SQLite database?",
-                },
-                e => fail Stop { message: "database $path: $e" },
-            }
+        if options.admin_login is .Some(path) {
+            provide { AdminAccess.File(path) } { serve(options, info)? }
         } else {
-            provide { Zones.Directory(options.zones), Admin.Live(info), Admin.Http.App, Admin.HostCheck } { run(addresses)? }
+            if options.db is .Some(_) { std.Log.warn("anyone who can reach the admin interface can change the zones; add --admin-login") }
+            provide { AdminAccess.Open } { serve(options, info)? }
         }
     }
     0
