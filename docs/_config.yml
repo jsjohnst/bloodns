@@ -20,4 +20,5 @@ defaults:
     values: { layout: doc, permalink: "/docs/:basename/" }
   - scope: { path: README.md }
     values: { layout: doc, permalink: /docs/ }
-exclude: [assets/archivo-LICENSE.txt]
+  - scope: { path: sitemap.xml }
+    values: { layout: null, permalink: /sitemap.xml }
