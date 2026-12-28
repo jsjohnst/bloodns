@@ -373,6 +373,7 @@ priv fn read_data(mut f: Fields, record_type: RecordType, origin: Name) -> Recor
         .Cname => .Cname(f.name("target", origin)?),
         .Ptr => .Ptr(f.name("target", origin)?),
         .Dname => .Dname(f.name("target", origin)?),
+        .Alias => .Alias(f.name("target", origin)?),
         .Mx => {
             let preference = f.number("preference", 65535)?.to_u16()
             .Mx { preference, exchange: f.name("mail exchange", origin)? }

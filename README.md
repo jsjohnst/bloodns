@@ -94,12 +94,13 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--admin-login FILE` | | let only those whom this file lists into the admin interface; see [Login](#login) |
 | `--hash-password` | | read a password from standard input, print its line for that file and exit |
 | `--new-token NAME` | | print a new API token and its line for that file, and exit |
+| `--resolver ADDR` | from `/etc/resolv.conf` | ask this resolver about the targets of [ALIAS records](#alias-records) |
 | `--check` | | check the zone files, report problems and exit (status 1 if any is broken) |
 | `--verbose` | | also log dropped TCP clients and replies that could not be sent |
 
 ## Zone files
 
-Each `*.zone` file in the directory is one zone in the standard master format (RFC 1035). The file name gives the origin, so `example.com.zone` serves `example.com`; an `$ORIGIN` line before the SOA overrides it. `$TTL`, `$INCLUDE`, parentheses, comments, wildcards, TTL units such as `1h30m` and unknown types (`TYPE999 \# 2 abcd`, RFC 3597) work. Record types with their own syntax are A, AAAA, NS, CNAME, DNAME, PTR, SOA, MX, TXT, SRV, CAA, NAPTR, DS, SSHFP, TLSA, SVCB and HTTPS.
+Each `*.zone` file in the directory is one zone in the standard master format (RFC 1035). The file name gives the origin, so `example.com.zone` serves `example.com`; an `$ORIGIN` line before the SOA overrides it. `$TTL`, `$INCLUDE`, parentheses, comments, wildcards, TTL units such as `1h30m` and unknown types (`TYPE999 \# 2 abcd`, RFC 3597) work. Record types with their own syntax are A, AAAA, NS, CNAME, DNAME, PTR, SOA, MX, TXT, SRV, CAA, NAPTR, DS, SSHFP, TLSA, SVCB, HTTPS and [ALIAS](#alias-records).
 
 A DNAME (RFC 6672) moves everything below a name: with `old DNAME new`, `www.old` answers as `www.new`. The name itself does not move, and nothing else may exist below it.
 
@@ -116,6 +117,18 @@ www  IN A    192.0.2.80
 ```
 
 A zone needs one SOA record and at least one NS record at its top. Check your files before reloading with `./build/bloodns --check --zones DIR`. [`examples/zones`](examples/zones) has a fuller zone and a reverse one.
+
+### ALIAS records
+
+A `CNAME` cannot stand at the top of a zone, beside its SOA and NS records. An `ALIAS` record can. It points at another host, and questions about `A` and `AAAA` get that host's addresses as if they stood here:
+
+```dns
+@    IN ALIAS  mysite.hosting.example.
+```
+
+It cannot share a name with `A`, `AAAA` or `CNAME` records. A target in a zone served here is looked up on the spot. For any other target, the server asks a resolver in advance, and again whenever the TTL ends: the first in `/etc/resolv.conf`, or the one that `--resolver` names. If the resolver fails, the last known addresses are served for up to a day. Until the first answer comes, clients get `SERVFAIL`. The admin page lists the targets and what was found.
+
+`ALIAS` is not a standard type. A secondary gets the record itself in a zone transfer, so it must know `ALIAS` too, as bloodns does. BIND, NSD and Knot do not, and would say that the name has no address. PowerDNS uses the same type number, but needs its own resolver setting.
 
 ## Database
 
@@ -316,6 +329,7 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `/api/changes` | the last 50 changes; `?origin=example.com` for one zone, `?before=ID` for older ones |
 | `/api/change?id=ID` | the records a change put in and took out, up to 1000 |
 | `POST /api/reload` | reload the zones |
+| `/api/aliases` | the targets of ALIAS records, with their addresses |
 | `/api/copied-zones` | the zones copied from another server, and how the last look at it went |
 | `POST /api/new-copied-zone`, `/api/check-copied-zone`, `/api/remove-copied-zone` | copy a zone, look at its primary now, or stop copying, with `--db` |
 | `/api/update-keys` | the update keys, without their secrets |

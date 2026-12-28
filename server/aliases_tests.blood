@@ -1,0 +1,105 @@
+namespace bloodns
+
+priv const ALIAS_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n@ MX 10 ns\n@ ALIAS far.example.net.\nlocal ALIAS ns\nchained ALIAS both\nboth CNAME ns\nout ALIAS hop\nhop CNAME far.example.net.\na1 ALIAS a2\na2 ALIAS a1\n*.wild ALIAS ns\nvia CNAME local\nsub NS ns.sub\nns.sub A 192.0.2.9\nbelow ALIAS www.sub\ntext TXT x\nbare ALIAS text\n"
+
+priv fn asked(catalog: Catalog, name: str, record_type: RecordType) -> str needs { Aliases } fails { NameError } {
+    let answer = answer_question(catalog, Name.parse(name, Name.root())?, record_type, CLASS_IN)
+    let shown = [r.text() for r in answer.sections.answers]
+    for r in answer.sections.authority { if r.data is .Soa(_) { shown.push("SOA") } }
+    "${answer.code.text()} ${std.text.join(shown, "; ")}"
+}
+
+test "an ALIAS answers with the addresses of its target" {
+    provide { TestHost } {
+        write_zone("example.com.zone", ALIAS_ZONE)?
+        let catalog = Catalog.load("zones", Catalog.empty())?
+        for (name, want) in [
+            ("local.example.com.", "NOERROR local.example.com. 60 A 192.0.2.1"),
+            ("chained.example.com.", "NOERROR chained.example.com. 60 A 192.0.2.1"),
+            ("x.wild.example.com.", "NOERROR x.wild.example.com. 60 A 192.0.2.1"),
+            ("via.example.com.", "NOERROR via.example.com. 60 CNAME local.example.com.; local.example.com. 60 A 192.0.2.1"),
+            ("a1.example.com.", "SERVFAIL "),
+            ("bare.example.com.", "NOERROR SOA"),
+            // Nobody has asked yet.
+            ("example.com.", "SERVFAIL "),
+        ] {
+            assert asked(catalog, name, .A)? == want
+        }
+        assert asked(catalog, "local.example.com.", .Aaaa)? == "NOERROR SOA"
+        assert asked(catalog, "example.com.", .Mx)? == "NOERROR example.com. 60 MX 10 ns.example.com."
+        assert asked(catalog, "example.com.", .Txt)? == "NOERROR SOA"
+
+        let far = Name.parse("far.example.net.", Name.root())?
+        let below = Name.parse("www.sub.example.com.", Name.root())?
+        let targets = outside_targets(catalog)
+        assert targets.len() == 2 && targets.contains(far) && targets.contains(below)
+        Aliases.want(targets)
+        Aliases.found(far, Resolved { data: [.A(std.sys.Ipv4Addr.from_bits(0x0a00_0001))], ttl: 20 }, Resolved { data: [], ttl: 20 }, 1000)
+        assert asked(catalog, "example.com.", .A)? == "NOERROR example.com. 20 A 10.0.0.1"
+        assert asked(catalog, "out.example.com.", .A)? == "NOERROR out.example.com. 20 A 10.0.0.1"
+        assert asked(catalog, "example.com.", .Aaaa)? == "NOERROR SOA"
+    }
+}
+
+test "a target is looked up when its TTL ends, and its last addresses outlive a failure" {
+    provide { Aliases.Live } {
+        let far = Name.parse("far.example.net.", Name.root())?
+        Aliases.want([far.clone()])
+        assert Aliases.take_due(1000) is .Some(_) && Aliases.take_due(1000) is .None
+        assert Aliases.failed(far, "silent", 1000) && Aliases.find(far, .A) is .None
+        assert Aliases.take_due(30_999) is .None && Aliases.take_due(31_000) is .Some(_)
+        let v4 = Resolved { data: [.A(std.sys.Ipv4Addr.from_bits(1))], ttl: 100 }
+        Aliases.found(far, v4, Resolved { data: [], ttl: 5000 }, 31_000)
+        assert Aliases.find(far, .A) == .Some(v4.clone())
+        assert Aliases.take_due(130_999) is .None && Aliases.take_due(131_000) is .Some(_)
+        assert Aliases.failed(far, "silent", 131_000) && !Aliases.failed(far, "silent", 131_000)
+        assert Aliases.find(far, .A) == .Some(Resolved { data: v4.data.clone(), ttl: 30 })
+        let _ = Aliases.failed(far, "silent", 31_000 + 86_400_001)
+        assert Aliases.find(far, .A) is .None
+        let none: Vec<Name> = []
+        Aliases.want(none)
+        assert Aliases.list().is_empty()
+    }
+}
+
+test "only what a reply says about the target counts" {
+    let name = Name.parse("far.example.net.", Name.root())?
+    let hop = Name.parse("hop.example.org.", Name.root())?
+    let one: RecordData = .A(std.sys.Ipv4Addr.from_bits(1))
+    let two: RecordData = .A(std.sys.Ipv4Addr.from_bits(2))
+    let answers: Vec<Record> = [
+        Record { owner: Name.parse("other.example.", Name.root())?, ttl: 5, data: two },
+        Record { owner: hop.clone(), ttl: 40, data: one.clone() },
+        Record { owner: name.clone(), ttl: 50, data: .Cname(hop.clone()) },
+    ]
+    assert follow_answers(answers, name, .A) == Resolved { data: [one], ttl: 40 }
+    assert follow_answers(answers, name, .Aaaa).data.is_empty()
+    let circle: Vec<Record> = [Record { owner: name.clone(), ttl: 50, data: .Cname(name.clone()) }]
+    assert follow_answers(circle, name, .A).data.is_empty()
+
+    let question = write_question(77, name, .A)
+    let reply = question.clone()
+    reply[2] = 0x81
+    assert is_reply_to(reply, question) && !is_reply_to(question, question)
+    for i in [0u64, 1, 5, 14, question.len() - 3] {
+        let other = reply.clone()
+        other[i] = other[i] ^ 2
+        assert !is_reply_to(other, question)
+    }
+}
+
+test "an ALIAS stands alone where addresses would" {
+    for (extra, message) in [
+        ("@ ALIAS a.example.\n@ ALIAS b.example.\n", "example.com. has more than one ALIAS"),
+        ("ns ALIAS a.example.\n", "ns.example.com. has an ALIAS beside A or AAAA records"),
+        ("x ALIAS x\n", "x.example.com. is an ALIAS for itself"),
+        ("x ALIAS y\nx CNAME y\n", "x.example.com. has a CNAME beside other records"),
+    ] {
+        provide { TestHost } {
+            write_zone("example.com.zone", "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n$extra")?
+            let catalog = Catalog.load("zones", Catalog.empty())?
+            let .Some(error) = catalog.files[0].error() else { fail std.NotFound {} }
+            assert error.message == message
+        }
+    }
+}

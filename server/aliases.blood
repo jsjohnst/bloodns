@@ -1,0 +1,360 @@
+/// The addresses that `ALIAS` records stand for. Targets in zones served here are looked up as part of each query.
+/// The others are asked for in advance, so that no query has to wait for another server.
+namespace bloodns
+
+priv const ALIAS_CHECK_MS: i64 = 300
+/// Targets looked up at once.
+priv const ALIAS_WORKERS: u64 = 4
+/// Addresses are asked for again when their TTL ends, but within these limits.
+priv const LEAST_ALIAS_SECONDS: i64 = 30
+priv const LONGEST_ALIAS_SECONDS: i64 = 3600
+/// How long the last known addresses serve while the resolver fails.
+priv const STALE_ALIAS_SECONDS: i64 = 86_400
+/// The TTL then, and of "no such address".
+priv const SHORT_ALIAS_TTL: u32 = 30
+/// Aliases that lead to aliases.
+priv const MAX_ALIAS_STEPS: u64 = 8
+priv const RESOLVER_SECONDS: i64 = 3
+priv const MAX_CHAIN: u64 = 16
+
+/// The addresses of one kind that a name has, maybe none.
+@derive(Eq)
+pub struct Resolved {
+    pub data: Vec<RecordData>,
+    pub ttl: u32,
+}
+
+/// What the admin interface shows of a target.
+@derive(std.Json, Eq, Show)
+pub struct AliasView {
+    pub target: str,
+    pub addresses: Vec<str>,
+    /// When the addresses were last confirmed, 0 if never.
+    pub good_at_ms: i64,
+    /// What went wrong the last time, empty if nothing did.
+    pub error: str,
+}
+
+priv struct AliasState {
+    name: Name,
+    v4: Resolved,
+    v6: Resolved,
+    good_at_ms: i64,
+    due_ms: i64,
+    is_busy: bool,
+    error: str,
+}
+
+pub service Aliases {
+    /// The addresses of `name`, or `None` while they are not known.
+    fn find(name: Name, record_type: RecordType) -> Option<Resolved>
+    /// Says which names matter. Others are forgotten.
+    fn want(names: Vec<Name>)
+    /// The next name to look up. It is the caller's until [[Aliases.found]] or [[Aliases.failed]].
+    fn take_due(now_ms: i64) -> Option<Name>
+    fn found(name: Name, v4: Resolved, v6: Resolved, now_ms: i64)
+    /// Notes a failure: whether it is news.
+    fn failed(name: Name, error: str, now_ms: i64) -> bool
+    fn list() -> Vec<AliasView>
+}
+
+pub layer Aliases.Live: Aliases {
+    let states: Mutex<Vec<AliasState>> = no_aliases()
+
+    fn find(name: Name, record_type: RecordType) -> Option<Resolved> {
+        states.with { all =>
+            for s in all {
+                if s.name != name { continue }
+                if s.good_at_ms == 0 { return .None }
+                return .Some(if record_type is .Aaaa { s.v6.clone() } else { s.v4.clone() })
+            }
+            .None
+        }
+    }
+
+    fn want(names: Vec<Name>) {
+        states.with { mut all =>
+            all.retain({ s => names.contains(s.name) })
+            for name in names {
+                if !all.any({ s => s.name == name }) { all.push(AliasState { name: name.clone(), v4: nothing_resolved(), v6: nothing_resolved(), good_at_ms: 0, due_ms: 0, is_busy: false, error: "" }) }
+            }
+        }
+    }
+
+    fn take_due(now_ms: i64) -> Option<Name> {
+        states.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].is_busy || all[i].due_ms > now_ms { continue }
+                all[i].is_busy = true
+                return .Some(all[i].name.clone())
+            }
+            .None
+        }
+    }
+
+    fn found(name: Name, v4: Resolved, v6: Resolved, now_ms: i64) {
+        states.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].name != name { continue }
+                let seconds = std.num.clamp(std.num.min(v4.ttl, v6.ttl).to_i64(), LEAST_ALIAS_SECONDS, LONGEST_ALIAS_SECONDS)
+                all[i].v4 = v4.clone()
+                all[i].v6 = v6.clone()
+                all[i].good_at_ms = now_ms
+                all[i].due_ms = now_ms + seconds * 1000
+                all[i].is_busy = false
+                all[i].error = ""
+            }
+        }
+    }
+
+    fn failed(name: Name, error: str, now_ms: i64) -> bool {
+        states.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].name != name { continue }
+                let is_news = all[i].error != error
+                all[i].error = error.clone()
+                all[i].due_ms = now_ms + LEAST_ALIAS_SECONDS * 1000
+                all[i].is_busy = false
+                all[i].v4.ttl = SHORT_ALIAS_TTL
+                all[i].v6.ttl = SHORT_ALIAS_TTL
+                if now_ms - all[i].good_at_ms > STALE_ALIAS_SECONDS * 1000 { all[i].good_at_ms = 0 }
+                return is_news
+            }
+            false
+        }
+    }
+
+    fn list() -> Vec<AliasView> {
+        states.with { all => all.map { s =>
+            let addresses: Vec<str> = []
+            if s.good_at_ms != 0 {
+                for d in s.v4.data { addresses.push(d.text()) }
+                for d in s.v6.data { addresses.push(d.text()) }
+            }
+            AliasView { target: s.name.text(), addresses, good_at_ms: s.good_at_ms, error: s.error.clone() }
+        } }
+    }
+}
+
+priv fn no_aliases() -> Mutex<Vec<AliasState>> {
+    let none: Vec<AliasState> = []
+    Mutex.new(move none)
+}
+
+priv fn nothing_resolved() -> Resolved { Resolved { data: [], ttl: SHORT_ALIAS_TTL } }
+
+/// What the zones here say about the addresses of a name.
+priv enum Here {
+    Known(Resolved),
+    /// Another server must be asked about this name.
+    Elsewhere(Name),
+    /// It leads round in a circle.
+    Endless,
+}
+
+/// Follows `name` through the zones here.
+priv fn look_here(catalog: Catalog, name: Name, record_type: RecordType) -> Here {
+    let at = name.clone()
+    let ttl: u32 = 0x7fff_ffff
+    for _ in 0..MAX_ALIAS_STEPS {
+        let .Some(zone) = catalog.zone_answering(at, record_type) else { return .Elsewhere(at.clone()) }
+        let answer = zone.answer(at, record_type)
+        let data: Vec<RecordData> = []
+        let next: Option<Name> = .None
+        for r in answer.sections.answers {
+            ttl = std.num.min(ttl, r.ttl)
+            if r.data.record_type() == record_type { data.push(r.data.clone()) }
+            if r.data is .Cname(target) { next = .Some(target.clone()) }
+        }
+        if !data.is_empty() { return .Known(Resolved { data, ttl }) }
+        if answer.alias is .Some(alias) {
+            ttl = std.num.min(ttl, alias.ttl)
+            next = .Some(alias.target.clone())
+        }
+        let .Some(target) = next else {
+            // Below a delegation, so in a zone that is not here.
+            return if answer.authoritative { .Known(Resolved { data, ttl: std.num.min(ttl, zone.negative_ttl) }) } else { .Elsewhere(at.clone()) }
+        }
+        at = target.clone()
+    }
+    .Endless
+}
+
+/// Puts the addresses of the target into `answer`, which came to an `ALIAS` record.
+pub fn fill_alias(catalog: Catalog, answer: Answer, alias: AliasUse, record_type: RecordType) -> Answer needs { Aliases } {
+    let resolved: Option<Resolved> = match look_here(catalog, alias.target, record_type) {
+        .Known(r) => .Some(r.clone()),
+        .Elsewhere(name) => Aliases.find(name, record_type),
+        .Endless => .None,
+    }
+    let .Some(r) = resolved else { return Answer { code: .ServerFailure } }
+    let out = answer.clone()
+    out.alias = .None
+    for data in r.data { out.sections.answers.push(Record { owner: alias.owner.clone(), ttl: std.num.min(alias.ttl, r.ttl), data: data.clone() }) }
+    if r.data.is_empty() && catalog.zone_for(alias.owner) is .Some(zone) { out.sections.authority.push(zone.negative_soa()) }
+    out
+}
+
+/// Keeps the addresses of all targets fresh by asking `resolver`, until `stop` is cancelled.
+pub fn keep_aliases(resolver: Option<std.sys.SocketAddr>, stop: std.tasks.CancelToken)
+    needs { Zones, Aliases, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..ALIAS_WORKERS { workers.push(fork { resolve_aliases(resolver, stop) }) }
+        let seen = ""
+        while !stop.is_cancelled() {
+            seen = want_targets(seen)
+            std.tasks.sleep(std.time.millis(ALIAS_CHECK_MS)) ?? ()
+        }
+        for worker in move workers { worker.join_ok() }
+    }
+}
+
+/// Collects the targets from the zones, unless these are still the ones that `seen` describes: their description.
+priv fn want_targets(seen: str) -> str needs { Zones, Aliases } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c =>
+        let version = std.text.join([if f.zone() is .Some(z) { "${z.origin} ${z.soa.serial} ${f.loaded_at_ms}" } else { "" } for f in c.files], "\n")
+        if version != seen { Aliases.want(outside_targets(c)) }
+        version
+    }
+}
+
+/// The names that another server must be asked about.
+pub fn outside_targets(catalog: Catalog) -> Vec<Name> {
+    let out: Vec<Name> = []
+    for f in catalog.files {
+        let .Some(zone) = f.zone() else { continue }
+        for target in zone.alias_targets() {
+            for record_type in [RecordType.A, RecordType.Aaaa] {
+                if look_here(catalog, target, record_type) is .Elsewhere(name) && !out.contains(name) { out.push(name.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn resolve_aliases(resolver: Option<std.sys.SocketAddr>, stop: std.tasks.CancelToken)
+    needs { Aliases, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    while !stop.is_cancelled() {
+        let .Some(name) = Aliases.take_due(std.time.wall_ns() / 1_000_000) else {
+            std.tasks.sleep(std.time.millis(ALIAS_CHECK_MS)) ?? ()
+            continue
+        }
+        let error = try {
+            let from = resolver ?? fail Fault { message: "there is no resolver to ask; set one with --resolver" }
+            let v4 = ask_resolver(from, name, .A)?
+            let v6 = ask_resolver(from, name, .Aaaa)?
+            Aliases.found(name, v4, v6, std.time.wall_ns() / 1_000_000)
+            ""
+        } catch { Fault { message } => message }
+        if stop.is_cancelled() { return }
+        if !error.is_empty() && Aliases.failed(name, error, std.time.wall_ns() / 1_000_000) {
+            std.Log.warn("cannot look up the target of an ALIAS record; trying again", [.Str("target", name.text()), .Str("error", error)])
+        }
+    }
+}
+
+/// Asks for the addresses of `name`.
+priv fn ask_resolver(resolver: std.sys.SocketAddr, name: Name, record_type: RecordType) -> Resolved
+    needs { std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    fails { Fault }
+{
+    try {
+        let random = std.sys.Random.bytes(2)?
+        let question = write_question((random[0].to_u16() << 8) | random[1].to_u16(), name, record_type)
+        // Recursion desired.
+        question[2] = 1
+        let short = ask_over_udp(resolver, question)?
+        let reply = if short.truncated { ask_over_tcp(resolver, question)? } else { short }
+        if reply.code != 0 && reply.code != 3 { fail Fault { message: "the resolver answers ${code_name(reply.code)}" } }
+        follow_answers(reply.answers, name, record_type)
+    } catch {
+        Fault { message } => fail Fault { message },
+        Hangup.Closed | Hangup.Ignored => fail Fault { message: "the resolver hung up" },
+        std.tasks.Timeout { .. } => fail Fault { message: "the resolver does not answer" },
+        std.sys.IoError { kind, .. } => fail Fault { message: "the resolver cannot be reached: $kind" },
+        std.os.Errno { .. } => fail Fault { message: "the system gives no random bytes" },
+        NameError.EmptyLabel | NameError.LabelTooLong | NameError.NameTooLong | NameError.BadEscape | NameError.Truncated => fail Fault { message: "the resolver sent a damaged reply" },
+    }
+}
+
+priv fn ask_over_udp(resolver: std.sys.SocketAddr, question: Vec<u8>) -> ReplyMessage
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { NameError, std.sys.IoError, std.tasks.Timeout }
+{
+    // Connected, so that only its answers arrive.
+    let socket = std.sys.Net.socket(resolver.family(), .Datagram)?
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.connect_fd(socket, resolver)?
+    std.sys.Net.send(socket, question)?
+    with_timeout(std.time.seconds(RESOLVER_SECONDS)) { await_reply(socket, question)? }
+}
+
+priv fn await_reply(socket: std.os.Fd, question: [u8]) -> ReplyMessage needs { std.sys.Net } fails { NameError, std.sys.IoError } {
+    let packet: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        packet.clear()
+        let _ = std.sys.Net.recv_upto(socket, mut packet, MAX_UDP_BYTES)?
+        if is_reply_to(packet, question) { return read_reply(packet)? }
+    }
+}
+
+priv fn ask_over_tcp(resolver: std.sys.SocketAddr, question: Vec<u8>) -> ReplyMessage
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { Fault, Hangup, NameError, std.sys.IoError, std.tasks.Timeout }
+{
+    let socket = std.sys.Net.connect(resolver, .Some(std.os.Timespec { sec: RESOLVER_SECONDS, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move socket)
+    send_framed(socket, std.bytes.Bytes.from_vec(question.clone()))?
+    let packet = with_timeout(std.time.seconds(RESOLVER_SECONDS)) { read_framed(socket)? }
+    if !is_reply_to(packet, question) { fail Fault { message: "the resolver answers another question" } }
+    read_reply(packet)?
+}
+
+/// Whether `packet` has the id of `question` and repeats it, in any case.
+pub fn is_reply_to(packet: [u8], question: [u8]) -> bool {
+    if packet.len() < question.len() || packet[2] & 0x80 == 0 { return false }
+    for i in 0..question.len() {
+        if i >= 2 && i < HEADER_BYTES { continue }
+        if std.text.ascii_lower(packet[i]) != std.text.ascii_lower(question[i]) { return false }
+    }
+    packet[4] == 0 && packet[5] == 1
+}
+
+/// The addresses that `answers` lead to from `name`. Records about anything else are left out.
+pub fn follow_answers(answers: Vec<Record>, name: Name, record_type: RecordType) -> Resolved {
+    let at = name.clone()
+    let ttl: u32 = 0x7fff_ffff
+    for _ in 0..MAX_CHAIN {
+        let data: Vec<RecordData> = []
+        let next: Option<Name> = .None
+        for r in answers {
+            if r.owner != at { continue }
+            if r.data.record_type() == record_type {
+                data.push(r.data.clone())
+                ttl = std.num.min(ttl, r.ttl)
+            }
+            if r.data is .Cname(target) {
+                next = .Some(target.clone())
+                ttl = std.num.min(ttl, r.ttl)
+            }
+        }
+        if !data.is_empty() { return Resolved { data, ttl } }
+        at = (next ?? break).clone()
+    }
+    nothing_resolved()
+}
+
+/// The first name server that the system is set up to use.
+pub fn system_resolver() -> Option<std.sys.SocketAddr> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/etc/resolv.conf")
+    for line in std.text.split(text ?? "", "\n") {
+        let words = [w.clone() for w in std.text.split(std.text.replace(std.text.trim(line), "\t", " "), " ") if !w.is_empty()]
+        if words.len() >= 2 && words[0] == "nameserver" && parse_server(words[1]) is .Some(address) { return .Some(address) }
+    }
+    .None
+}

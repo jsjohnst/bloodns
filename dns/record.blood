@@ -26,6 +26,8 @@ pub enum RecordType {
     Axfr,
     Any,
     Caa,
+    /// Not a standard type. Others that have it use the same number.
+    Alias,
     Other(u16),
 }
 
@@ -36,7 +38,7 @@ priv struct TypeRow {
 }
 
 /// Every named type once: its number and its mnemonic.
-priv const TYPES: [TypeRow; 22] = [
+priv const TYPES: [TypeRow; 23] = [
     TypeRow { record_type: .A, code: 1, name: "A" },
     TypeRow { record_type: .Ns, code: 2, name: "NS" },
     TypeRow { record_type: .Cname, code: 5, name: "CNAME" },
@@ -59,6 +61,7 @@ priv const TYPES: [TypeRow; 22] = [
     TypeRow { record_type: .Axfr, code: 252, name: "AXFR" },
     TypeRow { record_type: .Any, code: 255, name: "ANY" },
     TypeRow { record_type: .Caa, code: 257, name: "CAA" },
+    TypeRow { record_type: .Alias, code: 65401, name: "ALIAS" },
 ]
 
 pub fn RecordType.from_code(code: u16) -> RecordType {
@@ -115,6 +118,8 @@ pub enum RecordData {
     Ptr(Name),
     /// Sends every name below the owner to the same name below the target (RFC 6672).
     Dname(Name),
+    /// Answers with the addresses of the target, as a `CNAME` cannot do beside other records.
+    Alias(Name),
     Soa(Soa),
     Mx { preference: u16, exchange: Name },
     Txt(Vec<Vec<u8>>),
@@ -132,6 +137,7 @@ pub fn RecordData.record_type(d: RecordData) -> RecordType {
         .Cname(_) => .Cname,
         .Ptr(_) => .Ptr,
         .Dname(_) => .Dname,
+        .Alias(_) => .Alias,
         .Soa(_) => .Soa,
         .Mx { .. } => .Mx,
         .Txt(_) => .Txt,
@@ -168,6 +174,7 @@ pub fn RecordData.read(record_type: RecordType, packet: [u8], at: u64, length: u
         .Cname => .Cname(Name.read(within, mut cursor)?),
         .Ptr => .Ptr(Name.read(within, mut cursor)?),
         .Dname => .Dname(Name.read(within, mut cursor)?),
+        .Alias => .Alias(Name.read(within, mut cursor)?),
         .Soa => {
             let primary = Name.read(within, mut cursor)?
             let contact = Name.read(within, mut cursor)?
@@ -239,7 +246,7 @@ pub fn RecordData.least_bytes(d: RecordData) -> u64 {
         .A(_) => 4,
         .Aaaa(_) => 16,
         .Ns(_) | .Cname(_) | .Ptr(_) => 2,
-        .Dname(target) => target.as_wire().len(),
+        .Dname(target) | .Alias(target) => target.as_wire().len(),
         .Soa(_) => 24,
         .Mx { .. } => 4,
         .Srv { target, .. } => 6 + target.as_wire().len(),
@@ -289,7 +296,7 @@ pub fn RecordData.text(d: RecordData) -> str {
     match d {
         .A(ip) => ip.text(),
         .Aaaa(ip) => ip.text(),
-        .Ns(name) | .Cname(name) | .Ptr(name) | .Dname(name) => name.text(),
+        .Ns(name) | .Cname(name) | .Ptr(name) | .Dname(name) | .Alias(name) => name.text(),
         .Soa(soa) => "${soa.primary} ${soa.contact} ${soa.serial} ${soa.refresh} ${soa.retry} ${soa.expire} ${soa.minimum}",
         .Mx { preference, exchange } => "$preference $exchange",
         .Txt(strings) => std.text.join([quoted(s) for s in strings], " "),

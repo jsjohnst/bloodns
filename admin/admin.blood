@@ -300,6 +300,10 @@ pub service Admin {
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn remove_dynamic_host(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: DynamicHostRequest) -> http.Response fails { http.Answered }
 
+    /// The targets of `ALIAS` records that other servers were asked about.
+    @http.get(path: "/api/aliases")
+    fn aliases() -> Vec<AliasView>
+
     /// The zones that come from another server.
     @http.get(path: "/api/copied-zones")
     fn copied_zones() -> Vec<CopiedZoneView>
@@ -337,7 +341,7 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, AdminAccess, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, Aliases, AdminAccess, std.Log, std.sys.Clock } {
     fn page() -> http.Response {
         http.Response.text(200, PAGE.clone())
             .with_content_type("text/html; charset=utf-8")
@@ -517,6 +521,8 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         http.Response.no_content()
     }
 
+    fn aliases() -> Vec<AliasView> { Aliases.list() }
+
     fn copied_zones() -> Vec<CopiedZoneView> { CopiedZones.list() }
 
     fn new_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyRequest) -> http.Response fails { http.Answered } {
@@ -608,6 +614,7 @@ priv fn read_host_name(text: str) -> Name needs { Zones } fails { http.Answered 
     let fault: Option<str> = catalog.with { c =>
         let .Some(zone) = c.zone_for(name) else { return .Some("no zone here holds $name") }
         if zone.delegation(name, .A) is .Some(cut) { return .Some("other name servers answer for $cut") }
+        if !zone.record_set(name, .Alias).is_empty() { return .Some("$name has an ALIAS record; remove it first") }
         if !zone.record_set(name, .Cname).is_empty() { return .Some("$name has a CNAME record; remove it first") }
         .None
     }

@@ -121,6 +121,17 @@ priv fn Zone.check(z: Zone, file: str) fails { ZoneError } {
                 fail ZoneError { at: file.clone(), message: "${names[i]} has more than one CNAME" }
             }
         }
+        if nodes[i].set(.Alias) is .Some(aliases) {
+            if aliases.data.len() > 1 {
+                fail ZoneError { at: file.clone(), message: "${names[i]} has more than one ALIAS" }
+            }
+            if nodes[i].set(.A) is .Some(_) || nodes[i].set(.Aaaa) is .Some(_) {
+                fail ZoneError { at: file.clone(), message: "${names[i]} has an ALIAS beside A or AAAA records" }
+            }
+            if aliases.data[0] is .Alias(target) && target == names[i] {
+                fail ZoneError { at: file.clone(), message: "${names[i]} is an ALIAS for itself" }
+            }
+        }
         if nodes[i].set(.Dname) is .Some(redirect) {
             if redirect.data.len() > 1 {
                 fail ZoneError { at: file.clone(), message: "${names[i]} has more than one DNAME" }
@@ -205,7 +216,7 @@ pub fn Zone.warnings(z: Zone) -> Vec<str> {
         }
         if node.set(.Cname) is .Some(_) {
             out.push("$what, which is an alias")
-        } else if node.set(.A) is .None && node.set(.Aaaa) is .None {
+        } else if node.set(.A) is .None && node.set(.Aaaa) is .None && node.set(.Alias) is .None {
             out.push("$what, which has no address")
         }
     }
@@ -298,6 +309,9 @@ pub fn Zone.answer(z: Zone, name: Name, record_type: RecordType) -> Answer {
             z.push_addresses(mut sections, set)
             return Answer { code: .NoError, authoritative: true, sections }
         }
+        if record_type is .A | .Aaaa && node.set(.Alias) is .Some(set) && set.data[0] is .Alias(target) {
+            return Answer { code: .NoError, authoritative: true, sections, alias: .Some(AliasUse { owner, target: target.clone(), ttl: set.ttl }) }
+        }
         let .Some(alias) = node.set(.Cname) else {
             sections.authority.push(z.negative_soa())
             return Answer { code: .NoError, authoritative: true, sections }
@@ -311,7 +325,8 @@ pub fn Zone.answer(z: Zone, name: Name, record_type: RecordType) -> Answer {
     Answer { code: .NoError, authoritative: true, sections }
 }
 
-priv fn Zone.negative_soa(z: Zone) -> Record {
+/// Says for how long "there is no such record" holds.
+pub fn Zone.negative_soa(z: Zone) -> Record {
     Record { owner: z.origin.clone(), ttl: z.negative_ttl, data: .Soa(z.soa.clone()) }
 }
 
@@ -328,6 +343,15 @@ priv fn Zone.push_addresses(z: Zone, mut sections: Sections, set: RecordSet) {
         if node.set(.A) is .Some(v4) { push_set(mut sections.additional, host, v4) }
         if node.set(.Aaaa) is .Some(v6) { push_set(mut sections.additional, host, v6) }
     }
+}
+
+/// What the `ALIAS` records lead to.
+pub fn Zone.alias_targets(z: Zone) -> Vec<Name> {
+    let out: Vec<Name> = []
+    for node in z.nodes.values_view() {
+        if node.set(.Alias) is .Some(set) && set.data[0] is .Alias(target) { out.push(target.clone()) }
+    }
+    out
 }
 
 /// Every record, those of one name together.

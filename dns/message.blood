@@ -202,6 +202,15 @@ pub struct Answer {
     pub code: ResponseCode,
     pub authoritative: bool = false,
     pub sections: Sections = Sections {},
+    /// Set if the answer still lacks the addresses of a target.
+    pub alias: Option<AliasUse> = .None,
+}
+
+/// An `ALIAS` record that a question came to.
+pub struct AliasUse {
+    pub owner: Name,
+    pub target: Name,
+    pub ttl: u32,
 }
 
 /// Writes one message, remembering where each name went so later ones can point at it.
@@ -266,7 +275,7 @@ priv fn Writer.data(mut w: Writer, data: RecordData) {
             w.out.push_bytes(target.as_wire())
         },
         // So does RFC 6672.
-        .Dname(target) => w.out.push_bytes(target.as_wire()),
+        .Dname(target) | .Alias(target) => w.out.push_bytes(target.as_wire()),
         .Caa { flags, tag, value } => {
             w.out.push_byte(flags)
             w.out.push_byte(tag.len().to_u8())
