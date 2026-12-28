@@ -54,6 +54,8 @@ pub shareable service Telemetry {
     fn serving(summary: CatalogSummary)
     /// The zones were found to be backed up at this time, in Unix seconds, or with `None` a backup failed.
     fn backed_up(at: Option<i64>)
+    /// An earlier run of the server made a backup at this time, in Unix seconds.
+    fn backup_found(at: i64)
     fn totals() -> Totals
     /// The latest queries, newest first.
     fn recent() -> Vec<QueryEvent>
@@ -125,7 +127,10 @@ priv fn Meters.open() -> Meters fails { metrics.Error } {
     errdefer metrics.CounterVec.close(move reloads)
     let backups = registry.counter_vec("backups_total", "Backups of the zones, by result.", ["result"])?
     errdefer metrics.CounterVec.close(move backups)
-    let last_backup = registry.gauge("last_backup_timestamp_seconds", "When the zones were last backed up, 0 if not since the server started.")?
+    // From 0, so that Prometheus sees the first failure as an increase.
+    backups.add(["ok"], 0)?
+    backups.add(["failed"], 0)?
+    let last_backup = registry.gauge("last_backup_timestamp_seconds", "When the zones were last backed up, 0 if never or not known.")?
     errdefer metrics.Gauge.close(move last_backup)
     let zones = registry.gauge("zones", "Zones being served.")?
     errdefer metrics.Gauge.close(move zones)
@@ -201,6 +206,8 @@ pub layer Telemetry.Live: Telemetry fails { metrics.Error } {
         count(meters.backups, [if at is .Some(_) { "ok" } else { "failed" }])
         if at is .Some(seconds) { meters.last_backup.set(seconds) }
     }
+
+    fn backup_found(at: i64) { meters.last_backup.set(at) }
 
     fn totals() -> Totals {
         Totals {

@@ -17,7 +17,7 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: "{{ $value | humanizePercentage }} of the replies of {{ $labels.instance }} are SERVFAIL"
-          description: "A zone that did not load is answered with SERVFAIL. The admin page and the log say why."
+          description: "Often an update that could not be stored. The log says why."
       - alert: BloodnsBrokenZoneFiles
         expr: bloodns_broken_zone_files > 0
         for: 5m
@@ -45,7 +45,7 @@ groups:
           summary: "A backup of the zones on {{ $labels.instance }} failed"
           description: "It is tried again every five minutes. The admin page and the log say why."
       - alert: BloodnsBackupOld
-        # For the default of one backup a day. 0 means there was none since the start, or backups are off.
+        # For the default of one backup a day. 0 means there never was one, or backups are off.
         expr: time() - (bloodns_last_backup_timestamp_seconds > 0) > 2 * 86400
         labels: { severity: warning }
         annotations:

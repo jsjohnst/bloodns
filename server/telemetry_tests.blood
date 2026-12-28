@@ -22,6 +22,7 @@ test "totals and metrics count what was answered" {
             r#"bloodns_queries_total{transport="udp",type="OTHER"} 1"#,
             r#"bloodns_queries_total{transport="udp",type="NONE"} 1"#,
             "bloodns_zones 2",
+            r#"bloodns_backups_total{result="failed"} 0"#,
             "bloodns_broken_zone_files 1",
         ] {
             assert text.contains(line)
