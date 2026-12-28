@@ -1,6 +1,12 @@
 /// Reads master files (RFC 1035 §5) with `$ORIGIN`, `$TTL` (RFC 2308) and `$INCLUDE`.
 namespace bloodns
 
+/// Names of DNSSEC algorithms, from the IANA registry.
+priv const KEY_ALGORITHMS: [(str, u8); 13] = [
+    ("RSAMD5", 1), ("DH", 2), ("DSA", 3), ("RSASHA1", 5), ("DSA-NSEC3-SHA1", 6), ("RSASHA1-NSEC3-SHA1", 7), ("RSASHA256", 8),
+    ("RSASHA512", 10), ("ECC-GOST", 12), ("ECDSAP256SHA256", 13), ("ECDSAP384SHA384", 14), ("ED25519", 15), ("ED448", 16),
+]
+
 priv const MAX_INCLUDE_DEPTH: u64 = 8
 /// Bad lines reported at once.
 pub const MAX_FAULTS: u64 = 50
@@ -199,9 +205,23 @@ priv fn Fields.name(mut f: Fields, what: str, origin: Name) -> Name fails { Faul
 
 priv fn Fields.number(mut f: Fields, what: str, max: u64) -> u64 fails { Fault } {
     let text = f.next(what)?
-    let value = std.num.parse_u64(text) ?? fail Fault { message: "bad $what `$text`" }
+    let value = read_digits(text) ?? fail Fault { message: "bad $what `$text`" }
     if value > max { fail Fault { message: "$what $value is over $max" } }
     value
+}
+
+/// A DNSSEC algorithm, by number or by name (RFC 4034 §5.3).
+priv fn Fields.key_algorithm(mut f: Fields) -> u8 fails { Fault } {
+    if f.peek() is .Some(text) {
+        let wanted = std.text.ascii_lower_str(text)
+        for (name, number) in KEY_ALGORITHMS {
+            if std.text.ascii_lower_str(name) == wanted {
+                f.at += 1
+                return number
+            }
+        }
+    }
+    f.number("algorithm", 255)?.to_u8()
 }
 
 priv fn Fields.ttl(mut f: Fields, what: str) -> u32 fails { Fault } {
@@ -387,7 +407,7 @@ priv fn read_data(mut f: Fields, record_type: RecordType, origin: Name) -> Recor
         .Ds => {
             let bytes: Vec<u8> = []
             bytes.push_u16_be(f.number("key tag", 65535)?.to_u16())
-            bytes.push(f.number("algorithm", 255)?.to_u8())
+            bytes.push(f.key_algorithm()?)
             read_digest(mut f, record_type, "digest type", move bytes)?
         },
         .Sshfp => read_digest(mut f, record_type, "fingerprint type", [f.number("algorithm", 255)?.to_u8()])?,
@@ -418,10 +438,12 @@ priv fn read_digest(mut f: Fields, record_type: RecordType, what: str, move byte
     let kind = f.number(what, 255)?.to_u8()
     bytes.push(kind)
     let start = bytes.len()
-    while f.peek() is .Some(hex) {
-        let _ = bytes.push_hex_decoded(hex) ?? fail Fault { message: "bad hex `$hex`" }
+    let hex = ""
+    while f.peek() is .Some(part) {
+        hex.push(part)
         f.at += 1
     }
+    let _ = bytes.push_hex_decoded(hex) ?? fail Fault { message: "bad hex `$hex`" }
     let size = bytes.len() - start
     if size == 0 { fail Fault { message: "missing hex data" } }
     if digest_bytes(record_type, kind) is .Some(want) && size != want { fail Fault { message: "$what $kind needs $want bytes of data, not $size" } }

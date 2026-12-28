@@ -212,7 +212,21 @@ pub fn RecordData.read(record_type: RecordType, packet: [u8], at: u64, length: u
         },
         _ => {
             cursor = end
-            raw_data(record_type, within[at..].to_vec())
+            let bytes = within[at..].to_vec()
+            if name_offset(record_type, bytes) is .Some(offset) {
+                // Some senders compress the name in NAPTR data, against RFC 3597. A pointer would mean nothing
+                // outside this message.
+                let start = at + offset
+                let from = start
+                let name = Name.read(within, mut from)?
+                let is_whole = from - start == name.as_wire().len()
+                if !is_whole && !(record_type is .Naptr && from == end) { fail .Truncated }
+                if !is_whole {
+                    bytes.truncate(offset)
+                    for b in name.as_wire() { bytes.push(b) }
+                }
+            }
+            raw_data(record_type, move bytes)
         },
     }
     if cursor != end { fail .Truncated }
