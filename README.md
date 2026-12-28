@@ -248,6 +248,8 @@ blood check
 blood lint
 ```
 
+GitHub runs these on every pull request, and then builds the server and tries it with `scripts/smoke-test.sh`. To do the same here, run `scripts/smoke-test.sh build/bloodns` after a build.
+
 [`AGENTS.md`](AGENTS.md) has the same advice for coding agents.
 
 ## Learn Blood
