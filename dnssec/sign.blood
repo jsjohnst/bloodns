@@ -1,0 +1,342 @@
+/// Signs answers and whole zones, and proves with `NSEC` records what does not exist (RFC 4034, RFC 4035).
+namespace bloodns
+
+/// How long before its week a signature starts, for resolvers with a slow clock.
+priv const EARLY_SECONDS: i64 = 86_400
+/// How long from the start of its week a signature holds. New ones come every week, so secondaries always
+/// have at least two weeks left.
+priv const HOLD_SECONDS: i64 = 1_814_400
+priv const DNSKEY_TTL: u32 = 3600
+
+/// A name in the chain of `NSEC` records, each of which says which name comes next.
+priv struct Link {
+    /// Bytes that sort as the names do (RFC 4034 §6.1).
+    order: Vec<u8>,
+    name: Name,
+}
+
+/// What a signed zone has besides its records.
+pub struct ZoneSigning {
+    pub held: KeyInUse,
+    /// Every name with records of its own, in order. The first is the zone's.
+    priv chain: Vec<Link>,
+}
+
+/// Whether records of this type are made here, or by whoever else signed the zone.
+pub fn RecordType.is_signing(t: RecordType) -> bool {
+    let code = t.code()
+    // RRSIG, NSEC, DNSKEY, NSEC3 and NSEC3PARAM.
+    code >= 46 && code <= 48 || code == 50 || code == 51
+}
+
+/// The zone signed with `held`, or without it unsigned.
+pub fn Zone.signed_with(z: Zone, held: Option<KeyInUse>) -> Zone fails { ZoneError } {
+    let out = z.clone()
+    out.signing = .None
+    let .Some(h) = held else { return out }
+    let chain: Vec<Link> = []
+    let names = z.nodes.keys_view()
+    let nodes = z.nodes.values_view()
+    for i in 0..names.len() {
+        for set in nodes[i].sets {
+            if set.record_type.is_signing() {
+                fail ZoneError { at: "zone", message: "${names[i]} has ${set.record_type.text()} records, but this server signs the zone itself; take them out" }
+            }
+        }
+        // Addresses below a delegation belong to the other zone.
+        if nodes[i].sets.is_empty() || z.delegation(names[i], .Ds) is .Some(_) { continue }
+        chain.push(Link { order: sort_bytes(names[i]), name: names[i].clone() })
+    }
+    chain.sort_by({ a, b => compare_bytes(a.order, b.order) })
+    out.signing = .Some(ZoneSigning { held: h.clone(), chain })
+    out
+}
+
+/// The labels from the last to the first, with an end mark that sorts before every byte.
+priv fn sort_bytes(name: Name) -> Vec<u8> {
+    let wire = name.as_wire()
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while wire[at] != 0 {
+        starts.push(at)
+        at += 1 + wire[at].to_u64()
+    }
+    starts.reverse()
+    let out: Vec<u8> = []
+    for start in starts {
+        for b in wire[start + 1..start + 1 + wire[start].to_u64()] {
+            // The mark is 0, so 0 and 1 are written as pairs.
+            if b < 2 {
+                out.push(1)
+                out.push(b + 1)
+            } else {
+                out.push(b)
+            }
+        }
+        out.push(0)
+    }
+    out
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } } }
+    a.len().cmp(b.len())
+}
+
+/// The place in the chain of `name`, or of the last name before it.
+priv fn ZoneSigning.place(s: ZoneSigning, name: Name) -> u64 {
+    let wanted = sort_bytes(name)
+    let low: u64 = 0
+    let high = s.chain.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if compare_bytes(s.chain[middle].order, wanted) is .Greater { high = middle } else { low = middle }
+    }
+    low
+}
+
+/// What the zone itself says about its signing: the answer to a question for the key or for a link of the chain.
+pub fn Zone.signing_answer(z: Zone, name: Name, record_type: RecordType) -> Option<Answer> needs { Aliases } {
+    let .Some(s) = z.signing else { return .None }
+    if record_type is .Dnskey && name == z.origin {
+        return .Some(Answer { code: .NoError, authoritative: true, sections: Sections { answers: [z.dnskey_record(s)] } })
+    }
+    if !(record_type is .Nsec) || z.delegation(name, record_type) is .Some(_) { return .None }
+    let place = s.place(name)
+    if s.chain[place].name != name { return .None }
+    .Some(Answer { code: .NoError, authoritative: true, sections: Sections { answers: [z.nsec_record(s, place, .None)] } })
+}
+
+priv fn Zone.dnskey_record(z: Zone, s: ZoneSigning) -> Record {
+    Record { owner: z.origin.clone(), ttl: DNSKEY_TTL, data: .Raw { record_type: .Dnskey, bytes: s.held.key.dnskey() } }
+}
+
+/// The link at `place` for an answer: the next name, and the types there are here. `missing` was just found not to be here.
+priv fn Zone.nsec_record(z: Zone, s: ZoneSigning, place: u64, missing: Option<RecordType>) -> Record needs { Aliases } {
+    let name = s.chain[place].name.clone()
+    let codes: Vec<u16> = []
+    if z.nodes.get_view(name) is .Some(node) {
+        // Beside an ALIAS there are the addresses of its target, which can change at any time.
+        if node.set(.Alias) is .Some(set) && set.data[0] is .Alias(target) {
+            for kind in [RecordType.A, RecordType.Aaaa] {
+                if missing is .Some(m) && m == kind { continue }
+                let known = Aliases.find(target, kind)
+                if known is .Some(r) && r.data.is_empty() { continue }
+                codes.push(kind.code())
+            }
+        }
+    }
+    z.link_record(s, place, codes)
+}
+
+/// The link at `place`, with the types that the zone has there and `more`.
+priv fn Zone.link_record(z: Zone, s: ZoneSigning, place: u64, more: Vec<u16>) -> Record {
+    let name = s.chain[place].name.clone()
+    let codes: Vec<u16> = [46, 47]
+    if name == z.origin { codes.push(48) }
+    for code in more { codes.push(code) }
+    if z.nodes.get_view(name) is .Some(node) { for set in node.sets { codes.push(set.record_type.code()) } }
+    codes.sort()
+    let bytes = s.chain[(place + 1) % s.chain.len()].name.as_wire().to_vec()
+    push_type_bitmap(mut bytes, codes)
+    Record { owner: name, ttl: z.negative_soa().ttl, data: .Raw { record_type: .Nsec, bytes } }
+}
+
+/// One block for each 256 types that has any (RFC 4034 §4.1.2). `codes` must be in order.
+priv fn push_type_bitmap(mut out: Vec<u8>, codes: Vec<u16>) {
+    let i: u64 = 0
+    while i < codes.len() {
+        let window = codes[i] >> 8
+        let bits: Vec<u8> = []
+        while i < codes.len() && codes[i] >> 8 == window {
+            let low = (codes[i] & 255).to_u64()
+            if bits.len() <= low / 8 { bits.resize_u8(low / 8 + 1, 0) }
+            bits[low / 8] |= 128u8 >> (low % 8).to_u8()
+            i += 1
+        }
+        out.push(window.to_u8())
+        out.push(bits.len().to_u8())
+        for b in bits { out.push(b) }
+    }
+}
+
+/// `answer` to a question for `record_type`, with signatures and with proof of what it says is missing.
+pub fn Zone.sign_answer(z: Zone, record_type: RecordType, answer: Answer) -> Answer needs { Signatures, Aliases, std.sys.Clock } {
+    let .Some(s) = z.signing else { return answer.clone() }
+    let out = answer.clone()
+    // Names whose places in the chain show that something is not there.
+    let shown: Vec<Name> = []
+    out.sections.answers = z.sign_sets(s, answer.sections.answers, record_type, mut shown)
+    out.sections.authority = []
+    if !answer.sections.authority.is_empty() && answer.sections.authority[0].data is .Ns(_) {
+        // A delegation. Only the parent can say whether the other zone is signed.
+        let cut = answer.sections.authority[0].owner.clone()
+        for r in answer.sections.authority { out.sections.authority.push(r.clone()) }
+        let ds = z.record_set(cut, .Ds)
+        if ds.is_empty() { shown.push(cut) } else { for r in z.sign_sets(s, ds, .Ds, mut shown) { out.sections.authority.push(r.clone()) } }
+    } else {
+        out.sections.authority = z.sign_sets(s, answer.sections.authority, record_type, mut shown)
+    }
+    let source: Option<Name> = if answer.missing is .Some(name) { .Some(z.source_of(name, record_type)) } else { .None }
+    if answer.missing is .Some(name) { shown.push(name.clone()) }
+    if source is .Some(name) { shown.push(name.clone()) }
+    let longest: u32 = if answer.missing is .Some(_) && !answer.sections.authority.is_empty() { answer.sections.authority[0].ttl } else { u32.MAX }
+    let places: Vec<u64> = []
+    for name in shown {
+        let place = s.place(name)
+        if places.contains(place) { continue }
+        places.push(place)
+        let is_source = source is .Some(from) && from == s.chain[place].name
+        let link = z.nsec_record(s, place, if is_source { .Some(record_type) } else { .None })
+        let from = out.sections.authority.len()
+        z.push_signed(mut out.sections.authority, s, link)
+        // For an ALIAS, "no such address" holds only briefly, and so must the proof.
+        for i in from..out.sections.authority.len() { out.sections.authority[i].ttl = std.num.min(out.sections.authority[i].ttl, longest) }
+    }
+    out
+}
+
+/// `records` with a signature after each set. Those that a wildcard made add their name to `shown`, since it must
+/// be proven that nothing closer exists.
+priv fn Zone.sign_sets(z: Zone, s: ZoneSigning, records: Vec<Record>, asked: RecordType, mut shown: Vec<Name>) -> Vec<Record>
+    needs { Signatures, std.sys.Clock }
+{
+    let out: Vec<Record> = []
+    let i: u64 = 0
+    while i < records.len() {
+        let owner = records[i].owner.clone()
+        let kind = records[i].data.record_type()
+        let set: Vec<Record> = []
+        while i < records.len() && records[i].owner == owner && records[i].data.record_type() == kind {
+            out.push(records[i].clone())
+            set.push(records[i].clone())
+            i += 1
+        }
+        // A CNAME that a DNAME made is proven by that one's signature.
+        if z.redirect(owner) is .Some(_) { continue }
+        let source = z.source_of(owner, .Ds)
+        if source != owner && !shown.contains(owner) { shown.push(owner.clone()) }
+        let ttl: u32 = if asked is .Any | .Rrsig && kind is .Hinfo { ANY_TTL } else { z.original_ttl(source, set[0]) }
+        out.push(z.signature(s, source, set, ttl))
+    }
+    out
+}
+
+/// Adds a record that is a set of its own, made here, and its signature.
+priv fn Zone.push_signed(z: Zone, mut out: Vec<Record>, s: ZoneSigning, record: Record) needs { Signatures, std.sys.Clock } {
+    out.push(record.clone())
+    out.push(z.signature(s, record.owner, [record.clone()], record.ttl))
+}
+
+/// The TTL that `record` has in the zone, which it may not have in a reply.
+priv fn Zone.original_ttl(z: Zone, source: Name, record: Record) -> u32 {
+    if z.nodes.get_view(source) is .Some(node) {
+        if node.set(record.data.record_type()) is .Some(set) { return set.ttl }
+        if record.data is .A(_) | .Aaaa(_) && node.set(.Alias) is .Some(set) { return set.ttl }
+    }
+    record.ttl
+}
+
+/// The `RRSIG` record for `set`, which the records at `source` supply: its own name, or a wildcard.
+priv fn Zone.signature(z: Zone, s: ZoneSigning, source: Name, set: Vec<Record>, ttl: u32) -> Record needs { Signatures, std.sys.Clock } {
+    let now = current_period()
+    // A server that could not store a new week still gives out signatures that hold.
+    let start = std.num.clamp(s.held.period, now - 1, now) * PERIOD_SECONDS
+    let labels: u8 = 0
+    let wire = source.as_wire()
+    let at: u64 = 0
+    while wire[at] != 0 {
+        labels += 1
+        at += 1 + wire[at].to_u64()
+    }
+    if source.is_wildcard() { labels -= 1 }
+    let kind = set[0].data.record_type().code()
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    bytes.push_u16_be(kind)
+    bytes.push_byte(KEY_ALGORITHM)
+    bytes.push_byte(labels)
+    bytes.push_u32_be(ttl)
+    bytes.push_u32_be(clock_field(start + HOLD_SECONDS))
+    bytes.push_u32_be(clock_field(start - EARLY_SECONDS))
+    bytes.push_u16_be(s.held.key.tag())
+    bytes.push_bytes(z.origin.as_wire())
+
+    // What is signed: this much, and then the records in order.
+    let signed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    signed.push_bytes(bytes)
+    let sorted: Vec<Vec<u8>> = [r.data.canonical() for r in set]
+    sorted.sort_by({ a, b => compare_bytes(a, b) })
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i] == sorted[i - 1] { continue }
+        signed.push_bytes(wire)
+        signed.push_u16_be(kind)
+        signed.push_u16_be(CLASS_IN)
+        signed.push_u32_be(ttl)
+        signed.push_u16_be(sorted[i].len().to_u16())
+        signed.push_bytes(sorted[i])
+    }
+    bytes.push_bytes(Signatures.sign(s.held.key, std.crypto.sha256(signed)))
+    Record { owner: set[0].owner.clone(), ttl: set[0].ttl, data: .Raw { record_type: .Rrsig, bytes: bytes.into_vec() } }
+}
+
+priv fn clock_field(seconds: i64) -> u32 { std.num.clamp(seconds, 0, 0xffff_ffff).to_u32() }
+
+/// Every record of the zone as a secondary needs it, with the keys, the chain and all signatures. An unsigned
+/// zone has only its records.
+pub fn Zone.transfer_records(z: Zone) -> Vec<Record> needs { Signatures, std.sys.Clock } {
+    let .Some(s) = z.signing else { return z.records() }
+    let out: Vec<Record> = []
+    let names = z.nodes.keys_view()
+    let nodes = z.nodes.values_view()
+    for i in 0..names.len() {
+        let is_foreign = z.delegation(names[i], .Ds) is .Some(_)
+        let is_cut = names[i] != z.origin && nodes[i].set(.Ns) is .Some(_)
+        for set in nodes[i].sets {
+            let records: Vec<Record> = []
+            push_set(mut records, names[i], set)
+            for r in records { out.push(r.clone()) }
+            if is_foreign || is_cut && !(set.record_type is .Ds) { continue }
+            out.push(z.signature(s, names[i], records, set.ttl))
+        }
+    }
+    let key = z.dnskey_record(s)
+    z.push_signed(mut out, s, key)
+    for place in 0..s.chain.len() {
+        // A secondary has no addresses for an ALIAS, so its links must not promise any.
+        z.push_signed(mut out, s, z.link_record(s, place, []))
+    }
+    out
+}
+
+/// Has every signed zone sign anew each week, until `stop` is cancelled. Its serial moves too, so that
+/// secondaries fetch the new signatures.
+pub fn keep_signed(stop: std.tasks.CancelToken) needs { Zones, Telemetry, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    // When to try a zone again that could not be stored.
+    let later: Map<str, i64> = Map.new()
+    while !stop.is_cancelled() {
+        for origin in stale_zones() {
+            let zone = origin.text()
+            if (later.get_cloned(zone) ?? i64.MIN) > steady_ms() { continue }
+            let _ = edit_zone(origin, .Renew, false, "weekly DNSSEC signatures") catch {
+                e => {
+                    let error = e.text()
+                    std.Log.error("signatures not renewed; trying again in ten minutes", [.Str("zone", zone), .Str("error", error)])
+                    let _ = later.insert(zone.clone(), steady_ms() + 600_000)
+                    continue
+                },
+            }
+        }
+        std.tasks.sleep(std.time.seconds(1)) ?? ()
+    }
+}
+
+priv fn stale_zones() -> Vec<Name> needs { Zones, std.sys.Clock } {
+    let now = current_period()
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c =>
+        let out: Vec<Name> = []
+        for f in c.files { if f.zone() is .Some(z) && z.signing is .Some(s) && s.held.period != now { out.push(z.origin.clone()) } }
+        out
+    }
+}

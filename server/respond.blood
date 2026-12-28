@@ -19,7 +19,7 @@ pub enum Outcome {
 /// Replies to `packet`. With a `client` the reply counts against its limit: a signature does not lift it,
 /// since a signed query can be captured and sent again from a forged address.
 pub fn respond(catalog: Catalog, packet: [u8], transport: Transport, client: Option<std.sys.SocketAddr> = .None) -> Outcome
-    needs { UpdateKeys, Aliases, ReplyLimit, std.sys.Clock }
+    needs { UpdateKeys, Aliases, Signatures, ReplyLimit, std.sys.Clock }
 {
     let query = read_query(packet) catch {
         Rejected.Ignore => return .Ignored,
@@ -70,9 +70,14 @@ priv fn judge_reply(client: Option<std.sys.SocketAddr>, transport: Transport, re
     if transport is .Udp && client is .Some(address) { ReplyLimit.judge(address, reply) } else { .Send }
 }
 
-priv fn answer_query(catalog: Catalog, query: Query) -> Answer needs { Aliases } {
+priv fn answer_query(catalog: Catalog, query: Query) -> Answer needs { Aliases, Signatures, std.sys.Clock } {
     if query.edns is .Some(edns) && edns.version != 0 { return Answer { code: .BadVersion } }
-    answer_question(catalog, query.question.name, query.question.record_type, query.question.class)
+    let question = query.question
+    let answer = answer_question(catalog, question.name, question.record_type, question.class)
+    let wants_signatures = if query.edns is .Some(edns) { edns.wants_signatures } else { false }
+    if !wants_signatures || !(answer.code is .NoError | .NameError | .NameExists) { return answer }
+    let .Some(zone) = catalog.zone_answering(question.name, question.record_type) else { return answer }
+    zone.sign_answer(question.record_type, answer)
 }
 
 pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, class: u16) -> Answer needs { Aliases } {
@@ -80,6 +85,7 @@ pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, cl
     if class != CLASS_IN || record_type is .Axfr | .Ixfr { return Answer { code: .Refused } }
     match catalog.zone_answering(name, record_type) {
         .Some(zone) => {
+            if zone.signing_answer(name, record_type) is .Some(answer) { return answer }
             let answer = zone.answer(name, record_type)
             if answer.alias is .Some(alias) { return fill_alias(catalog, answer, alias, record_type) }
             answer
@@ -91,7 +97,7 @@ pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, cl
 /// Answers `packet`, a query or a dynamic update, and records it for the admin interface. No reply comes
 /// back if there is none to give, or if the client has had enough of them.
 pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Option<Vec<u8>>
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, SeenUpdates, ReplyLimit, std.Log, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, Signatures, SeenUpdates, ReplyLimit, std.Log, std.sys.Clock }
 {
     let started = std.sys.Clock.now()
     let from: Option<str> = if client is .Some(address) { .Some(address.text()) } else { .None }

@@ -1,0 +1,168 @@
+/// Keeps the keys of signed zones in the database, and seals copies of them for backups.
+namespace bloodns
+
+/// What the admin interface shows of a signed zone.
+@derive(std.Json, Eq, Show)
+pub struct SignedZoneView {
+    pub zone: str,
+    /// The data of the `DS` record for the parent zone: key tag, algorithm, digest type and digest.
+    pub ds: str,
+    /// The data of the `DNSKEY` record, which some registrars want instead.
+    pub dnskey: str,
+    pub created_at_ms: i64,
+}
+
+/// What a backup can hold of the keys.
+@derive(Eq)
+pub enum SealedKeys {
+    /// There are none.
+    Nothing,
+    /// No one has signed in with a password yet that they could be sealed for.
+    NoPassword,
+    Sealed(str),
+}
+
+pub service ZoneKeys {
+    fn list() -> Vec<SignedZoneView> fails { StoreError }
+    /// A new key, which is not in use yet.
+    fn create() -> SigningKey fails { Fault }
+    /// Drops the key of a zone that is no longer here.
+    fn forget(origin: Name) fails { Fault, StoreError }
+    /// Has backups sealed for `password`, which was just found to be right.
+    fn seal_for(password: str) fails { StoreError }
+    fn sealed() -> SealedKeys fails { StoreError }
+}
+
+pub layer ZoneKeys.None: ZoneKeys {
+    fn list() -> Vec<SignedZoneView> fails { StoreError } { [] }
+    fn create() -> SigningKey fails { Fault } { fail Fault { message: "signing zones needs a database; start the server with --db" } }
+    fn forget(_origin: Name) fails { Fault, StoreError } { fail Fault { message: "no zone is signed without --db" } }
+    fn seal_for(_password: str) fails { StoreError } {}
+    fn sealed() -> SealedKeys fails { StoreError } { .Nothing }
+}
+
+pub layer ZoneKeys.Stored: ZoneKeys needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn list() -> Vec<SignedZoneView> fails { StoreError } {
+        let out: Vec<SignedZoneView> = []
+        for row in key_rows() catch { e => fail StoreError { message: "$e" } } {
+            let (origin, held) = row.parse() catch { Fault { message } => fail StoreError { message } }
+            let public = held.key.dnskey()
+            out.push(SignedZoneView {
+                zone: origin.text(), ds: held.key.ds_text(origin), created_at_ms: row.created_at_ms,
+                dnskey: "257 3 13 ${std.enc.base64_str(public[4..], .Standard)}",
+            })
+        }
+        out
+    }
+
+    fn create() -> SigningKey fails { Fault } {
+        new_signing_key() catch { std.os.Errno { .. } => fail Fault { message: "the system gives no random bytes" } }
+    }
+
+    fn forget(origin: Name) fails { Fault, StoreError } {
+        let zone = origin.text()
+        let gone = sql"DELETE FROM zone_keys WHERE zone = $zone AND NOT EXISTS (SELECT 1 FROM zones WHERE name = $zone)".exec() catch { e => fail StoreError { message: "$e" } }
+        if gone == 0 { fail Fault { message: "$origin is not signed here" } }
+    }
+
+    fn seal_for(password: str) fails { StoreError } {
+        let old = read_seal() catch { e => fail StoreError { message: "$e" } }
+        if old is .Some(seal) && seal.opens_with(password) { return }
+        let salt = std.sys.Random.bytes(SEAL_SALT_BYTES) catch { std.os.Errno { .. } => fail StoreError { message: "the system gives no random bytes" } }
+        let seal = Seal.for_password(password, salt) ?? fail StoreError { message: "no key can be made from the password" }
+        let line = seal.text()
+        try { let _ = sql"INSERT INTO backup_seal(id, seal) VALUES(1, $line) ON CONFLICT(id) DO UPDATE SET seal = excluded.seal".exec()? } catch { e => fail StoreError { message: "$e" } }
+    }
+
+    fn sealed() -> SealedKeys fails { StoreError } {
+        let rows = key_rows() catch { e => fail StoreError { message: "cannot read the DNSSEC keys: $e" } }
+        if rows.is_empty() { return .Nothing }
+        let .Some(seal) = read_seal() catch { e => fail StoreError { message: "cannot read how to seal the DNSSEC keys: $e" } } else { return .NoPassword }
+        let lines: Vec<str> = []
+        for row in rows {
+            let (origin, held) = row.parse() catch { Fault { message } => fail StoreError { message } }
+            lines.push("$origin 13 ${held.key.secret_text()}")
+        }
+        .Sealed(seal.close(std.text.join(lines, "\n")) ?? fail StoreError { message: "cannot seal the DNSSEC keys" })
+    }
+}
+
+@derive(sql.Row)
+priv struct StoredZoneKey {
+    zone: str,
+    secret: str,
+    period: i64,
+    created_at_ms: i64,
+}
+
+priv fn StoredZoneKey.parse(row: StoredZoneKey) -> (Name, KeyInUse) fails { Fault } {
+    let origin = Name.parse(row.zone, Name.root()) ?? fail Fault { message: "the database has a DNSSEC key for a bad name, `${row.zone}`" }
+    let key = SigningKey.parse(row.secret) ?? fail Fault { message: "the DNSSEC key of $origin in the database is damaged" }
+    (origin, KeyInUse { key, period: row.period })
+}
+
+priv fn key_rows() -> Vec<StoredZoneKey> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT zone, secret, period, created_at_ms FROM zone_keys ORDER BY zone".query_as<StoredZoneKey>()?
+}
+
+/// The key that signs `zone`, if it is signed.
+pub fn stored_key(zone: str) -> Option<KeyInUse> needs { sql.Db } fails { sql.Error, Fault } {
+    let rows = sql"SELECT zone, secret, period, created_at_ms FROM zone_keys WHERE zone = $zone".query_as<StoredZoneKey>()?
+    if rows.is_empty() { return .None }
+    .Some(rows[0].parse()?.1.clone())
+}
+
+/// What an edit does to the key of its zone.
+pub enum KeyChange {
+    Keep,
+    Put(KeyInUse),
+    Drop,
+}
+
+/// Stores `change` in the transaction that stores the edit.
+pub fn change_key(mut tx: sql.Tx, zone: str, change: KeyChange, at_ms: i64) needs { sql.Db } fails { sql.Error } {
+    match change {
+        .Keep => {},
+        .Drop => { let _ = tx.exec(sql"DELETE FROM zone_keys WHERE zone = $zone")? },
+        .Put(held) => {
+            let _ = tx.exec(sql"INSERT INTO zone_keys(zone, secret, period, created_at_ms) VALUES($zone, ${held.key.secret_text()}, ${held.period}, $at_ms) ON CONFLICT(zone) DO UPDATE SET secret = excluded.secret, period = excluded.period")?
+        },
+    }
+}
+
+priv fn read_seal() -> Option<Seal> needs { sql.Db } fails { sql.Error } {
+    let line = sql"SELECT ifnull(max(seal), '') FROM backup_seal".scalar<str>()?
+    Seal.parse(line)
+}
+
+/// What became of the keys in a backup.
+pub struct RestoredKeys {
+    pub added: Vec<Name>,
+    /// Zones that have another key now, which stays.
+    pub kept: Vec<Name>,
+}
+
+/// Puts the keys that `text`, from a backup, holds into the database.
+pub fn restore_keys(text: str, password: str) -> RestoredKeys needs { sql.Db, std.sys.Clock } fails { Fault, sql.Error } {
+    let found: Vec<(Name, SigningKey)> = []
+    for line in std.text.lines(open_sealed(text, password)?) {
+        let words = [w.clone() for w in std.text.split_whitespace(line)]
+        if words.len() != 3 || words[1] != "13" { fail Fault { message: "the backup has a key of a kind that this version does not know" } }
+        let origin = Name.parse(words[0], Name.root()) ?? fail Fault { message: "the backup has a key for a bad name" }
+        found.push((origin, SigningKey.parse(words[2]) ?? fail Fault { message: "the backup has a damaged key" }))
+    }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let out = RestoredKeys { added: [], kept: [] }
+    for (origin, key) in found {
+        let zone = origin.text()
+        if sql"SELECT count(*) FROM copied_zones WHERE name = $zone".scalar<i64>()? != 0 { fail Fault { message: "$origin is copied from another server, so it cannot be signed here" } }
+        if stored_key(zone)? is .Some(held) {
+            if !held.key.is_same(key) { out.kept.push(origin.clone()) }
+            continue
+        }
+        // Week 0 has the server sign anew at once, with a newer serial.
+        sql.tx_write(|mut tx: sql.Tx| -> () { change_key(mut tx, zone, .Put(KeyInUse { key: key.clone(), period: 0 }), now_ms)? })?
+        out.added.push(origin.clone())
+    }
+    out
+}

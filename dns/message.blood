@@ -91,6 +91,8 @@ pub struct Question {
 pub struct Edns {
     pub udp_bytes: u16,
     pub version: u8,
+    /// Whether to send signatures (RFC 3225).
+    pub wants_signatures: bool = false,
 }
 
 /// The header fields a reply repeats.
@@ -99,6 +101,8 @@ pub struct QueryHeader {
     pub id: u16,
     pub opcode: u8,
     pub recursion_desired: bool,
+    /// Set by a client that checks signatures itself (RFC 4035 §3.1.6).
+    pub checking_disabled: bool = false,
 }
 
 pub struct Query {
@@ -136,7 +140,7 @@ priv fn read_request(packet: [u8], opcode: u8) -> Query fails { Rejected } {
     let authorities = r.u16_be() ?? fail .Ignore
     let additionals = r.u16_be() ?? fail .Ignore
     if flags & 0x8000 != 0 { fail .Ignore }
-    let header = QueryHeader { id, opcode: ((flags >> 11) & 15).to_u8(), recursion_desired: flags & 0x0100 != 0 }
+    let header = QueryHeader { id, opcode: ((flags >> 11) & 15).to_u8(), recursion_desired: flags & 0x0100 != 0, checking_disabled: flags & 0x0010 != 0 }
     if header.opcode != opcode { fail .Refuse { header, code: .NotImplemented } }
     if questions != 1 { fail .Refuse { header, code: .FormatError } }
     try {
@@ -168,7 +172,7 @@ priv fn read_request(packet: [u8], opcode: u8) -> Query fails { Rejected } {
             }
             if kind is .Opt {
                 if !additional || edns is .Some(_) || !owner.is_root() { fail NameError.Truncated }
-                edns = .Some(Edns { udp_bytes, version: (extended & 255).to_u8() })
+                edns = .Some(Edns { udp_bytes, version: (extended & 255).to_u8(), wants_signatures: flags & 0x8000 != 0 })
             }
         }
         Query { header, question: Question { name, record_type, class, wire }, edns, tsig }
@@ -204,6 +208,8 @@ pub struct Answer {
     pub sections: Sections = Sections {},
     /// Set if the answer still lacks the addresses of a target.
     pub alias: Option<AliasUse> = .None,
+    /// The name that has no such record, or does not exist, if the answer says so.
+    pub missing: Option<Name> = .None,
 }
 
 /// An `ALIAS` record that a question came to.
@@ -218,6 +224,8 @@ priv struct Writer {
     out: std.bytes.Bytes,
     /// Offsets of the names written so far, by their uncompressed wire form.
     names: Map<Vec<u8>, u16>,
+    /// Writes every name in full.
+    is_plain: bool = false,
 }
 
 /// Points already-written names at `at`, where the uncompressed `name` starts.
@@ -232,6 +240,10 @@ priv fn Writer.remember(mut w: Writer, name: Name, at: u64) {
 
 priv fn Writer.name(mut w: Writer, name: Name) {
     let wire = name.as_wire()
+    if w.is_plain {
+        w.out.push_bytes(wire)
+        return
+    }
     let label: u64 = 0
     while wire[label] != 0 {
         let suffix: Vec<u8> = wire[label..].to_vec()
@@ -286,6 +298,26 @@ priv fn Writer.data(mut w: Writer, data: RecordData) {
     }
 }
 
+/// Types that this server knows only as bytes, but whose names count as lower case when they are signed (RFC 4034
+/// §6.2), with where the names start. Nothing but names follows.
+priv const OLD_TYPES_WITH_NAMES: [(u16, u64); 11] = [
+    (3, 0), (4, 0), (7, 0), (8, 0), (9, 0), (14, 0), (17, 0), (18, 2), (21, 2), (26, 2), (36, 2),
+]
+
+/// The data as it is signed.
+pub fn RecordData.canonical(d: RecordData) -> Vec<u8> {
+    let w = Writer { out: std.bytes.Bytes.with_capacity(64), names: Map.new(), is_plain: true }
+    w.data(d)
+    let bytes = w.out.into_vec()
+    let code = d.record_type().code()
+    for (known, start) in OLD_TYPES_WITH_NAMES {
+        if known != code { continue }
+        // No length of a label looks like a letter.
+        for i in std.num.min(start, bytes.len())..bytes.len() { bytes[i] = std.text.ascii_lower(bytes[i]) }
+    }
+    bytes
+}
+
 /// Writes `record` if it ends within `limit`, else leaves the message as it was.
 priv fn Writer.record(mut w: Writer, record: Record, limit: u64) -> bool {
     let start = w.out.len()
@@ -335,12 +367,12 @@ pub fn write_reply(query: Query, answer: Answer, transport: Transport) -> Reply 
 }
 
 /// Answers EDNS with the like (RFC 6891).
-priv fn Writer.push_opt(mut w: Writer, code: ResponseCode) {
+priv fn Writer.push_opt(mut w: Writer, code: ResponseCode, wants_signatures: bool) {
     w.out.push_byte(0)
     w.out.push_u16_be(RecordType.Opt.code())
     w.out.push_u16_be(MAX_UDP_BYTES.to_u16())
     w.out.push_u16_be((code.code() >> 4) << 8)
-    w.out.push_u16_be(0)
+    w.out.push_u16_be(if wants_signatures { 0x8000 } else { 0 })
     w.out.push_u16_be(0)
 }
 
@@ -375,8 +407,8 @@ priv fn write_within(query: Query, answer: Answer, limit: u64) -> Reply {
         w.out.truncate(question_end)
         additional = 0
     }
-    if query.edns is .Some(_) {
-        w.push_opt(answer.code)
+    if query.edns is .Some(edns) {
+        w.push_opt(answer.code, edns.wants_signatures)
         additional += 1
     }
     let flags = header_flags(query.header, answer.code)
@@ -396,7 +428,8 @@ priv fn write_within(query: Query, answer: Answer, limit: u64) -> Reply {
 
 priv fn header_flags(header: QueryHeader, code: ResponseCode) -> u16 {
     let recursion: u16 = if header.recursion_desired { 0x0100 } else { 0 }
-    0x8000 | (header.opcode.to_u16() << 11) | recursion | (code.code() & 15)
+    let checking: u16 = if header.checking_disabled { 0x0010 } else { 0 }
+    0x8000 | (header.opcode.to_u16() << 11) | recursion | checking | (code.code() & 15)
 }
 
 /// How big the messages of a zone transfer get. Names further on cannot be pointed at.
@@ -420,7 +453,7 @@ pub fn write_transfer(query: Query, records: Vec<Record>, mut next: u64) -> Opti
         count += 1
     }
     if count == 0 { return .None }
-    if has_edns { w.push_opt(.NoError) }
+    if query.edns is .Some(edns) { w.push_opt(.NoError, edns.wants_signatures) }
     let counts: [u16; 6] = [query.header.id, header_flags(query.header, .NoError) | 0x0400, 1, count, 0, if has_edns { 1 } else { 0 }]
     for i in 0..counts.len() { w.out.put_u16_be(i * 2, counts[i]) }
     .Some(w.out.into_vec())

@@ -1,0 +1,92 @@
+/// Seals the keys in a backup for whoever knows the admin password. The server itself does not keep the password,
+/// so it keeps a public key made from it. The secret half can only be made from the password again.
+namespace bloodns
+
+priv const SEAL_SALT_BYTES: u64 = 16
+/// The cost of trying a password: 64 MiB, three times over.
+priv const SEAL_MEMORY_KIB: u32 = 65_536
+priv const SEAL_PASSES: u32 = 3
+priv const SEAL_HEADER: str = "bloodns DNSSEC keys, sealed for the admin password. Read them back with --restore-keys."
+
+/// A public key (X25519), and how its secret half comes from the password (Argon2id).
+pub struct Seal {
+    memory_kib: u32,
+    passes: u32,
+    salt: Vec<u8>,
+    public: [u8; 32],
+}
+
+pub fn Seal.for_password(password: str, salt: [u8]) -> Option<Seal> {
+    let secret = seal_secret(password, salt, SEAL_MEMORY_KIB, SEAL_PASSES) ?? return .None
+    .Some(Seal { memory_kib: SEAL_MEMORY_KIB, passes: SEAL_PASSES, salt: salt.to_vec(), public: std.crypto.x25519_public(secret) })
+}
+
+priv fn seal_secret(password: str, salt: [u8], memory_kib: u32, passes: u32) -> Option<[u8; 32]> {
+    let made: Option<Vec<u8>> = try std.crypto.argon2id(std.bytes.of_str(password), salt, memory_kib, passes, 1, 32)
+    let .Some(bytes) = made else { return .None }
+    .Some(to_array32(bytes))
+}
+
+pub fn Seal.opens_with(s: Seal, password: str) -> bool {
+    let secret = seal_secret(password, s.salt, s.memory_kib, s.passes) ?? return false
+    std.crypto.x25519_public(secret) == s.public
+}
+
+pub fn Seal.text(s: Seal) -> str {
+    "x25519-argon2id ${s.memory_kib} ${s.passes} ${std.enc.base64_str(s.salt, .Standard)} ${std.enc.base64_str(s.public, .Standard)}"
+}
+
+pub fn Seal.parse(text: str) -> Option<Seal> {
+    let words = [w.clone() for w in std.text.split_whitespace(text)]
+    if words.len() != 5 || words[0] != "x25519-argon2id" { return .None }
+    let memory = std.num.parse_u64(words[1]) ?? return .None
+    let passes = std.num.parse_u64(words[2]) ?? return .None
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str(words[3]), .Standard) ?? return .None
+    let public = std.enc.base64_decode_vec(std.bytes.of_str(words[4]), .Standard) ?? return .None
+    // The limits keep a damaged line from using up the memory.
+    if memory < 8 || memory > 1_048_576 || passes == 0 || passes > 100 || salt.len() < 8 || public.len() != 32 { return .None }
+    .Some(Seal { memory_kib: memory.to_u32(), passes: passes.to_u32(), salt, public: to_array32(public) })
+}
+
+/// `plain` so that only the password opens it, as the text of a file. The same `plain` always gives the same
+/// text, so that a backup without changes can be recognized: the one-time key comes from `plain`, which no one
+/// can guess because it holds secrets.
+pub fn Seal.close(s: Seal, plain: str) -> Option<str> {
+    let once = std.crypto.hkdf_sha256_extract(s.public, std.bytes.of_str("one-time key\n$plain"))
+    let once_public = std.crypto.x25519_public(once)
+    let shared: Option<[u8; 32]> = try std.crypto.x25519_shared(once, s.public)
+    let key = sealing_key(shared ?? return .None, once_public, s.public) ?? return .None
+    let line = s.text()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + 16)
+    // Each key seals one text, so the nonce need not change.
+    let done: Option<()> = try std.crypto.chacha20_poly1305_seal(key, [0; 12], std.bytes.of_str(line), std.bytes.of_str(plain), mut out)
+    if done is .None { return .None }
+    .Some("$SEAL_HEADER\n$line\n${std.enc.base64_str(once_public, .Standard)}\n${std.enc.base64_str(out, .Standard)}\n")
+}
+
+priv fn sealing_key(shared: [u8; 32], once_public: [u8; 32], public: [u8; 32]) -> Option<[u8; 32]> {
+    let salt = once_public.to_vec()
+    for b in public { salt.push(b) }
+    let key: Option<Vec<u8>> = try std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(salt, shared), b"bloodns sealed keys", 32)
+    let .Some(bytes) = key else { return .None }
+    .Some(to_array32(bytes))
+}
+
+/// What [[Seal.close]] sealed.
+pub fn open_sealed(text: str, password: str) -> str fails { Fault } {
+    let lines = [l.clone() for l in std.text.lines(text)]
+    if lines.len() != 4 || lines[0] != SEAL_HEADER { fail Fault { message: "this is not a file with sealed keys" } }
+    let damaged = "the file with the sealed keys is damaged"
+    let seal = Seal.parse(lines[1]) ?? fail Fault { message: damaged }
+    let once_public = std.enc.base64_decode_vec(std.bytes.of_str(lines[2]), .Standard) ?? fail Fault { message: damaged }
+    let sealed = std.enc.base64_decode_vec(std.bytes.of_str(lines[3]), .Standard) ?? fail Fault { message: damaged }
+    if once_public.len() != 32 { fail Fault { message: damaged } }
+    let secret = seal_secret(password, seal.salt, seal.memory_kib, seal.passes) ?? fail Fault { message: "not enough memory to check the password" }
+    if std.crypto.x25519_public(secret) != seal.public { fail Fault { message: "the password is wrong; it must be the one that was last used to sign in before the backup" } }
+    let shared: Option<[u8; 32]> = try std.crypto.x25519_shared(secret, to_array32(once_public))
+    let key = sealing_key(shared ?? fail Fault { message: damaged }, to_array32(once_public), seal.public) ?? fail Fault { message: damaged }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len())
+    let done: Option<()> = try std.crypto.chacha20_poly1305_open(key, [0; 12], std.bytes.of_str(lines[1]), sealed, mut out)
+    if done is .None { fail Fault { message: damaged } }
+    std.text.from_utf8(out.into_vec()) ?? fail Fault { message: damaged }
+}

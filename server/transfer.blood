@@ -17,7 +17,7 @@ priv const REFUSAL_SECONDS: i64 = 2
 
 /// Sends the zone that `packet` asks for, or says why not.
 pub fn send_zone(client: std.os.Fd, packet: [u8])
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { Zones, Telemetry, UpdateKeys, Signatures, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, std.tasks.Timeout }
 {
     let started = std.sys.Clock.now()
@@ -52,7 +52,9 @@ pub fn send_zone(client: std.os.Fd, packet: [u8])
 }
 
 /// The records to send, with the SOA record first and last, or why there are none.
-priv fn find_records(catalog: Catalog, query: Query, key: Option<UpdateKey>, fault: Option<TsigFault>, packet: [u8]) -> (ResponseCode, Vec<Record>) {
+priv fn find_records(catalog: Catalog, query: Query, key: Option<UpdateKey>, fault: Option<TsigFault>, packet: [u8]) -> (ResponseCode, Vec<Record>)
+    needs { Signatures, std.sys.Clock }
+{
     if fault is .Some(_) { return (.NotAuthoritative, []) }
     let question = query.question
     let .Some(k) = key else { return (.Refused, []) }
@@ -62,7 +64,7 @@ priv fn find_records(catalog: Catalog, query: Query, key: Option<UpdateKey>, fau
     // A client that is up to date gets only the SOA record.
     if question.record_type is .Ixfr && read_known_serial(packet) is .Some(serial) && !is_newer_serial(zone.soa.serial, serial) { return (.NoError, soa) }
     let records = soa.clone()
-    for r in zone.records() { if r.data.record_type() != .Soa { records.push(r.clone()) } }
+    for r in zone.transfer_records() { if r.data.record_type() != .Soa { records.push(r.clone()) } }
     records.push(soa[0].clone())
     (.NoError, records)
 }

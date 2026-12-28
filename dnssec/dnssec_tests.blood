@@ -1,0 +1,163 @@
+namespace bloodns
+
+/// The key of the example in RFC 6605 §6.1.
+priv fn rfc_key() -> SigningKey fails { std.NotFound } {
+    SigningKey.parse("GU6SnQ/Ou+xC5RumuIUIuJZteXT2z0O/ok1s38Et6mQ=") ?? fail std.NotFound {}
+}
+
+test "a key gives the DNSKEY and DS records of the RFC's example" {
+    let key = rfc_key()?
+    assert std.enc.base64_str(key.public, .Standard) == "GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA=="
+    assert key.ds_text(Name.parse("example.net.", Name.root())?) == "55648 13 2 B4C8C1FE2E7477127B27115656AD6256F424625BF5C1E2770CE6D6E37DF61D17"
+    assert key.sign(std.crypto.sha256(b"x")).len() == 64
+    assert SigningKey.from_secret([0; 32]) is .None && SigningKey.from_secret([255; 32]) is .None && SigningKey.parse("AAAA") is .None
+}
+
+test "names sort as RFC 4034 wants" {
+    let names = ["example.", "a.example.", "yljkjljk.a.example.", "Z.a.example.", "zABC.a.EXAMPLE.", "z.example.", "\\001.z.example.", "*.z.example.", "\\200.z.example."]
+    let last: Vec<u8> = []
+    for text in names {
+        let next = sort_bytes(Name.parse(text, Name.root())?)
+        assert compare_bytes(last, next) is .Less
+        last = next
+    }
+}
+
+priv const SIGNED_ZONE: str = "$$TTL 300\n@ SOA ns . 1 7200 3600 1209600 60\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.2\nalias CNAME gone\n*.wild A 192.0.2.3\nwild TXT x\na.b.c TXT deep\nsub NS ns.sub\nns.sub A 192.0.2.4\nsafe NS ns.sub\nsafe DS 1 13 2 B4C8C1FE2E7477127B27115656AD6256F424625BF5C1E2770CE6D6E37DF61D17\nold DNAME www\ntop ALIAS www\n"
+
+/// `answer` as `OWNER TYPE`, and for a signature or a link of the chain what it covers or the next name.
+priv fn outline(records: Vec<Record>) -> str fails { NameError } {
+    let out: Vec<str> = []
+    for r in records {
+        let name = r.owner.text()
+        let owner = if name == "z.test." { "@" } else { std.text.strip_suffix(name, ".z.test.") ?? name }
+        match r.data {
+            .Raw { record_type: .Rrsig, bytes } => {
+                let at: u64 = 0
+                out.push("sig(${RecordType.from_code(read_u16(bytes, mut at)?).text()})")
+            },
+            .Raw { record_type: .Nsec, bytes } => {
+                let at: u64 = 0
+                let next = Name.read(bytes, mut at)?.text()
+                out.push("$owner>${if next == "z.test." { "@" } else { std.text.strip_suffix(next, ".z.test.") ?? next }}")
+            },
+            _ => out.push("$owner ${r.data.record_type().text()}"),
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+test "each kind of answer comes with the proof it needs" {
+    provide { TestHost } {
+        let origin = Name.parse("z.test.", Name.root())?
+        let zone = Zone.new("z", read_records(SIGNED_ZONE, origin)?)?.signed_with(.Some(KeyInUse { key: rfc_key()?, period: 0 }))?
+        let catalog = Catalog.empty()
+        catalog.add(ZoneFile { file: "z", loaded_at_ms: 0, state: .Current { zone: zone.clone() } })
+        for (name, kind, answers, authority) in [
+            ("www", RecordType.A, "www A, sig(A)", ""),
+            ("www", RecordType.Txt, "", "@ SOA, sig(SOA), www>@, sig(NSEC)"),
+            ("nope", RecordType.A, "", "@ SOA, sig(SOA), a.b.c>ns, sig(NSEC), @>alias, sig(NSEC)"),
+            ("x.wild", RecordType.A, "x.wild A, sig(A)", "*.wild>www, sig(NSEC)"),
+            ("x.wild", RecordType.Txt, "", "@ SOA, sig(SOA), *.wild>www, sig(NSEC)"),
+            ("alias", RecordType.A, "alias CNAME, sig(CNAME)", "@ SOA, sig(SOA), a.b.c>ns, sig(NSEC), @>alias, sig(NSEC)"),
+            // A name that only has names below it.
+            ("b.c", RecordType.A, "", "@ SOA, sig(SOA), alias>a.b.c, sig(NSEC)"),
+            ("x.sub", RecordType.A, "", "sub NS, sub>top, sig(NSEC)"),
+            ("sub", RecordType.Ds, "", "@ SOA, sig(SOA), sub>top, sig(NSEC)"),
+            ("x.safe", RecordType.A, "", "safe NS, safe DS, sig(DS)"),
+            ("safe", RecordType.Ds, "safe DS, sig(DS)", ""),
+            ("x.old", RecordType.Cname, "old DNAME, sig(DNAME), x.old CNAME", ""),
+            ("top", RecordType.A, "top A, sig(A)", ""),
+            ("top", RecordType.Aaaa, "", "@ SOA, sig(SOA), top>wild, sig(NSEC)"),
+            ("@", RecordType.Dnskey, "@ DNSKEY, sig(DNSKEY)", ""),
+            ("sub", RecordType.Nsec, "", "sub NS, sub>top, sig(NSEC)"),
+            ("www", RecordType.Nsec, "www>@, sig(NSEC)", ""),
+            ("www", RecordType.Any, "www HINFO, sig(HINFO)", ""),
+        ] {
+            let answer = zone.sign_answer(kind, answer_question(catalog, Name.parse(name, origin)?, kind, CLASS_IN))
+            let got = "$name ${kind.text()}: ${outline(answer.sections.answers)?} | ${outline(answer.sections.authority)?}"
+            assert got == "$name ${kind.text()}: $answers | $authority"
+        }
+        // A secondary gets a signature for each set of the zone's own, and none for what belongs to others.
+        let all = outline(zone.transfer_records())?
+        assert all.contains("ns.sub A, ") && !all.contains("ns.sub A, sig") && !all.contains("sub NS, sig") && all.contains("safe DS, sig(DS)")
+        assert all.contains("@ NS, sig(NS)") && all.contains("@ DNSKEY, sig(DNSKEY)") && all.contains("www>@")
+    }
+}
+
+test "type lists are written in blocks of 256" {
+    let out: Vec<u8> = []
+    // The example in RFC 4034 §4.3: A, MX, RRSIG, NSEC and TYPE1234.
+    push_type_bitmap(mut out, [1, 15, 46, 47, 1234])
+    let want: Vec<u8> = [0, 6, 0x40, 0x01, 0, 0, 0, 0x03, 4, 27]
+    for _ in 0..26 { want.push(0) }
+    want.push(0x20)
+    assert out == want
+}
+
+test "only the password opens sealed keys" {
+    let seal = Seal.for_password("correct horse battery", b"0123456789abcdef") ?? fail std.NotFound {}
+    let again = Seal.parse(seal.text()) ?? fail std.NotFound {}
+    assert again.opens_with("correct horse battery") && !again.opens_with("correct horse batterx")
+    let text = again.close("z.test. 13 secret") ?? fail std.NotFound {}
+    assert !text.contains("secret") && again.close("z.test. 13 secret") == .Some(text.clone())
+    assert open_sealed(text, "correct horse battery")? == "z.test. 13 secret"
+    assert (try open_sealed(text, "wrong")).is_err()
+    let lines = [l.clone() for l in std.text.lines(text)]
+    let other = again.close("z.test. 13 other") ?? fail std.NotFound {}
+    let others = [l.clone() for l in std.text.lines(other)]
+    assert (try open_sealed("${lines[0]}\n${lines[1]}\n${others[2]}\n${lines[3]}\n", "correct horse battery")).is_err()
+}
+
+test "a zone stays signed across edits, reloads and its removal, and a backup brings its key back" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        provide { Zones.Database(true), ZoneKeys.Stored } {
+            let _ = import_zone("@ 60 SOA ns . 1 2 3 4 5\n@ 60 NS ns\nns 60 A 192.0.2.1\n@ 60 TYPE48 \\# 4 01010305", true)?
+            assert stored_texts()?.contains("example.com. 60 DNSKEY \\# 4 01010305")
+            // It has a key of its own.
+            assert (try Zones.edit(example()?, .Sign(ZoneKeys.create()?), false, "test")).is_err()
+            let plain = "@ 60 SOA ns . 1 2 3 4 5\n@ 60 NS ns\nns 60 A 192.0.2.1"
+            let _ = import_zone(plain, true)?
+            assert ZoneKeys.sealed()? is .Nothing
+            let before = Zones.edit(example()?, .Change { remove: [], add: [line("one 60 A 192.0.2.3")?] }, false, "test")?.serial
+            assert Zones.edit(example()?, .Sign(ZoneKeys.create()?), false, "test")?.serial == before + 1
+            assert (try Zones.edit(example()?, .Sign(ZoneKeys.create()?), false, "test")).is_err()
+            let ds = ZoneKeys.list()?[0].ds.clone()
+            let signed_ds = {
+                let catalog = Zones.current()
+                defer Shared.release(move catalog)
+                catalog.with { c => if c.files[0].zone() is .Some(z) && z.signing is .Some(s) { s.held.key.ds_text(z.origin) } else { "" } }
+            }
+            assert signed_ds == ds
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [line("two 60 A 192.0.2.3")?] }, false, "test")?
+            // Records that only the signer may make.
+            assert (try Zones.edit(example()?, .Change { remove: [], add: [line("two 60 TYPE47 \\# 1 00")?] }, false, "test")).is_err()
+            // The week turns.
+            assert stale_zones().is_empty()
+            std.sys.Clock.sleep(std.time.seconds(PERIOD_SECONDS))
+            assert stale_zones() == [example()?]
+            let _ = Zones.edit(example()?, .Renew, false, "test")?
+            assert stale_zones().is_empty()
+
+            assert ZoneKeys.sealed()? is .NoPassword
+            ZoneKeys.seal_for("correct horse battery")?
+            let .Sealed(text) = ZoneKeys.sealed()? else { fail std.NotFound {} }
+            // Not while the zone is here.
+            let forgotten: Option<()> = try ZoneKeys.forget(example()?)
+            assert forgotten is .None
+            let _ = Zones.edit(example()?, .Delete, false, "test")?
+            assert ZoneKeys.list()?.len() == 1
+            ZoneKeys.forget(example()?)?
+            assert ZoneKeys.list()?.is_empty()
+            assert restore_keys(text, "correct horse battery")?.added == [example()?]
+            assert ZoneKeys.list()?[0].ds == ds && restore_keys(text, "correct horse battery")?.added.is_empty()
+            let _ = import_zone(plain, true)?
+            let _ = Zones.reload()?
+            // The restored key asks for new signatures, and so for a new serial.
+            assert stale_zones() == [example()?]
+            let _ = Zones.edit(example()?, .StopSigning, false, "test")?
+            assert ZoneKeys.list()?.is_empty() && stale_zones().is_empty()
+        }
+    }
+}

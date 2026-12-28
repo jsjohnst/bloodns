@@ -36,6 +36,8 @@ pub struct Options {
     admin_login: Option<str>,
     @cli.Command(help: "read a password from standard input, print its line for the --admin-login file and exit")
     hash_password: bool,
+    @cli.Command(value_name: "FILE", help: "read the admin password from standard input, put the DNSSEC keys in this file from a backup into the database and exit")
+    restore_keys: Option<str>,
     @cli.Command(value_name: "NAME", help: "print a new API token and its line for the --admin-login file and exit")
     new_token: Option<str>,
     @cli.Command(value_name: "ADDR", help: "ask this resolver about the targets of ALIAS records; without it, the system's")
@@ -118,25 +120,25 @@ priv fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, SeenUpdates, ReplyLimit, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, Signatures, SeenUpdates, ReplyLimit, AdminAccess }
     fails { sql.Error, StoreError, std.sys.IoError }
 {
     make_private(path)?
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, ZoneKeys.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
     }
 }
 
 /// Serves the zones from the database or from zone files, as asked.
 priv fn serve(options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, SeenUpdates, ReplyLimit, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, Signatures, SeenUpdates, ReplyLimit, AdminAccess }
     fails { Stop, StoreError, std.sys.IoError }
 {
     let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, CopiedZones.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, CopiedZones.None, ZoneKeys.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
         return
     }
     try { serve_database(path, options, plan, info)? } catch {
@@ -151,7 +153,7 @@ priv fn serve(options: Options, info: ServerInfo)
 
 /// Decides who may use the admin interface, and serves.
 priv fn serve_to_callers(options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, SeenUpdates, ReplyLimit }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, Signatures, SeenUpdates, ReplyLimit }
     fails { Stop, StoreError, std.sys.IoError }
 {
     if options.admin_login is .Some(path) {
@@ -165,15 +167,41 @@ priv fn serve_to_callers(options: Options, info: ServerInfo)
 /// Prints the line for a new password, which comes from standard input so that no one sees it in the
 /// list of processes.
 priv fn print_password_hash() needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
-    let typed = std.sys.Stdio.read_all_bytes(4096)?
-    let text = std.text.from_utf8(typed.into_vec()) ?? fail Stop { message: "the password is not UTF-8 text" }
-    let line_end = std.text.strip_suffix(text, "\n") ?? text
-    let password = std.text.strip_suffix(line_end, "\r") ?? line_end
+    let password = typed_password()?
     let line = hash_password(password) catch {
         Fault { message } => fail Stop { message },
         std.os.Errno { .. } => fail Stop { message: "the system gives no random bytes" },
     }
     std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn typed_password() -> str needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let typed = std.sys.Stdio.read_all_bytes(4096)?
+    let text = std.text.from_utf8(typed.into_vec()) ?? fail Stop { message: "the password is not UTF-8 text" }
+    let line_end = std.text.strip_suffix(text, "\n") ?? text
+    std.text.strip_suffix(line_end, "\r") ?? line_end
+}
+
+/// Puts the DNSSEC keys of a backup into the database at `path`.
+priv fn restore_backup_keys(path: str, file: str) needs { HostServices } fails { Stop, std.sys.IoError } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { path: place, kind } => fail Stop { message: "$place: $kind" },
+        std.Malformed { .. } => fail Stop { message: "$file is not text" },
+    }
+    let password = typed_password()?
+    make_private(path)?
+    let done = try {
+        provide { sql.sqlite.Open(path, .{}) } {
+            prepare_store()?
+            restore_keys(text, password)?
+        }
+    } catch {
+        Fault { message } => fail Stop { message: "$file: $message" },
+        e => fail Stop { message: "database $path: $e" },
+    }
+    for zone in done.added { std.sys.Stdio.write_out("$zone: key restored\n")? }
+    for zone in done.kept { std.sys.Stdio.write_out("$zone: left alone, because it has another key now\n")? }
+    if done.added.is_empty() && done.kept.is_empty() { std.sys.Stdio.write_out("the database has all these keys already\n")? }
 }
 
 priv fn print_token(name: str) needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
@@ -193,6 +221,10 @@ priv fn start(options: Options) -> u8
         print_password_hash()?
         return 0
     }
+    if options.restore_keys is .Some(file) {
+        restore_backup_keys(options.db ?? fail Stop { message: "--restore-keys needs --db" }, file)?
+        return 0
+    }
     if options.new_token is .Some(name) {
         print_token(name)?
         return 0
@@ -209,7 +241,7 @@ priv fn start(options: Options) -> u8
         started_at_ms: std.time.wall_ns() / 1_000_000,
     }
     let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
-    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, Aliases.Live, SeenUpdates.Live } {
+    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, Aliases.Live, Signatures.Cached, SeenUpdates.Live } {
         if options.rate_limit == 0 {
             provide { ReplyLimit.Off } { serve_to_callers(options, info)? }
         } else {

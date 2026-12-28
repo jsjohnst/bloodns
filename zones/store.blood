@@ -97,6 +97,12 @@ pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
             name: "copied zones",
             up: "CREATE TABLE copied_zones(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, primary_address TEXT NOT NULL, key_name TEXT NOT NULL, good_at_ms INTEGER NOT NULL)",
         },
+        sql.Migration {
+            version: 11,
+            name: "zone keys",
+            up: "CREATE TABLE zone_keys(id INTEGER PRIMARY KEY, zone TEXT NOT NULL UNIQUE, secret TEXT NOT NULL, period INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)",
+        },
+        sql.Migration { version: 12, name: "backup seal", up: "CREATE TABLE backup_seal(id INTEGER PRIMARY KEY CHECK(id = 1), seal TEXT NOT NULL)" },
     ])?
 }
 
@@ -129,7 +135,9 @@ priv fn load_store(previous: Catalog) -> Catalog needs { sql.Db, std.sys.Clock }
     for rows in move records {
         let source = store_source(zones[i].origin())
         let loaded_at_ms = std.time.wall_ns() / 1_000_000
-        match (try build_stored(source, move rows, faults[i])) {
+        let fault = faults[i].clone()
+        let held = readable_key(zones[i].origin(), mut fault)?
+        match (try build_stored(source, move rows, fault, held)) {
             .Ok(zone) => catalog.add(ZoneFile { file: source, loaded_at_ms, state: .Current { zone } }),
             .Err(error) => catalog.add(previous.fall_back(source, loaded_at_ms, error)),
         }
@@ -153,29 +161,44 @@ priv fn copy_id(origin: Name) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT ifnull(max(id), 0) FROM copied_zones WHERE name = ${origin.text()}".scalar<i64>()?
 }
 
-/// Stores that a zone is copied from now on: its id, or 0 if there is a zone of that name already.
+/// Stores that a zone is copied from now on: its id, or 0 if there is a zone or a DNSSEC key of that name already.
 pub fn store_copied_zone(zone: CopiedZone) -> i64 needs { sql.Db } fails { sql.Error } {
     let name = zone.origin.text()
     let key = if zone.key is .Some(k) { k.text() } else { "" }
     sql.tx_write(|mut tx: sql.Tx| -> i64 {
         // Someone may have stored the name in another spelling.
         if tx.query_as<StoredZone>(zones_query())?.any({ z => z.origin() == name }) { return 0 }
-        if tx.scalar<i64>(sql"SELECT count(*) FROM copied_zones WHERE name = $name")? != 0 { return 0 }
+        if tx.scalar<i64>(sql"SELECT (SELECT count(*) FROM copied_zones WHERE name = $name) + (SELECT count(*) FROM zone_keys WHERE zone = $name)")? != 0 { return 0 }
         let _ = tx.exec(sql"INSERT INTO copied_zones(name, primary_address, key_name, good_at_ms) VALUES($name, ${zone.primary.text()}, $key, ${zone.good_at_ms})")?
         tx.scalar<i64>(sql"SELECT id FROM copied_zones WHERE name = $name")?
     })?
 }
 
+/// The key that signs `zone`. A damaged one is a `fault` of the zone, which must not go out unsigned then.
+priv fn readable_key(zone: str, mut fault: Option<str>) -> Option<KeyInUse> needs { sql.Db } fails { sql.Error } {
+    stored_key(zone) catch {
+        Fault { message } => {
+            fault = .Some(message)
+            .None
+        },
+        e => fail e,
+    }
+}
+
+priv fn has_key(origin: Name) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM zone_keys WHERE zone = ${origin.text()}".scalar<i64>()? != 0
+}
+
 /// What the admin interface shows as the place a stored zone came from.
 priv fn store_source(zone: str) -> str { "database: $zone" }
 
-priv fn build_stored(source: str, move records: Vec<Record>, fault: Option<str>) -> Zone fails { ZoneError } {
+priv fn build_stored(source: str, move records: Vec<Record>, fault: Option<str>, held: Option<KeyInUse>) -> Zone fails { ZoneError } {
     if fault is .Some(message) { fail ZoneError { at: source.clone(), message: message.clone() } }
     let zone = Zone.new(source, move records)?
     if store_source(zone.origin.text()) != source {
         fail ZoneError { at: source.clone(), message: "the SOA record is at ${zone.origin}" }
     }
-    zone
+    zone.signed_with(held)?
 }
 
 priv struct ChangeNote {
@@ -185,6 +208,7 @@ priv struct ChangeNote {
     at_ms: i64,
     /// Which copied zone this is, 0 for none.
     copy_id: i64 = 0,
+    key: KeyChange = .Keep,
 }
 
 /// Stores the change from `old` to `new` in one transaction. Without `old`, any rows the zone has are
@@ -198,6 +222,7 @@ priv fn write_zone_rows(origin: Name, old: Option<Zone>, new: Option<Zone>, note
         // It may have become a copy, or stopped being one, since the edit was worked out.
         if tx.scalar<i64>(sql"SELECT ifnull(max(id), 0) FROM copied_zones WHERE name = $name")? != note.copy_id { fail sql.Error.Constraint }
         record_change(mut tx, origin, note.before, new, note.by, note.at_ms)?
+        change_key(mut tx, name, note.key, note.at_ms)?
         let ids = [z.id for z in tx.query_as<StoredZone>(zones_query())? if z.origin() == name]
         if is_kept && !ids.is_empty() {
             let zone_id = ids[0]
@@ -288,6 +313,11 @@ pub fn seed_store(dir: str, overwrite: bool) -> SeedSummary
         let exists = stored.contains(origin)
         if exists && !overwrite || copy_id(zone.origin)? != 0 {
             out.kept += 1
+            continue
+        }
+        if zone.records().any({ r => r.data.record_type().is_signing() }) && has_key(zone.origin)? {
+            out.broken += 1
+            std.Log.error("zone file not imported", [.Str("at", f.file), .Str("error", "it is signed already, but this server signs the zone itself")])
             continue
         }
         // Rows that do not read back as they were would keep the whole zone from loading.
@@ -489,7 +519,9 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     }
     // A stored zone that never loaded can still be dropped.
     let is_broken = old is .None && catalog.files.any({ f => f.file == source })
-    let new: Option<Zone> = if edit is .Delete | .Expire { .. } && is_broken { .None } else { edit.apply(origin, old)? }
+    let made: Option<Zone> = if edit is .Delete | .Expire { .. } && is_broken { .None } else { edit.apply(origin, old)? }
+    let (signing, key_change) = signing_after(origin, edit)?
+    let new: Option<Zone> = if made is .Some(zone) { .Some(zone.signed_with(signing) catch { e => fail .Invalid { message: e.message } }) } else { .None }
     let (added, removed) = difference(records_of(new), records_of(old))
     let summary = EditSummary {
         added: added.len(),
@@ -504,12 +536,38 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     if is_stored && new is .Some(_) && added.is_empty() && removed.is_empty() { return StoredEdit { summary, added, removed, catalog: .None } }
     let now_ms = std.time.wall_ns() / 1_000_000
     if !dry_run {
-        let note = ChangeNote { before: old.clone(), by: by.clone(), at_ms: now_ms, copy_id: asked }
+        let note = ChangeNote { before: old.clone(), by: by.clone(), at_ms: now_ms, copy_id: asked, key: key_change }
         write_zone_rows(origin, if is_stored { old } else { .None }, new, note) catch {
             e => fail .Storage { message: "cannot write the database: $e" },
         }
     }
     StoredEdit { summary, added, removed, catalog: .Some(catalog.with_zone(source, origin, move new, now_ms)) }
+}
+
+/// The key that signs the zone after `edit`, and what to store about it. The key of a dropped zone stays: its
+/// parent may still say that the zone is signed when it comes back.
+priv fn signing_after(origin: Name, edit: ZoneEdit) -> (Option<KeyInUse>, KeyChange) needs { sql.Db, std.sys.Clock } fails { EditError } {
+    let held = stored_key(origin.text()) catch {
+        Fault { message } => fail .Storage { message },
+        e => fail .Storage { message: "cannot read the DNSSEC keys: $e" },
+    }
+    match edit {
+        .Sign(key) => {
+            if held is .Some(_) { fail .Invalid { message: "$origin is signed already" } }
+            let next = KeyInUse { key: key.clone(), period: current_period() }
+            (.Some(next.clone()), .Put(next))
+        },
+        .StopSigning => {
+            if held is .None { fail .Invalid { message: "$origin is not signed here" } }
+            (.None, .Drop)
+        },
+        .Renew => {
+            let .Some(h) = held else { fail .Invalid { message: "$origin is not signed here" } }
+            let next = KeyInUse { key: h.key.clone(), period: current_period() }
+            (.Some(next.clone()), .Put(next))
+        },
+        _ => (held, .Keep),
+    }
 }
 
 priv fn records_of(zone: Option<Zone>) -> Vec<Record> { if zone is .Some(z) { z.records() } else { [] } }
