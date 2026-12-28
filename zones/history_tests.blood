@@ -99,3 +99,56 @@ test "only so many changes are kept, for each zone" {
         }
     }
 }
+
+test "an undo leaves a later TTL alone" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone("$EVERY_TYPE\nw 3600 A 10.0.0.1\nw 3600 A 10.0.0.2\n", true)?
+            let _ = Zones.edit(example()?, .Change { remove: [line("w 3600 A 10.0.0.1")?], add: [] }, false, "admin")?
+            let _ = Zones.edit(example()?, .Change { remove: [line("w 3600 A 10.0.0.2")?], add: [line("w 60 A 10.0.0.2")?] }, false, "admin")?
+            assert (try Zones.edit(example()?, .Undo(Zones.change(2, 100)? ?? fail std.NotFound {}), false, "x")).err() is .Some(EditError.Invalid { .. })
+            // In the other order both can be undone.
+            let _ = undo_change(3)?
+            let _ = undo_change(2)?
+            assert stored_texts()?.any({ t => t == "w.example.com. 3600 A 10.0.0.1" })
+        }
+    }
+}
+
+test "undoing the creation of a zone never drops a newer one" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            for _ in 0..2 {
+                let _ = import_zone(EVERY_TYPE, true)?
+                let _ = Zones.edit(example()?, .Delete, false, "admin")?
+            }
+            let _ = import_zone(EVERY_TYPE, true)?
+            for id in [1i64, 3] {
+                assert (try Zones.edit(example()?, .Undo(Zones.change(id, 100)? ?? fail std.NotFound {}), false, "x")).err() is .Some(EditError.Invalid { .. })
+            }
+            let _ = undo_change(5)?
+            assert stored_texts()?.is_empty()
+        }
+    }
+}
+
+test "a zone too big to edit comes back after it was deleted" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.Log.Null, sql.sqlite.Memory } {
+        prepare_store()?
+        let text = "$EVERY_TYPE\n"
+        let long = std.text.repeat("x", 200)
+        for i in 0..400 { text.push("big 60 TXT \"$i$long\"\n") }
+        write_zone("example.com.zone", text)?
+        let _ = seed_store("zones", false)?
+        provide { Zones.Database } {
+            let before = stored_texts()?
+            assert before.len() > 400
+            let _ = Zones.edit(example()?, .Delete, false, "admin")?
+            let last = Zones.changes(.None, i64.MAX)?[0]
+            let _ = undo_change(last.id)?
+            assert stored_texts()? == before
+        }
+    }
+}

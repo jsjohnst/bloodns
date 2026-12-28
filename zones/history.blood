@@ -130,6 +130,9 @@ priv fn load_change(id: i64, limit: u64) -> Option<ChangeRecords> needs { sql.Db
         if page.len() < size { break }
         left -= size
     }
+    // Another edit may have dropped this change from the history between two pages.
+    let is_whole = out.removed.len() == out.change.removed && (out.change.kind is .Created || out.added.len() == out.change.added)
+    if limit == u64.MAX && !is_whole { fail Fault { message: "its records are no longer all there" } }
     .Some(out)
 }
 
@@ -139,7 +142,7 @@ pub fn ChangeRecords.reverse(c: ChangeRecords, now: Option<Zone>) -> ZoneEdit fa
     match c.change.kind {
         .Created => {
             let .Some(zone) = now else { fail .NoZone }
-            if zone.soa.serial != c.change.serial {
+            if zone.soa.serial != c.change.serial || zone.record_count != c.change.added {
                 fail .Invalid { message: "the zone has changed since it was created; to drop it with those changes, delete it" }
             }
             .Delete
@@ -156,6 +159,15 @@ pub fn ChangeRecords.reverse(c: ChangeRecords, now: Option<Zone>) -> ZoneEdit fa
             let there: Map<str, bool> = Map.new()
             for r in zone.records() { there.insert(r.text(), true) }
             for r in remove { if !there.contains(r.text()) { fail .Missing { record: r.text() } } }
+            // Putting a record back sets the TTL of its whole set, which someone may have changed since.
+            for r in add {
+                let record_type = r.data.record_type()
+                let set = zone.record_set(r.owner, record_type)
+                let is_checked = remove.any({ gone => gone.owner == r.owner && gone.data.record_type() == record_type })
+                if !is_checked && !set.is_empty() && set[0].ttl != r.ttl {
+                    fail .Invalid { message: "the TTL of ${r.owner} ${record_type.text()} has changed since; it was ${r.ttl} and is ${set[0].ttl}" }
+                }
+            }
             // Every change moves the serial, and undoing one moves it on again. Put back the rest of
             // the SOA if the change touched it.
             for old in c.removed {

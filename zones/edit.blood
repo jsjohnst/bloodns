@@ -46,7 +46,12 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
             if old is .None { fail .NoZone }
             return .None
         },
-        .Undo(change) => return change.reverse(old)?.apply(origin, old)?,
+        .Undo(change) => {
+            let reversed = change.reverse(old)?
+            // A zone file may hold more than an edit can add. What was served before may come back.
+            if change.change.kind is .Deleted { return .Some(assemble(origin, change.removed.clone())?) }
+            return reversed.apply(origin, old)?
+        },
         .Import { records, replace } => match old {
             .Some(zone) if !replace => {
                 check_sizes(records) catch { Fault { message } => fail .Invalid { message } }
@@ -85,6 +90,10 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
 
 priv fn build(origin: Name, move records: Vec<Record>) -> Zone fails { EditError } {
     check_sizes(records) catch { Fault { message } => fail .Invalid { message } }
+    assemble(origin, move records)?
+}
+
+priv fn assemble(origin: Name, move records: Vec<Record>) -> Zone fails { EditError } {
     let zone = Zone.new("zone", move records) catch { e => fail .Invalid { message: e.message } }
     if zone.origin != origin { fail .Invalid { message: "the SOA record is at ${zone.origin}, not at $origin" } }
     zone

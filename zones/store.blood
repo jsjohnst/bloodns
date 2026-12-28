@@ -328,6 +328,14 @@ priv fn open_store() -> Mutex<Shared<Catalog>> needs { sql.Db, std.sys.Clock } f
     Mutex.new(Shared.new(load_store(Catalog.empty())?))
 }
 
+/// Fails unless `change` is the last one to its zone: it may have been dropped and made again since.
+priv fn check_newest(change: Change, origin: Name) needs { sql.Db } fails { EditError } {
+    let newest = sql"SELECT max(id) FROM changes WHERE zone = ${origin.text()}".scalar<i64>() catch {
+        e => fail .Storage { message: "cannot read the history: $e" },
+    }
+    if newest != change.id { fail .Invalid { message: "the zone has changed since it was created; to drop it with those changes, delete it" } }
+}
+
 /// Works out and stores an edit: its summary, and the catalog to serve if anything changed.
 priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: bool, by: str) -> (EditSummary, Option<Catalog>)
     needs { sql.Db, std.sys.Clock }
@@ -335,6 +343,7 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
 {
     let old: Option<Zone> = if catalog.zone(origin) is .Some(zone) { .Some(zone.to_owned()) } else { .None }
     let source = store_source(origin.text())
+    if edit is .Undo(change) && change.change.kind is .Created { check_newest(change.change, origin)? }
     // A stored zone that never loaded can still be dropped.
     let is_broken = old is .None && catalog.files.any({ f => f.file == source })
     let new: Option<Zone> = if edit is .Delete && is_broken { .None } else { edit.apply(origin, old)? }

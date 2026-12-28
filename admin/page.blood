@@ -289,7 +289,7 @@ function showStatus(s) {
       if (!pending && open && open.origin === z.origin && serialOf(open) !== z.serial) showZone(z.origin);
     } else if (s.editable && z.file.startsWith("database: ")) {
       const origin = z.file.slice("database: ".length);
-      name = action("not loaded, delete", "Delete the broken zone " + origin, () => deleteZone(origin, ", which did not load"));
+      name = action("not loaded, delete", "Delete the broken zone " + origin, () => deleteZone(origin, ", which did not load", "It cannot be brought back. To keep it, mend its rows in the database instead."));
     }
     const state = document.createElement("span");
     state.className = { current: "good", stale: "warn", failed: "bad" }[z.state];
@@ -331,8 +331,8 @@ async function afterEdit(origin) {
   refresh();
 }
 const serialOf = zone => Number((zone.records.find(r => r.record_type === "SOA") || { data: "" }).data.split(" ")[2]);
-async function deleteZone(origin, size) {
-  if (!confirm(`Delete the zone ${origin}${size}? You can bring it back under Changes.`)) return;
+async function deleteZone(origin, size, outlook = "You can bring it back under Changes.") {
+  if (!confirm(`Delete the zone ${origin}${size}? ${outlook}`)) return;
   try {
     await post("/api/delete-zone", { origin });
     notify(`Deleted the zone ${origin}`, "good");

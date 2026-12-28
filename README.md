@@ -223,7 +223,7 @@ A change applies as a whole or not at all, and `dry_run` only checks it. The rec
 
 ### History
 
-With `--db`, the page lists every change under **Changes**: when it was made, by whom (the account, a token, a dynamic update key or a zone file) and which records went in and out. **Undo** takes one back, whichever it is, and leaves later changes alone. If a later change touched the same records, the undo is refused and nothing happens. Undoing a deletion brings the whole zone back; undoing the creation of a zone deletes it, but only while nothing else in it has changed. An undo is a change of its own, with a new serial, so it can be undone too.
+With `--db`, the page lists every change under **Changes**: when it was made, by whom (the account, a token, a dynamic update key or a zone file) and which records went in and out. **Undo** takes one back, not only the latest, and leaves later changes alone. If a later change touched the same records or their TTL, the undo is refused and nothing happens. Undoing a deletion brings the whole zone back as it was, unless the zone had not loaded; undoing the creation of a zone deletes it, but only while nothing else in it has changed. An undo is a change of its own, so it can be undone too.
 
 The history is in the database. It holds the last 1000 changes of each zone, or fewer if together they hold more than a million records.
 
