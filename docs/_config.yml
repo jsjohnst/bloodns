@@ -22,3 +22,5 @@ defaults:
     values: { layout: doc, permalink: /docs/ }
   - scope: { path: sitemap.xml }
     values: { layout: null, permalink: /sitemap.xml }
+  - scope: { path: robots.txt }
+    values: { layout: null, permalink: /robots.txt }
