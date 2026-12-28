@@ -3,6 +3,8 @@ namespace bloodns
 
 /// TCP clients served at once. Each gives way within seconds.
 priv const TCP_WORKERS: u64 = 64
+/// Routers served at once. Each gives way within seconds.
+priv const ROUTER_WORKERS: u64 = 64
 /// More readers than this only queue behind each other on the one UDP socket.
 priv const MAX_UDP_WORKERS: u64 = 4
 /// Updates over UDP that may wait their turn. Clients repeat those that find the queue full.
@@ -11,10 +13,11 @@ priv const MAX_WAITING_UPDATES: u64 = 64
 /// How often to see whether a backup is due.
 priv const BACKUP_CHECK_MS: i64 = 30_000
 
-@derive(Copy)
 pub struct Addresses {
     pub dns: std.sys.SocketAddr,
     pub admin: std.sys.SocketAddr,
+    /// For routers, if they may update their addresses.
+    pub dyndns: Option<std.sys.SocketAddr>,
 }
 
 /// Reloads the zones, and reports the result to the log and the metrics.
@@ -91,8 +94,8 @@ priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
 /// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
 pub fn run(addresses: Addresses)
     needs {
-        Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+        Zones, Telemetry, UpdateKeys, UpdateTurn, DynamicHosts, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
+        std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { std.sys.IoError }
 {
@@ -105,6 +108,8 @@ pub fn run(addresses: Addresses)
     defer std.sys.Net.close_quiet(move tcp)
     let admin = std.sys.Net.listen(addresses.admin, std.sys.ListenOptions { reuse_addr: true })?
     defer std.sys.Net.close_quiet(move admin)
+    let dyndns = listen_for_routers(addresses.dyndns)?
+    defer close_optional(move dyndns)
 
     let catalog = Zones.current()
     let summary = catalog.with { c => c.summary() }
@@ -122,6 +127,7 @@ pub fn run(addresses: Addresses)
         let stop = std.tasks.scope_token()
         let dns_task = fork { serve_dns(udp, tcp, stop) }
         let admin_task = fork { serve_admin(admin) }
+        let dyndns_task = fork { serve_all_routers(dyndns, stop) }
         let backup_task = fork { keep_backups(stop) }
         obey_signals(signals) catch {
             e => {
@@ -133,6 +139,7 @@ pub fn run(addresses: Addresses)
         dns_task.join_ok()
         admin_task.join_ok()
         backup_task.join_ok()
+        dyndns_task.join_ok()
     }
     std.Log.info("stopped")
 }
@@ -171,6 +178,31 @@ priv fn serve_all_tcp(tcp: std.os.Fd, stop: std.tasks.CancelToken)
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0..TCP_WORKERS { workers.push(fork { serve_tcp(tcp, stop) }) }
+        for worker in move workers { worker.join_ok() }
+    }
+}
+
+priv fn listen_for_routers(address: Option<std.sys.SocketAddr>) -> Option<std.os.Fd> needs { std.sys.Net, std.Log } fails { std.sys.IoError } {
+    let .Some(at) = address else { return .None }
+    let listener = std.sys.Net.listen(at, std.sys.ListenOptions { reuse_addr: true })?
+    std.Log.info("taking updates from routers", [.Str("dyndns", at.text())])
+    .Some(move listener)
+}
+
+priv fn close_optional(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move socket {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+priv fn serve_all_routers(listener: Option<std.os.Fd>, stop: std.tasks.CancelToken)
+    needs { Zones, Telemetry, DynamicHosts, UpdateTurn, std.Log, std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+{
+    let .Some(socket) = listener else { return }
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..ROUTER_WORKERS { workers.push(fork { serve_routers(socket, stop) }) }
         for worker in move workers { worker.join_ok() }
     }
 }

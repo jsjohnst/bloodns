@@ -1,0 +1,84 @@
+namespace bloodns
+
+priv fn ask_router(line: str, password: str, headers: str = "") -> HostReply
+    needs { Zones, Telemetry, DynamicHosts, UpdateTurn, std.Log, std.sys.Clock }
+    fails { std.NotFound }
+{
+    let login = std.enc.base64_str(std.bytes.of_str("someone:$password"), .Standard)
+    let request = "$line HTTP/1.1\r\nHost: x\r\nAuthorization: Basic $login\r\n$headers\r\n"
+    let scanned: u64 = 0
+    let .Whole { head, .. } = http.next_head(std.bytes.of_str(request), mut scanned) else { fail std.NotFound {} }
+    answer_head(std.bytes.of_str(request), head, .Some(.V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 7]))))
+}
+
+/// The data of the records `host` has, sorted.
+priv fn addresses_of(host: str) -> str needs { Zones } fails { std.NotFound } {
+    let name = Name.parse(host, Name.root()) ?? fail std.NotFound {}
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let texts = catalog.with { c => if c.zone_for(name) is .Some(zone) { zone.records_at(name).map { r => "${r.ttl} ${r.data.text()}" } } else { [] } }
+    texts.sort()
+    std.text.join(texts, ", ")
+}
+
+test "a router sets the addresses of its own host and no other" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let _ = seed_store("zones", false)?
+        provide { UpdateTurn.Live, DynamicHosts.Stored, Zones.Database(true) } {
+            let host = Name.parse("box.example.com.", Name.root())?
+            let password = DynamicHosts.create(host)?
+            assert password.len() == 32
+            let again: Option<str> = try DynamicHosts.create(host)
+            assert again is .None
+            for (line, reply, now) in [
+                ("GET /nic/update?hostname=box.example.com&myip=192.0.2.44", "good 192.0.2.44", "60 192.0.2.44"),
+                ("GET /nic/update?hostname=BOX.example.com.&myip=192.0.2.44&wildcard=NOCHG", "nochg 192.0.2.44", "60 192.0.2.44"),
+                // The other kind of address stays.
+                ("GET /nic/update?hostname=box.example.com&myip=2001:db8::1", "good 2001:db8::1", "60 192.0.2.44, 60 2001:db8::1"),
+                ("POST /nic/update?hostname=box.example.com&myip=192.0.2.45%2C2001:db8::2", "good 192.0.2.45,2001:db8::2", "60 192.0.2.45, 60 2001:db8::2"),
+                ("GET /nic/update?hostname=box.example.com&myipv6=2001:db8::3", "good 2001:db8::3", "60 192.0.2.45, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=box.example.com&myip=", "good 198.51.100.7", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=box.example.com&myip=::ffff:198.51.100.7", "nochg 198.51.100.7", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=box.example.com&myip=192.0.2.1,192.0.2.2", "dnserr", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=box.example.com&myip=0.0.0.0", "dnserr", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=box.example.com&myip=home", "dnserr", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=www.example.com&myip=192.0.2.44", "badauth", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=box.example.com,www.example.com", "numhost", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update", "notfqdn", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /nic/update?hostname=a..b", "notfqdn", "60 198.51.100.7, 60 2001:db8::3"),
+                ("GET /", "not found", "60 198.51.100.7, 60 2001:db8::3"),
+                ("DELETE /nic/update?hostname=box.example.com", "use GET", "60 198.51.100.7, 60 2001:db8::3"),
+            ] {
+                assert ask_router(line, password)?.text == reply
+                assert addresses_of("box.example.com.")? == now
+            }
+            let line = "GET /nic/update?hostname=box.example.com"
+            assert ask_router(line, password, "X-Forwarded-For: 192.0.2.1\r\n")?.text == "dnserr"
+            for wrong in ["", "x", password[1..].clone()] { assert ask_router(line, wrong)? == HostReply { status: 401, text: "badauth" } }
+            assert DynamicHosts.list()?[0].addresses == "198.51.100.7"
+            for bad in ["127.0.0.1", "169.254.1.1", "224.0.0.1", "::ffff:127.0.0.1", "::7f00:1", "::", "fe80::1", "fec0::1", "ff02::1"] {
+                assert ask_router("$line&myip=$bad", password)?.text == "dnserr"
+            }
+            // 5 changes so far, and 10 an hour are allowed.
+            for i in 1..6 { assert ask_router("$line&myip=203.0.113.$i", password)?.text == "good 203.0.113.$i" }
+            assert ask_router("$line&myip=203.0.113.6", password)?.text == "911"
+            assert ask_router("$line&myip=203.0.113.5", password)?.text == "nochg 203.0.113.5"
+            DynamicHosts.remove(host)?
+            assert ask_router(line, password)?.status == 401 && DynamicHosts.list()?.is_empty()
+        }
+    }
+}
+
+test "changes and warnings about hosts are held back" {
+    provide { TestHost, sql.sqlite.Memory } {
+        provide { UpdateTurn.Live, DynamicHosts.Stored } {
+            let host = Name.parse("box.example.com.", Name.root())?
+            for i in 0i64..10 { assert DynamicHosts.take_change(host, i) }
+            assert !DynamicHosts.take_change(host, 3_600_000 - 1)
+            assert DynamicHosts.take_change(host, 3_600_000)
+            assert DynamicHosts.refused(5) == .Some(1) && DynamicHosts.refused(6) == .None && DynamicHosts.refused(60_005) == .Some(2)
+        }
+    }
+}

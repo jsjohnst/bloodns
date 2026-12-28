@@ -29,6 +29,8 @@ pub struct ServerStatus {
     pub now_ms: i64,
     pub dns_address: str,
     pub admin_address: str,
+    /// Where routers send updates, empty if they cannot.
+    pub dyndns_address: str,
     pub zone_source: str,
     /// Whether zones can be changed here.
     pub editable: bool,
@@ -153,6 +155,18 @@ pub struct RevokeKeyRequest {
     pub name: str,
 }
 
+@derive(std.Json, Eq, Show)
+pub struct DynamicHostRequest {
+    pub name: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NewHost {
+    pub name: str,
+    /// Not shown again.
+    pub password: str,
+}
+
 /// Who the caller is, for the page.
 @derive(std.Json, Eq, Show)
 pub struct SessionView {
@@ -257,6 +271,18 @@ pub service Admin {
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn revoke_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: RevokeKeyRequest) -> http.Response fails { http.Answered }
 
+    /// The names whose address a router may set.
+    @http.get(path: "/api/dynamic-hosts")
+    fn dynamic_hosts() -> Vec<HostView> fails { http.Answered }
+
+    @http.post(path: "/api/new-dynamic-host")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn new_dynamic_host(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: DynamicHostRequest) -> http.Response fails { http.Answered }
+
+    @http.post(path: "/api/remove-dynamic-host")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn remove_dynamic_host(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: DynamicHostRequest) -> http.Response fails { http.Answered }
+
     /// Backs the zones up now: the name of the backup.
     @http.post(path: "/api/backup")
     @http.headers(_requested_by: "X-Requested-By")
@@ -276,7 +302,7 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, AdminAccess, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, AdminAccess, std.Log, std.sys.Clock } {
     fn page() -> http.Response {
         http.Response.text(200, PAGE.clone())
             .with_content_type("text/html; charset=utf-8")
@@ -326,6 +352,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             now_ms: std.time.wall_ns() / 1_000_000,
             dns_address: info.addresses.dns.text(),
             admin_address: info.addresses.admin.text(),
+            dyndns_address: if info.addresses.dyndns is .Some(at) { at.text() } else { "" },
             editable: Zones.is_editable(),
             zone_source: info.zone_source.clone(),
             summary: catalog.with({ c => c.summary() }),
@@ -431,6 +458,30 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         http.Response.no_content()
     }
 
+    fn dynamic_hosts() -> Vec<HostView> fails { http.Answered } {
+        DynamicHosts.list() catch { StoreError { message } => fail problem(500, "storage", message, []) }
+    }
+
+    fn new_dynamic_host(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: DynamicHostRequest) -> http.Response fails { http.Answered } {
+        let name = read_host_name(request.name)?
+        let password = DynamicHosts.create(name) catch {
+            Fault { message } => fail problem(422, "bad_host", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_host_change("dynamic host added", name, caller_name(authorization, cookie))
+        http.Response.json(200, NewHost { name: name.text(), password }).with_header("Cache-Control", "no-store")
+    }
+
+    fn remove_dynamic_host(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: DynamicHostRequest) -> http.Response fails { http.Answered } {
+        let name = Name.parse(request.name, Name.root()) catch { e => fail bad_request("bad name: $e") }
+        try { DynamicHosts.remove(name)? } catch {
+            Fault { message } => fail problem(422, "bad_host", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_host_change("dynamic host removed", name, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
     fn backup(_requested_by: str) -> BackupMade fails { http.Answered } {
         BackupMade { name: Backups.make() catch { StoreError { message } => fail problem(500, "backup", message, []) } }
     }
@@ -477,6 +528,23 @@ pub layer Admin.Login: http.App needs { http.App, AdminAccess } {
 priv fn is_open_path(path: str) -> bool {
     path == "/" || path == "/healthz" || path == "/api/session" || path == "/api/sign-in" || path == "/api/sign-out"
 }
+
+/// A name that can have an address here.
+priv fn read_host_name(text: str) -> Name needs { Zones } fails { http.Answered } {
+    let name = Name.parse(text, Name.root()) catch { e => fail bad_request("bad name: $e") }
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let fault: Option<str> = catalog.with { c =>
+        let .Some(zone) = c.zone_for(name) else { return .Some("no zone here holds $name") }
+        if zone.delegation(name, .A) is .Some(cut) { return .Some("other name servers answer for $cut") }
+        if !zone.record_set(name, .Cname).is_empty() { return .Some("$name has a CNAME record; remove it first") }
+        .None
+    }
+    if fault is .Some(message) { fail problem(422, "bad_host", message, []) }
+    name
+}
+
+priv fn log_host_change(what: str, host: Name, by: str) needs { std.Log } { std.Log.info(what, [.Str("host", host.text()), .Str("by", by)]) }
 
 priv fn log_key_change(what: str, key: str, by: str) needs { std.Log } { std.Log.info(what, [.Str("key", key), .Str("by", by)]) }
 

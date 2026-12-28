@@ -1,0 +1,284 @@
+/// Dynamic DNS for routers: the `dyndns2` protocol over HTTP.
+///
+///     GET /nic/update?hostname=home.example.com&myip=192.0.2.44
+///     Authorization: Basic (any user name, and the password of the host)
+///
+/// The reply is one word that clients know, such as `good 192.0.2.44`, `nochg 192.0.2.44` or `badauth`.
+/// This has a listener of its own, so that the admin interface need not be open to routers.
+namespace bloodns
+
+/// How long a client may take for its request and the reply.
+priv const REQUEST_SECONDS: i64 = 3
+priv const MAX_REQUEST_BYTES: u64 = 8192
+/// For a name that has no address yet. Later updates keep the TTL the set has.
+priv const HOST_TTL: u32 = 60
+
+/// A reply: an HTTP status, and the word for the client.
+@derive(Eq, Show)
+pub struct HostReply {
+    pub status: u16,
+    pub text: str,
+}
+
+/// What a router asks for.
+priv struct HostRequest {
+    hostname: str,
+    password: str,
+    /// As sent. Empty if the client leaves it to the server to see where it is.
+    addresses: Vec<str>,
+    /// A proxy passed it on, so the connection says nothing about the client.
+    is_forwarded: bool,
+}
+
+/// Accepts connections on `listener`, one at a time, until `stop` is cancelled.
+pub fn serve_routers(listener: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { Zones, Telemetry, DynamicHosts, UpdateTurn, std.Log, std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks }
+{
+    while !stop.is_cancelled() {
+        try {
+            let client = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move client)
+            serve_router(client)
+        } catch {
+            e => report_socket_error("dyndns", e, stop),
+        }
+    }
+}
+
+priv fn serve_router(client: std.os.Fd) needs { Zones, Telemetry, DynamicHosts, UpdateTurn, std.Log, std.sys.Net, std.os.Libc, std.sys.Clock, std.tasks.Tasks } {
+    let reason: str = try {
+        with_timeout(std.time.seconds(REQUEST_SECONDS)) { answer_router(client)? }
+        return
+    } catch {
+        Hangup.Closed | Hangup.Ignored => return,
+        std.tasks.Timeout { .. } => "out of time",
+        std.sys.IoError { kind, .. } => "$kind",
+    }
+    std.Log.debug("dyndns client dropped", [.Str("reason", reason)])
+}
+
+/// Reads one request and writes its reply. The connection then ends, so no reply can be taken for that to
+/// another request.
+priv fn answer_router(client: std.os.Fd) needs { Zones, Telemetry, DynamicHosts, UpdateTurn, std.Log, std.sys.Net, std.os.Libc, std.sys.Clock } fails { Hangup, std.sys.IoError } {
+    let request: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let reply = loop {
+        match http.next_head(request, mut scanned, http.ConnLimits { max_head: MAX_REQUEST_BYTES }) {
+            .Whole { head, .. } => break answer_head(request, head, peer_of(client)),
+            .Refused { status, .. } => break HostReply { status, text: "bad request" },
+            .More => {},
+        }
+        if std.sys.Net.recv_upto(client, mut request, MAX_REQUEST_BYTES)? == 0 { fail Hangup.Closed }
+    }
+    std.sys.Net.send(client, std.bytes.of_str(reply.http_text()))?
+    std.sys.Net.shutdown_write(client)?
+}
+
+/// The address of the client, if it connected over IPv4. The library does not give others.
+priv fn peer_of(client: std.os.Fd) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    let bits: Option<u32> = try std.os.peer_addr(client)
+    if bits is .Some(b) { .Some(.V4(std.sys.Ipv4Addr.from_bits(b))) } else { .None }
+}
+
+priv fn HostReply.http_text(r: HostReply) -> str {
+    let reason = match r.status {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
+        _ => "Bad Request",
+    }
+    let challenge = if r.status == 401 { "WWW-Authenticate: Basic realm=\"bloodns\"\r\n" } else { "" }
+    "HTTP/1.1 ${r.status} $reason\r\nContent-Type: text/plain\r\nContent-Length: ${r.text.len() + 1}\r\nCache-Control: no-store\r\n${challenge}Connection: close\r\n\r\n${r.text}\n"
+}
+
+/// Answers the request that `head` describes. `peer` is where it came from.
+pub fn answer_head(rx: [u8], head: http.RequestHead, peer: Option<std.sys.IpAddr>) -> HostReply
+    needs { Zones, Telemetry, DynamicHosts, UpdateTurn, std.Log, std.sys.Clock }
+{
+    if http.path(rx, head) != "/nic/update" { return HostReply { status: 404, text: "not found" } }
+    if !(head.method is .Get | .Post) { return HostReply { status: 405, text: "use GET" } }
+    let request = read_host_request(rx, head) catch {
+        Fault { message } => return HostReply { status: 400, text: message },
+    }
+    let from = if peer is .Some(ip) { ip.text() } else { "unknown" }
+    if request.password.is_empty() { return HostReply { status: 401, text: "badauth" } }
+    if std.text.contains(request.hostname, ",") { return HostReply { status: 200, text: "numhost" } }
+    let host = Name.parse(request.hostname, Name.root()) ?? return HostReply { status: 200, text: "notfqdn" }
+    let lock = UpdateTurn.lock()
+    defer Shared.release_mutex(move lock)
+    Shared.with_mutex(lock) { _ => update_host(host, request, peer, from) }
+}
+
+/// Does what `request` asks for `host`, if its password is right.
+priv fn update_host(host: Name, request: HostRequest, peer: Option<std.sys.IpAddr>, from: str) -> HostReply
+    needs { Zones, Telemetry, DynamicHosts, std.Log, std.sys.Clock }
+{
+    let is_right = DynamicHosts.is_right(host, request.password) catch {
+        StoreError { message } => {
+            std.Log.error("cannot read the dynamic hosts", [.Str("error", message)])
+            return HostReply { status: 200, text: "911" }
+        },
+    }
+    // The same for a name that has no password, so that strangers cannot find out which do.
+    if !is_right {
+        if DynamicHosts.refused(std.time.wall_ns() / 1_000_000) is .Some(count) {
+            std.Log.warn("wrong password for a dynamic host", [.Str("host", host.text()), .Str("client", from), .Uint("count", count)])
+        }
+        return HostReply { status: 401, text: "badauth" }
+    }
+    let addresses = request.find_addresses(peer) catch {
+        Fault { message } => {
+            std.Log.warn("dynamic host not updated", [.Str("host", host.text()), .Str("client", from), .Str("error", message)])
+            return HostReply { status: 200, text: "dnserr" }
+        },
+    }
+    set_addresses(host, addresses, from)
+}
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let span: Option<std.bytes.Span> = try http.header(rx, head, name)
+    let .Some(s) = span else { return .None }
+    let from = s.off.to_u64()
+    let text: Option<str> = try http.text(rx, from, from + s.len.to_u64())
+    text
+}
+
+priv fn parameter(query: str, name: str) -> Option<str> fails { Fault } {
+    try { .Some(std.url.query_param(query, name)?) } catch {
+        std.NotFound {} => .None,
+        std.Malformed { .. } => fail Fault { message: "bad escape in the query" },
+    }
+}
+
+priv fn read_host_request(rx: [u8], head: http.RequestHead) -> HostRequest fails { Fault } {
+    let query = http.query_text(rx, head)
+    let addresses: Vec<str> = []
+    // Some routers send an IPv6 address by itself.
+    for name in ["myip", "myipv6"] {
+        for part in std.text.split(parameter(query, name)? ?? "", ",") {
+            let text = std.text.trim(part)
+            if !text.is_empty() { addresses.push(text.clone()) }
+        }
+    }
+    HostRequest {
+        hostname: parameter(query, "hostname")? ?? "",
+        password: read_password(header_text(rx, head, "Authorization") ?? ""),
+        addresses,
+        is_forwarded: header_text(rx, head, "X-Forwarded-For") is .Some(_) || header_text(rx, head, "Forwarded") is .Some(_),
+    }
+}
+
+/// The password in a `Basic` header, or nothing.
+priv fn read_password(authorization: str) -> str {
+    let parts = std.text.split_once(authorization, " ") ?? return ""
+    let (scheme, encoded) = (parts.before, parts.after)
+    if !scheme.eq_ignore_ascii_case("basic") { return "" }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(std.text.trim(encoded)), .Standard) ?? return ""
+    let text = std.text.from_utf8(bytes) ?? return ""
+    let login = std.text.split_once(text, ":") ?? return ""
+    login.after.clone()
+}
+
+/// The addresses sent, or else where the request came from.
+priv fn HostRequest.find_addresses(r: HostRequest, peer: Option<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> fails { Fault } {
+    let found: Vec<std.sys.IpAddr> = []
+    for text in r.addresses {
+        let ip = plain_address(std.sys.IpAddr.parse(text) ?? fail Fault { message: "`$text` is not an IP address" })
+        if found.contains(ip) { continue }
+        if found.any({ f => f.family() == ip.family() }) { fail Fault { message: "there is more than one address of a kind" } }
+        found.push(ip)
+    }
+    if found.is_empty() {
+        if r.is_forwarded { fail Fault { message: "the request came through a proxy and names no address in myip" } }
+        found.push(peer ?? fail Fault { message: "the request names no address in myip, and its own is only known on an IPv4 --dyndns address" })
+    }
+    for ip in found {
+        // What a router sends while it is offline, or what a proxy on this machine would leave.
+        if !is_host_address(ip) { fail Fault { message: "${ip.text()} is not the address of a host" } }
+    }
+    found
+}
+
+/// An IPv4 address that was written as an IPv6 one, as IPv4.
+priv fn plain_address(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    if ip is .V6(a) {
+        let b = a.octets()
+        if b[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]) { return .V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]])) }
+    }
+    ip
+}
+
+/// Whether other hosts could reach something there. Private networks count, for use at home.
+priv fn is_host_address(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => {
+            let b = a.octets()
+            b[0] != 0 && b[0] != 127 && b[0] < 224 && !(b[0] == 169 && b[1] == 254)
+        },
+        .V6(a) => {
+            let b = a.octets()
+            let is_low = b[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            // Link-local, the site-local ones of old, and multicast.
+            !is_low && !(b[0] == 0xfe && b[1] >= 0x80) && b[0] != 0xff
+        },
+    }
+}
+
+priv fn address_data(ip: std.sys.IpAddr) -> RecordData {
+    match ip {
+        .V4(a) => .A(a),
+        .V6(a) => .Aaaa(a),
+    }
+}
+
+/// Makes `addresses` the only ones of their kind that `host` has. A host that only sends its IPv4 address
+/// keeps the IPv6 addresses it has.
+priv fn set_addresses(host: Name, addresses: Vec<std.sys.IpAddr>, from: str) -> HostReply needs { Zones, Telemetry, DynamicHosts, std.Log, std.sys.Clock } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let updates: Vec<Update> = []
+    let is_same = true
+    let origin: Option<Name> = catalog.with { c =>
+        let .Some(zone) = c.zone_for(host) else { return .None }
+        for ip in addresses {
+            let data = address_data(ip)
+            let record_type = data.record_type()
+            let held = zone.record_set(host, record_type)
+            let ttl = if held.is_empty() { HOST_TTL } else { held[0].ttl }
+            if held.len() != 1 || held[0].data != data { is_same = false }
+            updates.push(.RemoveSet { owner: host.clone(), record_type })
+            updates.push(.Add(Record { owner: host.clone(), ttl, data }))
+        }
+        .Some(zone.origin.clone())
+    }
+    let .Some(zone) = origin else { return HostReply { status: 200, text: "nohost" } }
+    let sent = std.text.join(addresses.map { ip => ip.text() }, ",")
+    let now_ms = std.time.wall_ns() / 1_000_000
+    if is_same {
+        DynamicHosts.seen(host, sent, now_ms)
+        return HostReply { status: 200, text: "nochg $sent" }
+    }
+    if !DynamicHosts.take_change(host, now_ms) {
+        if DynamicHosts.refused(now_ms) is .Some(count) {
+            std.Log.warn("dynamic host changes too often; not updated", [.Str("host", host.text()), .Str("client", from), .Uint("count", count)])
+        }
+        return HostReply { status: 200, text: "911" }
+    }
+    // An address beside a CNAME record would be left out without a word.
+    let request = UpdateRequest { prerequisites: [.SetMissing { owner: host.clone(), record_type: .Cname }], updates }
+    let title = host.text()
+    let _ = edit_zone(zone, .Update(request), false, "dynamic host $title from $from") catch {
+        EditError.NoZone => return HostReply { status: 200, text: "nohost" },
+        EditError.Storage { .. } => return HostReply { status: 200, text: "911" },
+        e => {
+            let error = e.text()
+            std.Log.warn("dynamic host not updated", [.Str("host", title), .Str("client", from), .Str("error", error)])
+            return HostReply { status: 200, text: "dnserr" }
+        },
+    }
+    DynamicHosts.seen(host, sent, now_ms)
+    HostReply { status: 200, text: "good $sent" }
+}

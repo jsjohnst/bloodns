@@ -86,6 +86,11 @@ pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
             name: "update keys",
             up: "CREATE TABLE update_keys(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, algorithm TEXT NOT NULL, secret TEXT NOT NULL, allowed TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
         },
+        sql.Migration {
+            version: 8,
+            name: "dynamic hosts",
+            up: "CREATE TABLE dynamic_hosts(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+        },
     ])?
 }
 

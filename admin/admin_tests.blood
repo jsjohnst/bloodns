@@ -1,14 +1,14 @@
 namespace bloodns
 
 priv fn test_info() -> ServerInfo {
-    let addresses = Addresses { dns: std.sys.SocketAddr.localhost(53), admin: std.sys.SocketAddr.localhost(80) }
+    let addresses = Addresses { dns: std.sys.SocketAddr.localhost(53), admin: std.sys.SocketAddr.localhost(80), dyndns: .None }
     ServerInfo { addresses, zone_source: "zones", started_at_ms: 0 }
 }
 
 test "the admin interface reports, looks up and reloads" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let api = Admin.Http.Client { base: "http://localhost" }
             let status = api.status()?
             assert status.dns_address == "127.0.0.1:53"
@@ -31,7 +31,7 @@ test "the admin interface reports, looks up and reloads" {
 test "a reload needs the header other sites cannot send" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             assert http.call(.Post, "/api/reload").status == 400
             assert Telemetry.totals().reloads == 0
         }
@@ -41,7 +41,7 @@ test "a reload needs the header other sites cannot send" {
 test "the page is HTML with a content policy" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             let page = http.call(.Get, "/")
             assert page.status == 200 && page.content_type == "text/html; charset=utf-8"
             assert page.header("Content-Security-Policy") is .Some(_)
@@ -56,7 +56,7 @@ test "only an IP address or localhost is accepted as the host" {
     for host in ["", "evil.example", "evil.example:8053", "localhost.evil.example", "127.0.0.1.evil.example"] { assert !is_safe_host(host) }
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             assert http.call(.Get, "/api/status", "Host: evil.example").status == 421
         }
     }
@@ -73,7 +73,7 @@ test "records are edited, checked and imported through the API" {
         prepare_store()?
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
-        provide { Zones.Database(true), Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Database(true), DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let api = Admin.Http.Client { base: "http://localhost" }
             assert api.status()?.editable
             let edit = RecordsEdit {
@@ -113,7 +113,7 @@ test "records are edited, checked and imported through the API" {
 test "zones from files cannot be edited" {
     provide { TestHost, Telemetry.Live } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Admin.Live(test_info()), Admin.Http.App } {
+        provide { Zones.Directory("zones"), DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App } {
             let body = std.json.encode(ZoneRequest { origin: "example.com" })
             assert http.call(.Post, "/api/delete-zone", POST_HEADERS, body).status == 409
         }
