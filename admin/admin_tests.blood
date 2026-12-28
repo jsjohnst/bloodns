@@ -1,7 +1,7 @@
 namespace bloodns
 
 priv fn test_info() -> ServerInfo {
-    let addresses = Addresses { dns: std.sys.SocketAddr.localhost(53), admin: std.sys.SocketAddr.localhost(80), dyndns: .None, secondaries: [], resolver: .None }
+    let addresses = Addresses { dns: .Some(std.sys.SocketAddr.localhost(53)), admin: std.sys.SocketAddr.localhost(80), dyndns: .None, secondaries: [], resolver: .None, fleet: .None }
     ServerInfo { addresses, zone_source: "zones", started_at_ms: 0 }
 }
 
@@ -16,7 +16,7 @@ priv fn text_of(reply: http.Response) -> str {
 test "the admin interface reports, looks up and reloads" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let api = Admin.Http.Client { base: "http://localhost" }
             let status = api.status()?
             assert status.dns_address == "127.0.0.1:53"
@@ -39,7 +39,7 @@ test "the admin interface reports, looks up and reloads" {
 test "a reload needs the header other sites cannot send" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             assert http.call(.Post, "/api/reload").status == 400
             assert Telemetry.totals().reloads == 0
         }
@@ -49,7 +49,7 @@ test "a reload needs the header other sites cannot send" {
 test "a page is HTML with a content policy, and its scripts come from the program" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web()?, web_options()), Admin.Headers, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web()?, web_options()), Admin.Headers, Admin.HostCheck } {
             let page = http.call(.Get, "/")
             assert page.status == 200 && page.content_type == "text/html; charset=utf-8"
             let policy = page.header("Content-Security-Policy") ?? ""
@@ -84,7 +84,7 @@ priv fn page_props<T: std.Json>(path: str, status: u16 = 200) -> T needs { http.
 test "each page gets what it shows" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login } {
             let overview: OverviewPage = page_props("/?minutes=99999999")?
             assert overview.summary.zones == 1 && overview.minutes == 10_080 && overview.problems.is_empty()
             assert !overview.shell.login && !overview.shell.editable && !overview.shell.has_database
@@ -125,7 +125,7 @@ test "only an IP address or localhost is accepted as the host" {
     for host in ["", "evil.example", "evil.example:8053", "localhost.evil.example", "127.0.0.1.evil.example"] { assert !is_safe_host(host) }
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             assert http.call(.Get, "/api/status", "Host: evil.example").status == 421
         }
     }
@@ -142,7 +142,7 @@ test "records are edited, checked and imported through the API" {
         prepare_store()?
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
-        provide { Zones.Database(true), DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Database(true), DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let api = Admin.Http.Client { base: "http://localhost" }
             assert api.status()?.editable
             let edit = RecordsEdit {
@@ -184,7 +184,7 @@ priv fn new_zone_status(request: NewZoneRequest) -> u16 needs { http.App } { htt
 test "a zone is made from its name and the server's address" {
     provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
         prepare_store()?
-        provide { Zones.Database(true), DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Database(true), DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let request = NewZoneRequest { origin: "example.org", name_server: "ns1", addresses: ["192.0.2.1", "2001:db8::1"] }
             assert new_zone_status(request) == 200
             // It is there now, and is not replaced.
@@ -220,7 +220,7 @@ test "a zone is made from its name and the server's address" {
 test "zones from files cannot be edited" {
     provide { TestHost, Telemetry.Live } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App } {
+        provide { Zones.Directory("zones"), DynamicHosts.None, Fleet.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App } {
             let body = std.json.encode(ZoneRequest { origin: "example.com" })
             assert http.call(.Post, "/api/delete-zone", POST_HEADERS, body).status == 409
         }
@@ -230,7 +230,7 @@ test "zones from files cannot be edited" {
 test "a page says what the database would not give" {
     provide { TestHost, sql.sqlite.Memory } {
         prepare_store()?
-        provide { Zones.Database(true), DynamicHosts.Stored, ZoneKeys.Stored, Telemetry.Live, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login } {
+        provide { Zones.Database(true), DynamicHosts.Stored, Fleet.None, ZoneKeys.Stored, Telemetry.Live, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login } {
             let fine: ZonesPage = page_props("/zones")?
             assert fine.shell.faults.is_empty()
             let _ = sql"DROP TABLE changes".exec()?

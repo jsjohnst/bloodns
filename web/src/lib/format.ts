@@ -14,6 +14,12 @@ export function duration(ms: number): string {
   return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
+/** Queries a second: with a digit after the point while there are few. */
+export const rate = (n: number) => (n < 10 ? n.toFixed(1) : number(Math.round(n)));
+export const delay = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+/** What the states of a node are called. */
+export const STATES: Record<string, string> = { synced: "In sync", syncing: "Getting changes", offline: "Not connected", waiting: "Never connected" };
+
 /** The address of a zone's page. */
 export const zoneLink = (origin: string) => `/zone?${new URLSearchParams({ origin })}`;
 

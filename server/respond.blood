@@ -83,6 +83,8 @@ priv fn answer_query(catalog: Catalog, query: Query) -> Answer needs { Aliases, 
 pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, class: u16) -> Answer needs { Aliases } {
     // Zone transfers are not offered, and neither are classes other than IN.
     if class != CLASS_IN || record_type is .Axfr | .Ixfr { return Answer { code: .Refused } }
+    // A resolver tries another server then, and asks this one again later.
+    if catalog.is_unavailable(name, record_type) { return Answer { code: .ServerFailure } }
     match catalog.zone_answering(name, record_type) {
         .Some(zone) => {
             if zone.signing_answer(name, record_type) is .Some(answer) { return answer }

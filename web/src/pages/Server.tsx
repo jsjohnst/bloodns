@@ -6,14 +6,14 @@ import { dateTime, duration } from "../lib/format";
 import { useLive } from "../lib/live";
 import { reloadServer } from "../lib/work";
 
-const MODES: Record<string, string> = { static: "Static: zones come from files", live: "Live: zones are edited here" };
+const MODES: Record<string, string> = { static: "Static: zones come from files", live: "Live: zones are edited here", fleet: "Fleet: zones are edited here, and nodes serve them" };
 
 export default function Server(props: ServerPage) {
   const { data, refresh } = useLive(props);
   const [busy, run] = createBusy();
   const setup = (): Fact[] => [
     { label: "Mode", value: MODES[data.shell.mode] ?? data.shell.mode },
-    { label: "DNS", value: data.dns_address },
+    { label: "DNS", value: data.dns_address || "left to the nodes" },
     { label: "Admin", value: data.admin_address },
     ...(data.dyndns_address ? [{ label: "Routers", value: data.dyndns_address }] : []),
     { label: "Zones from", value: data.shell.zone_source },

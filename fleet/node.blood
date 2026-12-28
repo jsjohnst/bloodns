@@ -1,0 +1,442 @@
+/// A node of a fleet: it has no zones of its own, and serves what its manager sends it, from memory. When the manager is
+/// away it goes on with what it has.
+namespace bloodns
+
+/// Between tries to reach the manager. Doubles up to the longest, and each wait is up to half as long again, so that a
+/// fleet does not call all at once.
+priv const FIRST_CALL_MS: i64 = 250
+priv const LONGEST_CALL_MS: i64 = 10_000
+/// How often to see whether a zone has expired.
+priv const EXPIRY_CHECK_MS: i64 = 1000
+/// Queries told of in one report.
+priv const REPORTED_QUERIES: u64 = 25
+/// A connection that lasted at least this long was a good one, and the next try comes soon.
+priv const GOOD_CALL_MS: i64 = 15_000
+
+/// Where the manager is: a host name or an address, and a port.
+pub struct ManagerPlace {
+    pub host: str,
+    pub port: u16,
+}
+
+pub fn ManagerPlace.parse(text: str) -> Option<ManagerPlace> {
+    let whole: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(text)
+    if whole is .Some(address) { return .Some(ManagerPlace { host: address.ip().text(), port: address.port() }) }
+    let split: Option<std.text.Pair> = try std.text.split_once(text, ":")
+    let .Some(p) = split else { return .None }
+    let port = std.num.parse_u64(p.after) ?? return .None
+    if p.before.is_empty() || p.before.contains("/") || port == 0 || port > 65_535 { return .None }
+    .Some(ManagerPlace { host: p.before.clone(), port: port.to_u16() })
+}
+
+pub fn ManagerPlace.text(p: ManagerPlace) -> str { if p.host.contains(":") { "[${p.host}]:${p.port}" } else { "${p.host}:${p.port}" } }
+
+/// How the node stands with its manager.
+@derive(Copy, Eq, Show)
+pub struct ReplicaStatus {
+    pub is_connected: bool,
+    /// Of the zones that it serves, by the manager's count, 0 before the first.
+    pub generation: u64,
+    /// In Unix milliseconds, 0 if never.
+    pub contact_at_ms: i64,
+    /// Whether it can answer for all zones that it should.
+    pub is_ready: bool,
+}
+
+/// The zones that came from the manager.
+pub service Replica {
+    fn current() -> Shared<Catalog>
+    fn wait_change(seen: u64, limit_ms: u64) -> u64
+    fn held() -> Vec<HeldZone>
+    /// Puts the changes in force, all at once. Zones that make no sense stay as they were, and are named in the result.
+    /// Fails, changing nothing, if a zone is not what the manager took it for.
+    fn apply(parts: Vec<ZonePart>, done: SyncDone) -> SyncResult fails { Fault }
+    /// Notes that the manager was heard, or that the connection ended.
+    fn heard()
+    fn lost()
+    /// Drops the zones whose SOA record says that they are too old: their names.
+    fn expire() -> Vec<str>
+    fn status() -> ReplicaStatus
+}
+
+priv struct ReplicaState {
+    status: ReplicaStatus,
+    /// On the clock that is never set.
+    contact_ms: i64,
+    digests: Map<str, str>,
+    /// Zones that could not be taken over, and why. An older copy may be here.
+    faults: Map<str, str>,
+}
+
+pub layer Replica.Live: Replica needs { std.sys.Clock } {
+    let active: Mutex<ActiveCatalog> = open_active(waiting_catalog())
+    defer close_active(move active)
+    let state: Mutex<ReplicaState> = Mutex.new(ReplicaState { status: ReplicaStatus { is_connected: false, generation: 0, contact_at_ms: 0, is_ready: false }, contact_ms: 0, digests: Map.new(), faults: Map.new() })
+    /// Held for a whole change.
+    let changing: Mutex<()> = Mutex.new(())
+
+    fn current() -> Shared<Catalog> { share_active(active) }
+
+    fn wait_change(seen: u64, limit_ms: u64) -> u64 { wait_active(active, seen, limit_ms) }
+
+    fn held() -> Vec<HeldZone> {
+        // Not while zones expire.
+        changing.with { _ =>
+            state.with { s =>
+                let out = [HeldZone { origin: name.clone(), digest: s.digests.get_cloned(name) ?? "" } for name in s.digests.keys_view()]
+                for name in s.faults.keys_view() { if !s.digests.contains(name) { out.push(HeldZone { origin: name.clone(), digest: "" }) } }
+                out
+            }
+        }
+    }
+
+    fn apply(parts: Vec<ZonePart>, done: SyncDone) -> SyncResult fails { Fault } {
+        changing.with { _ =>
+            let now = share_active(active)
+            defer Shared.release(move now)
+            let (next, digests, new_faults) = now.with { c => try apply_parts(c, parts, done.drop, std.time.wall_ns() / 1_000_000) }?
+            let faults = state.with { mut s =>
+                for name in done.drop {
+                    let _ = s.digests.remove(name) ?? ""
+                    let _ = s.faults.remove(name) ?? ""
+                }
+                for d in digests {
+                    s.digests.insert(d.origin.clone(), d.digest.clone())
+                    let _ = s.faults.remove(d.origin) ?? ""
+                }
+                for f in new_faults { s.faults.insert(f.origin.clone(), f.message.clone()) }
+                [ZoneFault { origin: name.clone(), message: s.faults.get_cloned(name) ?? "" } for name in s.faults.keys_view()]
+            }
+            for text in done.broken {
+                let name = Name.parse(text, Name.root()) ?? continue
+                if next.zone(name) is .None && !faults.any({ f => f.origin == text }) { faults.push(ZoneFault { origin: text.clone(), message: "it does not load at the manager, and there is no older copy here" }) }
+            }
+            for f in faults {
+                let name = Name.parse(f.origin, Name.root()) ?? continue
+                if next.zone(name) is .None { next.unavailable.push(name) }
+            }
+            if !parts.is_empty() || !done.drop.is_empty() || !faults.is_empty() || !now.with({ c => c.unavailable.is_empty() }) { let _ = swap_active(active, move next) }
+            state.with { mut s =>
+                s.status.generation = done.generation
+                s.status.is_ready = true
+            }
+            SyncResult { generation: done.generation, faults }
+        }
+    }
+
+    fn heard() {
+        let (now_ms, at_ms) = (steady_ms(), std.time.wall_ns() / 1_000_000)
+        state.with { mut s =>
+            s.status.is_connected = true
+            s.status.contact_at_ms = at_ms
+            s.contact_ms = now_ms
+        }
+    }
+
+    fn lost() { state.with { mut s => s.status.is_connected = false } }
+
+    fn expire() -> Vec<str> {
+        changing.with { _ =>
+            // While the manager is there, the zones are as good as its own, however soon they would expire.
+            let silent_seconds = state.with({ s => if s.status.generation == 0 || s.status.is_connected { 0i64 } else { steady_ms() - s.contact_ms } }) / 1000
+            let now = share_active(active)
+            defer Shared.release(move now)
+            let old: Vec<Name> = now.with { c => [z.origin.clone() for f in c.files if f.zone() is .Some(z) && silent_seconds > z.soa.expire.to_i64()] }
+            if old.is_empty() { return [] }
+            let next = now.with { c =>
+                let out = Catalog.empty()
+                for f in c.files { if !old.any({ name => f.holds(name) }) { out.add(f.clone()) } }
+                for name in c.unavailable { out.unavailable.push(name.clone()) }
+                for name in old { out.unavailable.push(name.clone()) }
+                out
+            }
+            let _ = swap_active(active, move next)
+            state.with { mut s =>
+                for name in old {
+                    let _ = s.digests.remove(name.text()) ?? ""
+                    let _ = s.faults.remove(name.text()) ?? ""
+                }
+                s.status.is_ready = false
+            }
+            old.map { name => name.text() }
+        }
+    }
+
+    fn status() -> ReplicaStatus { state.with { s => s.status } }
+}
+
+priv fn waiting_catalog() -> Catalog {
+    let out = Catalog.empty()
+    out.unavailable.push(Name.root())
+    out
+}
+
+/// The catalog after a change, the digests of the zones that are new in it, and what could not be taken over.
+priv fn apply_parts(now: Catalog, parts: Vec<ZonePart>, drop: Vec<str>, now_ms: i64) -> (Catalog, Vec<HeldZone>, Vec<ZoneFault>) fails { Fault } {
+    let changed: Vec<ZoneFile> = []
+    let digests: Vec<HeldZone> = []
+    let faults: Vec<ZoneFault> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let origin = parts[i].origin.clone()
+        let mine: Vec<ZonePart> = []
+        while i < parts.len() && parts[i].origin == origin {
+            mine.push(parts[i].clone())
+            i += 1
+        }
+        let name = Name.parse(origin, Name.root()) ?? fail Fault { message: "the manager sent a zone with a bad name" }
+        let old: Option<Zone> = if now.zone(name) is .Some(z) { .Some(z.to_owned()) } else { .None }
+        let zone = join_parts(mine, old) catch {
+            Fault { message } => {
+                // The whole zone comes when the node calls again.
+                if !mine[0].whole { fail Fault { message: "$origin: $message" } }
+                faults.push(ZoneFault { origin, message })
+                continue
+            },
+        }
+        digests.push(HeldZone { origin, digest: mine[0].digest.clone() })
+        changed.push(ZoneFile { file: "manager: $name", loaded_at_ms: now_ms, state: .Current { zone } })
+    }
+    let next = Catalog.empty()
+    for f in now.files {
+        let .Some(zone) = f.zone() else { continue }
+        if drop.contains(zone.origin.text()) || changed.any({ z => z.holds(zone.origin) }) { continue }
+        next.add(f.clone())
+    }
+    for f in changed { next.add(f.clone()) }
+    (next, digests, faults)
+}
+
+/// The zones of a node, which change only at the manager.
+pub layer Zones.Joined: Zones needs { Replica } {
+    fn current() -> Shared<Catalog> { Replica.current() }
+    fn wait_change(seen: u64, limit_ms: u64) -> u64 { Replica.wait_change(seen, limit_ms) }
+
+    fn reload() -> CatalogSummary fails { StoreError } {
+        let catalog = Replica.current()
+        defer Shared.release(move catalog)
+        catalog.with { c => c.summary() }
+    }
+
+    fn edit(_origin: Name, _edit: ZoneEdit, _dry_run: bool, _by: str) -> EditSummary fails { EditError } { fail .ReadOnly }
+    fn is_editable() -> bool { false }
+    fn changes(_origin: Option<Name>, _before: i64) -> Vec<Change> fails { StoreError } { [] }
+    fn change(_id: i64, _limit: u64) -> Option<ChangeRecords> fails { StoreError } { .None }
+}
+
+/// Stays connected to the manager until `stop` is cancelled.
+pub fn keep_joined(manager: ManagerPlace, key: JoinKey, started_at_ms: i64, stop: std.tasks.CancelToken)
+    needs { Replica, Zones, Telemetry, Signatures, std.Log, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let to = manager.text()
+    let wait_ms = FIRST_CALL_MS
+    let last = ""
+    // Up to which the queries have been reported, so that none is told twice.
+    let mark: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    while !stop.is_cancelled() {
+        let was_ready = false
+        let called_ms = steady_ms()
+        let reason = try {
+            let socket = reach(manager)?
+            defer std.sys.Net.close_quiet(move socket)
+            let link = with_timeout(std.time.seconds(OPENING_SECONDS)) { call_manager(socket, key)? } catch {
+                std.tasks.Timeout { .. } => fail Fault { message: "it took too long to answer" },
+                _ => ?,
+            }
+            Replica.heard()
+            std.Log.info("connected to the manager", [.Str("manager", to)])
+            was_ready = true
+            stay(socket, link, started_at_ms, mark)
+        } catch { Fault { message } => message }
+        Replica.lost()
+        if stop.is_cancelled() { return }
+        // Once for each reason, and not for every try.
+        if reason != last || was_ready { std.Log.warn("no connection to the manager; trying again, and serving what is here", [.Str("manager", to), .Str("reason", reason)]) }
+        last = reason
+        if steady_ms() - called_ms >= GOOD_CALL_MS { wait_ms = FIRST_CALL_MS }
+        std.tasks.sleep(std.time.millis(wait_ms + random_part(wait_ms / 2))) ?? ()
+        wait_ms = std.num.min(wait_ms * 2, LONGEST_CALL_MS)
+    }
+}
+
+priv fn random_part(most: i64) -> i64 needs { std.sys.Random } {
+    let made: Option<Vec<u8>> = try std.sys.Random.bytes(2)
+    let .Some(b) = made else { return most }
+    ((b[0].to_i64() << 8) | b[1].to_i64()) * most / 65_536
+}
+
+/// Connects to the first address of the manager that answers.
+priv fn reach(manager: ManagerPlace) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { Fault } {
+    let found = std.sys.Dns.resolve(manager.host) catch { _ => fail Fault { message: "the name ${manager.host} cannot be looked up" } }
+    let problem = "the name ${manager.host} has no address"
+    for text in found {
+        let address = std.sys.SocketAddr.parse_ip(text, manager.port) ?? continue
+        let made: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: OPENING_SECONDS, nsec: 0 }))
+        match move made {
+            .Ok(socket) => return move socket,
+            .Err(e) => problem = "cannot connect: ${e.kind}",
+        }
+    }
+    fail Fault { message: problem }
+}
+
+/// Exchanges zones and reports with the manager: why that ended.
+priv fn stay(socket: std.os.Fd, link: FleetLink, started_at_ms: i64, mark: std.sync.Atomic<u64>) -> str needs { Replica, Zones, Telemetry, Signatures, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let results: std.sync.Channel<SyncResult> = std.sync.Channel.new(4)
+    defer std.sync.Channel.release(move results)
+    race {
+        take_zones(socket, link.receive, results),
+        send_reports(socket, link.send, results, started_at_ms, mark),
+    }
+}
+
+priv fn take_zones(socket: std.os.Fd, cipher: NoiseCipher, results: std.sync.Channel<SyncResult>) -> str needs { Replica, std.Log, std.sys.Net, std.tasks.Tasks } {
+    let receive = cipher.clone()
+    let parts: Vec<ZonePart> = []
+    try {
+        loop {
+            let (kind, body) = read_message(socket, mut receive)?
+            Replica.heard()
+            if kind == SAYS_ZONE {
+                parts.push(read_json<ZonePart>(body)?)
+            } else if kind == SAYS_DONE {
+                let result = Replica.apply(parts, read_json<SyncDone>(body)?)?
+                if !parts.is_empty() { for f in result.faults { std.Log.error("zone not taken over from the manager", [.Str("zone", f.origin), .Str("error", f.message)]) } }
+                if !parts.is_empty() { std.Log.info("zones changed", [.Uint("generation", result.generation)]) }
+                parts = []
+                if results.send(result) is .Err(_) { return "stopping" }
+            }
+        }
+    } catch { Fault { message } => message }
+}
+
+priv fn send_reports(socket: std.os.Fd, cipher: NoiseCipher, results: std.sync.Channel<SyncResult>, started_at_ms: i64, mark: std.sync.Atomic<u64>) -> str
+    needs { Replica, Zones, Telemetry, Signatures, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let send = cipher.clone()
+    // The first report has all that the manager may have missed.
+    let minute_ms: i64 = 0
+    try {
+        let hello = NodeHello { version: VERSION, started_at_ms, zones: Replica.held() }
+        send_message(socket, mut send, SAYS_HELLO, std.bytes.of_str(std.json.encode(hello)))?
+        let due_ms = steady_ms()
+        loop {
+            let left_ms = std.num.max(due_ms - steady_ms(), 0)
+            match results.recv_timeout(left_ms.to_u64() * 1_000_000) {
+                .Ok(result) => {
+                    send_message(socket, mut send, SAYS_APPLIED, std.bytes.of_str(std.json.encode(result)))?
+                    continue
+                },
+                .Err(.Closed) => return "stopping",
+                .Err(.Timeout) => {},
+            }
+            let now_ms = std.time.wall_ns() / 1_000_000
+            let minutes = Telemetry.minutes(minute_ms)
+            if !minutes.is_empty() { minute_ms = minutes[minutes.len() - 1].at_ms }
+            let (count, queries) = Telemetry.recent_after(mark.load(.Relaxed))
+            mark.store(count, .Relaxed)
+            queries.truncate(REPORTED_QUERIES)
+            let report = NodeReport { now_ms, generation: Replica.status().generation, summary: summary_here(), totals: Telemetry.totals(), signatures: Signatures.stats(), minutes, queries }
+            send_message(socket, mut send, SAYS_REPORT, std.bytes.of_str(std.json.encode(report)))?
+            due_ms = steady_ms() + SAY_EVERY_MS.to_i64()
+        }
+    } catch { Fault { message } => message }
+}
+
+priv fn summary_here() -> CatalogSummary needs { Zones } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c => c.summary() }
+}
+
+/// Drops zones that have got too old, until `stop` is cancelled.
+pub fn keep_expiring(stop: std.tasks.CancelToken) needs { Replica, std.Log, std.tasks.Tasks } {
+    while !stop.is_cancelled() {
+        for zone in Replica.expire() { std.Log.error("zone expired: the manager has been away for too long", [.Str("zone", zone)]) }
+        std.tasks.sleep(std.time.millis(EXPIRY_CHECK_MS)) ?? ()
+    }
+}
+
+/// What a node tells over HTTP: how it is, and nothing about its zones.
+@derive(http.Api)
+pub service NodeStatus {
+    @http.get(path: "/")
+    fn about() -> str
+
+    /// 503 while there are zones that it cannot answer for.
+    @http.get(path: "/healthz")
+    fn health() -> http.Response
+
+    @http.get(path: "/metrics")
+    fn prometheus() -> http.Response
+}
+
+pub layer NodeStatus.Live(name: str, manager: str): NodeStatus needs { Replica, Telemetry } {
+    fn about() -> str {
+        let s = Replica.status()
+        "bloodns node $name\nmanager: $manager, ${if s.is_connected { "connected" } else { "not connected" }}\nmetrics: /metrics\n"
+    }
+
+    fn health() -> http.Response { if Replica.status().is_ready { http.Response.text(200, "ok\n") } else { http.Response.text(503, "waiting for zones from the manager\n") } }
+
+    fn prometheus() -> http.Response {
+        let s = Replica.status()
+        let out = Telemetry.prometheus()
+        for (metric, help, value) in [
+            ("manager_connected", "Whether the manager is connected.", if s.is_connected { 1i64 } else { 0 }),
+            ("ready", "Whether this node has all its zones.", if s.is_ready { 1 } else { 0 }),
+            ("last_contact_timestamp_seconds", "When the manager was last heard, 0 if never.", s.contact_at_ms / 1000),
+        ] { out.push("# HELP bloodns_node_$metric $help\n# TYPE bloodns_node_$metric gauge\nbloodns_node_$metric $value\n") }
+        http.Response.text(200, out).with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+    }
+}
+
+/// Runs a node until `SIGINT` or `SIGTERM`.
+pub fn run_node(dns: std.sys.SocketAddr, status: std.sys.SocketAddr, resolver: Option<std.sys.SocketAddr>, manager: ManagerPlace, key: JoinKey, started_at_ms: i64)
+    needs {
+        Replica, Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, Signatures, SeenUpdates, ReplyLimit, http.App, std.Log, std.tasks.Tasks,
+        std.sys.Dns, std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+    }
+    fails { std.sys.IoError }
+{
+    // Threads inherit the signal mask, so the watcher must be open before the first worker starts.
+    let signals = std.sys.Signals.open([.Hup, .Usr1, .Int, .Term])?
+    defer signals.close() ?? ()
+    let udp = std.sys.bind_udp(dns)?
+    defer std.sys.Net.close_quiet(move udp)
+    let tcp = std.sys.Net.listen(dns, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move tcp)
+    let web = std.sys.Net.listen(status, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move web)
+    std.Log.info("serving as a node", [.Str("node", key.name), .Str("manager", manager.text()), .Str("dns", dns.text()), .Str("status", status.text())])
+    scope {
+        let stop = std.tasks.scope_token()
+        let dns_task = fork { serve_dns(udp, tcp, stop) }
+        let web_task = fork { serve_admin(web) }
+        let join_task = fork { keep_joined(manager, key, started_at_ms, stop) }
+        let expiry_task = fork { keep_expiring(stop) }
+        let alias_task = fork { keep_aliases(resolver, stop) }
+        try {
+            loop {
+                match std.sys.Signals.wait(signals, .None)? {
+                    .Some(.Hup) => std.Log.info("nothing to reload: the zones come from the manager"),
+                    .Some(.Usr1) => log_totals(),
+                    .Some(_) => break,
+                    .None => {},
+                }
+            }
+        } catch {
+            e => {
+                let error = "$e"
+                std.Log.error("cannot wait for signals", [.Str("error", error)])
+            },
+        }
+        stop.cancel()
+        dns_task.join_ok()
+        web_task.join_ok()
+        join_task.join_ok()
+        expiry_task.join_ok()
+        alias_task.join_ok()
+    }
+    std.Log.info("stopped")
+}

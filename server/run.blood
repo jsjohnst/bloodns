@@ -16,7 +16,8 @@ priv const MAX_WAITING_UPDATES: u64 = 64
 priv const BACKUP_CHECK_MS: i64 = 30_000
 
 pub struct Addresses {
-    pub dns: std.sys.SocketAddr,
+    /// `None` on the manager of a fleet that leaves all of DNS to its nodes.
+    pub dns: Option<std.sys.SocketAddr>,
     pub admin: std.sys.SocketAddr,
     /// For routers, if they may update their addresses.
     pub dyndns: Option<std.sys.SocketAddr>,
@@ -24,6 +25,8 @@ pub struct Addresses {
     pub secondaries: Vec<Secondary>,
     /// To ask about the targets of `ALIAS` records.
     pub resolver: Option<std.sys.SocketAddr>,
+    /// For the nodes of the fleet, if this is their manager.
+    pub fleet: Option<std.sys.SocketAddr>,
 }
 
 /// Reloads the zones, and reports the result to the log and the metrics.
@@ -100,7 +103,7 @@ priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
 /// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
 pub fn run(addresses: Addresses)
     needs {
-        Zones, Telemetry, UpdateKeys, UpdateTurn, DynamicHosts, CopiedZones, Aliases, Signatures, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
+        Zones, Telemetry, UpdateKeys, UpdateTurn, DynamicHosts, CopiedZones, Fleet, Aliases, Signatures, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
         std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
     }
     fails { std.sys.IoError }
@@ -108,30 +111,35 @@ pub fn run(addresses: Addresses)
     // Threads inherit the signal mask, so the watcher must be open before the first worker starts.
     let signals = std.sys.Signals.open([.Hup, .Usr1, .Int, .Term])?
     defer signals.close() ?? ()
-    let udp = std.sys.bind_udp(addresses.dns)?
-    defer std.sys.Net.close_quiet(move udp)
-    let tcp = std.sys.Net.listen(addresses.dns, std.sys.ListenOptions { reuse_addr: true })?
-    defer std.sys.Net.close_quiet(move tcp)
+    let udp: Option<std.os.Fd> = if addresses.dns is .Some(at) { .Some(std.sys.bind_udp(at)?) } else { .None }
+    defer close_optional(move udp)
+    let tcp = listen_if(addresses.dns)?
+    defer close_optional(move tcp)
     let admin = std.sys.Net.listen(addresses.admin, std.sys.ListenOptions { reuse_addr: true })?
     defer std.sys.Net.close_quiet(move admin)
-    let dyndns = listen_for_routers(addresses.dyndns)?
+    let dyndns = listen_if(addresses.dyndns)?
     defer close_optional(move dyndns)
+    let fleet = listen_if(addresses.fleet)?
+    defer close_optional(move fleet)
 
     let catalog = Zones.current()
     let summary = catalog.with { c => c.summary() }
     Shared.release(move catalog)
     Telemetry.serving(summary)
     std.Log.info("serving", [
-        .Str("dns", addresses.dns.text()),
+        .Str("dns", if addresses.dns is .Some(at) { at.text() } else { "none" }),
         .Str("admin", addresses.admin.text()),
         .Uint("zones", summary.zones),
         .Uint("records", summary.records),
     ])
+    if addresses.dyndns is .Some(at) { std.Log.info("taking updates from routers", [.Str("dyndns", at.text())]) }
+    if addresses.fleet is .Some(at) { std.Log.info("taking nodes into the fleet", [.Str("fleet", at.text())]) }
     log_broken_files()
 
     scope {
         let stop = std.tasks.scope_token()
-        let dns_task = fork { serve_dns(udp, tcp, stop) }
+        let dns_task = fork { serve_dns_if(udp, tcp, stop) }
+        let fleet_task = fork { serve_fleet(fleet, stop) }
         let admin_task = fork { serve_admin(admin) }
         let dyndns_task = fork { serve_all_routers(dyndns, stop) }
         let notify_task = fork { notify_all(addresses.secondaries, stop) }
@@ -147,6 +155,7 @@ pub fn run(addresses: Addresses)
         }
         stop.cancel()
         dns_task.join_ok()
+        fleet_task.join_ok()
         admin_task.join_ok()
         backup_task.join_ok()
         dyndns_task.join_ok()
@@ -156,6 +165,18 @@ pub fn run(addresses: Addresses)
         signing_task.join_ok()
     }
     std.Log.info("stopped")
+}
+
+priv fn serve_dns_if(udp: Option<std.os.Fd>, tcp: Option<std.os.Fd>, stop: std.tasks.CancelToken)
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, Signatures, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
+{
+    if udp is .Some(u) && tcp is .Some(t) { serve_dns(u, t, stop) }
+}
+
+priv fn serve_fleet(listener: Option<std.os.Fd>, stop: std.tasks.CancelToken)
+    needs { Fleet, Zones, std.Log, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    if listener is .Some(socket) { serve_nodes(socket, stop) }
 }
 
 /// Answers DNS on both sockets until `stop` is cancelled. Updates that came over UDP have a worker of
@@ -196,11 +217,9 @@ priv fn serve_all_tcp(tcp: std.os.Fd, stop: std.tasks.CancelToken)
     }
 }
 
-priv fn listen_for_routers(address: Option<std.sys.SocketAddr>) -> Option<std.os.Fd> needs { std.sys.Net, std.Log } fails { std.sys.IoError } {
+priv fn listen_if(address: Option<std.sys.SocketAddr>) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
     let .Some(at) = address else { return .None }
-    let listener = std.sys.Net.listen(at, std.sys.ListenOptions { reuse_addr: true })?
-    std.Log.info("taking updates from routers", [.Str("dyndns", at.text())])
-    .Some(move listener)
+    .Some(std.sys.Net.listen(at, std.sys.ListenOptions { reuse_addr: true })?)
 }
 
 priv fn close_optional(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
@@ -281,6 +300,14 @@ pub fn reload_all(reason: str) -> CatalogSummary needs { Zones, Telemetry, Updat
     summary
 }
 
+priv fn log_totals() needs { Telemetry, std.Log } {
+    let t = Telemetry.totals()
+    std.Log.info("totals", [
+        .Uint("udp", t.udp), .Uint("tcp", t.tcp), .Uint("ignored", t.ignored), .Uint("limited", t.limited),
+        .Uint("truncated", t.truncated), .Uint("reloads", t.reloads),
+    ])
+}
+
 /// Acts on signals until one asks the server to stop.
 priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, UpdateKeys, AdminAccess, std.Log, std.sys.Signals } fails { std.sys.IoError } {
     loop {
@@ -291,13 +318,7 @@ priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, U
                     StoreError { .. } => continue,
                 }
             },
-            .Some(.Usr1) => {
-                let t = Telemetry.totals()
-                std.Log.info("totals", [
-                    .Uint("udp", t.udp), .Uint("tcp", t.tcp), .Uint("ignored", t.ignored), .Uint("limited", t.limited),
-                    .Uint("truncated", t.truncated), .Uint("reloads", t.reloads),
-                ])
-            },
+            .Some(.Usr1) => log_totals(),
             .Some(_) => return,
             .None => {},
         }

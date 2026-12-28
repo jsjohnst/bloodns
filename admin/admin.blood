@@ -25,6 +25,7 @@ pub struct ZoneStatus {
 pub struct ServerStatus {
     pub started_at_ms: i64,
     pub now_ms: i64,
+    /// Empty if only the nodes of its fleet answer DNS.
     pub dns_address: str,
     pub admin_address: str,
     /// Where routers send updates, empty if they cannot.
@@ -182,6 +183,19 @@ pub struct CopyRequest {
     pub key: str,
 }
 
+/// Names a node of the fleet: letters, digits, dots and hyphens.
+@derive(std.Json)
+pub struct NodeRequest {
+    pub name: str,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct NewNode {
+    pub name: str,
+    /// For `--join-key-file` on the node. Not shown again.
+    pub key: str,
+}
+
 /// Names a zone to sign, or to stop signing.
 @derive(std.Json)
 pub struct SignZoneRequest {
@@ -238,6 +252,10 @@ pub service Admin {
     @http.get(path: "/queries")
     @http.headers(authorization: "Authorization", cookie: "Cookie")
     fn queries_page(authorization: Option<str>, cookie: Option<str>, name: Option<str>, record_type: Option<str>) -> http.Response
+
+    @http.get(path: "/fleet")
+    @http.headers(authorization: "Authorization", cookie: "Cookie")
+    fn fleet_page(authorization: Option<str>, cookie: Option<str>) -> http.Response
 
     @http.get(path: "/access")
     @http.headers(authorization: "Authorization", cookie: "Cookie")
@@ -342,6 +360,19 @@ pub service Admin {
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn remove_dynamic_host(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: DynamicHostRequest) -> http.Response fails { http.Answered }
 
+    /// The nodes of the fleet, and how each of them is doing.
+    @http.get(path: "/api/nodes")
+    fn nodes() -> Vec<NodeView>
+
+    @http.post(path: "/api/new-node")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn new_node(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NodeRequest) -> http.Response fails { http.Answered }
+
+    /// Its key stops working. It goes on serving what it has until its zones expire.
+    @http.post(path: "/api/remove-node")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn remove_node(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NodeRequest) -> http.Response fails { http.Answered }
+
     /// The targets of `ALIAS` records that other servers were asked about.
     @http.get(path: "/api/aliases")
     fn aliases() -> Vec<AliasView>
@@ -397,10 +428,13 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
+/// Where this server answers DNS, empty if only its nodes do.
+priv fn dns_text(info: ServerInfo) -> str { if info.addresses.dns is .Some(at) { at.text() } else { "" } }
+
 /// Where routers send updates, empty if they cannot.
 priv fn dyndns_text(info: ServerInfo) -> str { if info.addresses.dyndns is .Some(at) { at.text() } else { "" } }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, ZoneKeys, Aliases, AdminAccess, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, ZoneKeys, Aliases, Fleet, AdminAccess, std.Log, std.sys.Clock } {
     fn overview(authorization: Option<str>, cookie: Option<str>, minutes: Option<i64>) -> http.Response {
         let facts = zone_facts()
         solid.page("Overview", overview_page(info, facts, shell_for(facts, info, authorization, cookie), std.num.clamp(minutes ?? 60, 1, 10_080)))
@@ -416,13 +450,18 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
     fn zone_page(origin: str, authorization: Option<str>, cookie: Option<str>, known: Option<str>, filter: Option<str>) -> http.Response {
         let name = Name.parse(origin, Name.root()) ?? return http.Response.error_json(404, "no_zone", "there can be no zone of that name")
         let facts = zone_facts()
-        if known is .Some(revision) && revision == zone_revision(facts, name.text()) { return http.Response.no_content() }
-        let page = zone_page(facts, shell_for(facts, info, authorization, cookie), name, filter ?? "")
+        let shell = shell_for(facts, info, authorization, cookie)
+        if known is .Some(revision) && revision == zone_revision(facts, shell, name.text()) { return http.Response.no_content() }
+        let page = zone_page(facts, shell, name, filter ?? "")
         solid.page("Zone", page, if page.found { 200 } else { 404 })
     }
 
     fn queries_page(authorization: Option<str>, cookie: Option<str>, name: Option<str>, record_type: Option<str>) -> http.Response {
         solid.page("Queries", queries_page(shell_for(zone_facts(), info, authorization, cookie), std.text.trim(name ?? ""), record_type ?? "A"))
+    }
+
+    fn fleet_page(authorization: Option<str>, cookie: Option<str>) -> http.Response {
+        solid.page("Fleet", fleet_page(info, shell_for(zone_facts(), info, authorization, cookie)))
     }
 
     fn access_page(authorization: Option<str>, cookie: Option<str>) -> http.Response {
@@ -469,7 +508,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
     }
 
     fn prometheus() -> http.Response {
-        http.Response.text(200, Telemetry.prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
+        http.Response.text(200, "${Telemetry.prometheus()}${Fleet.prometheus(generation_here())}").with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
     }
 
     fn status() -> ServerStatus {
@@ -478,13 +517,13 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         ServerStatus {
             started_at_ms: info.started_at_ms,
             now_ms: std.time.wall_ns() / 1_000_000,
-            dns_address: info.addresses.dns.text(),
+            dns_address: dns_text(info),
             admin_address: info.addresses.admin.text(),
             dyndns_address: dyndns_text(info),
             editable: Zones.is_editable(),
             zone_source: info.zone_source.clone(),
             summary: catalog.with({ c => c.summary() }),
-            totals: Telemetry.totals(),
+            totals: all_totals(),
             backups: Backups.status(),
             zones: catalog.with({ c => c.files.map { f => zone_status(f) } }),
         }
@@ -497,9 +536,9 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         catalog.with({ c => zone_view(c, name) }) ?? fail std.NotFound {}
     }
 
-    fn queries() -> Vec<QueryEvent> { Telemetry.recent() }
+    fn queries() -> Vec<QueryEvent> { all_queries() }
 
-    fn traffic(minutes: i64) -> TrafficView { Telemetry.traffic(std.time.wall_ns() / 1_000_000, info.started_at_ms, minutes) }
+    fn traffic(minutes: i64) -> TrafficView { all_traffic(std.time.wall_ns() / 1_000_000, info.started_at_ms, minutes) }
 
     fn lookup(name: str, record_type: str) -> LookupView fails { http.Answered } {
         look_up(name, record_type) catch { Fault { message } => fail bad_request(message) }
@@ -607,6 +646,26 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             StoreError { message } => fail problem(500, "storage", message, []),
         }
         log_host_change("dynamic host removed", name, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
+    fn nodes() -> Vec<NodeView> { Fleet.list(generation_here()) }
+
+    fn new_node(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NodeRequest) -> http.Response fails { http.Answered } {
+        let key = Fleet.add(request.name) catch {
+            Fault { message } => fail problem(422, "bad_node", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_node_change("node added", request.name, caller_name(authorization, cookie))
+        http.Response.json(200, NewNode { name: request.name.clone(), key: key.text() }).with_header("Cache-Control", "no-store")
+    }
+
+    fn remove_node(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NodeRequest) -> http.Response fails { http.Answered } {
+        try { Fleet.remove(request.name)? } catch {
+            Fault { message } => fail problem(422, "bad_node", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_node_change("node removed", request.name, caller_name(authorization, cookie))
         http.Response.no_content()
     }
 
@@ -753,6 +812,8 @@ priv fn read_host_name(text: str) -> Name needs { Zones } fails { http.Answered 
 }
 
 priv fn log_host_change(what: str, host: Name, by: str) needs { std.Log } { std.Log.info(what, [.Str("host", host.text()), .Str("by", by)]) }
+
+priv fn log_node_change(what: str, node: str, by: str) needs { std.Log } { std.Log.info(what, [.Str("node", node), .Str("by", by)]) }
 
 priv fn log_copy_change(what: str, zone: Name, by: str) needs { std.Log } { std.Log.info(what, [.Str("zone", zone.text()), .Str("by", by)]) }
 

@@ -1,0 +1,167 @@
+/// The handshake `Noise_NNpsk0_25519_ChaChaPoly_SHA256` of the Noise Protocol Framework, revision 34, and the
+/// ciphers that it ends with. Both sides prove that they know the same 32-byte key, and what they say later stays
+/// secret even from someone who learns that key afterwards.
+namespace bloodns
+
+priv const NOISE_NAME: str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256"
+priv const NOISE_TAG_BYTES: u64 = 16
+/// Of a handshake message without a payload.
+pub const HANDSHAKE_BYTES: u64 = 48
+
+/// The other side has another key, or someone changed a message on the way. Also for a message too long to seal.
+@derive(Copy, Eq, Show)
+pub struct NoiseFault {}
+
+/// Seals or opens the messages that go one way. Each has its own number, so that none can be left out, repeated or
+/// put in another place.
+pub struct NoiseCipher {
+    priv key: [u8; 32],
+    priv number: u64,
+}
+
+pub fn NoiseCipher.seal(mut c: NoiseCipher, plain: [u8]) -> Vec<u8> fails { NoiseFault } { c.seal_with([], plain)? }
+
+pub fn NoiseCipher.open(mut c: NoiseCipher, sealed: [u8]) -> Vec<u8> fails { NoiseFault } { c.open_with([], sealed)? }
+
+priv fn NoiseCipher.next_nonce(mut c: NoiseCipher) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..8u64 { nonce[4 + i] = ((c.number >> (8 * i)) & 255).to_u8() }
+    c.number += 1
+    nonce
+}
+
+priv fn NoiseCipher.seal_with(mut c: NoiseCipher, context: [u8], plain: [u8]) -> Vec<u8> fails { NoiseFault } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + NOISE_TAG_BYTES)
+    std.crypto.chacha20_poly1305_seal(c.key, c.next_nonce(), context, plain, mut out) ?? fail NoiseFault {}
+    out.into_vec()
+}
+
+priv fn NoiseCipher.open_with(mut c: NoiseCipher, context: [u8], sealed: [u8]) -> Vec<u8> fails { NoiseFault } {
+    if sealed.len() < NOISE_TAG_BYTES { fail NoiseFault {} }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len())
+    std.crypto.chacha20_poly1305_open(c.key, c.next_nonce(), context, sealed, mut out) ?? fail NoiseFault {}
+    out.into_vec()
+}
+
+/// What both sides have agreed on so far.
+priv struct NoiseState {
+    chain: [u8; 32],
+    hash: [u8; 32],
+    cipher: NoiseCipher,
+}
+
+/// `context` is something that both sides must see alike, though it is no secret.
+priv fn NoiseState.new(psk: [u8; 32], context: [u8]) -> NoiseState {
+    let hash = std.crypto.sha256(std.bytes.of_str(NOISE_NAME))
+    let s = NoiseState { chain: hash, hash, cipher: NoiseCipher { key: [0; 32], number: 0 } }
+    s.mix_hash(context)
+    let made = noise_keys(s.chain, psk, 3)
+    s.chain = made[0]
+    s.mix_hash(made[1])
+    s.cipher = NoiseCipher { key: made[2], number: 0 }
+    s
+}
+
+priv fn NoiseState.mix_hash(mut s: NoiseState, data: [u8]) {
+    let all = s.hash.to_vec()
+    for b in data { all.push(b) }
+    s.hash = std.crypto.sha256(all)
+}
+
+priv fn NoiseState.mix_key(mut s: NoiseState, data: [u8]) {
+    let made = noise_keys(s.chain, data, 2)
+    s.chain = made[0]
+    s.cipher = NoiseCipher { key: made[1], number: 0 }
+}
+
+/// A one-time public key goes in the clear. With a shared key, it counts as key material too.
+priv fn NoiseState.mix_public(mut s: NoiseState, public: [u8]) {
+    s.mix_hash(public)
+    s.mix_key(public)
+}
+
+priv fn NoiseState.seal(mut s: NoiseState, plain: [u8]) -> Vec<u8> fails { NoiseFault } {
+    let sealed = s.cipher.seal_with(s.hash, plain)?
+    s.mix_hash(sealed)
+    sealed
+}
+
+priv fn NoiseState.open(mut s: NoiseState, sealed: [u8]) -> Vec<u8> fails { NoiseFault } {
+    let plain = s.cipher.open_with(s.hash, sealed)?
+    s.mix_hash(sealed)
+    plain
+}
+
+/// The cipher for what the side that began sends, and the one for the other's.
+priv fn NoiseState.split(s: NoiseState) -> (NoiseCipher, NoiseCipher) {
+    let made = noise_keys(s.chain, [], 2)
+    (NoiseCipher { key: made[0], number: 0 }, NoiseCipher { key: made[1], number: 0 })
+}
+
+/// The function HKDF of the framework, §4.3.
+priv fn noise_keys(chain: [u8; 32], data: [u8], count: u8) -> Vec<[u8; 32]> {
+    let key = std.crypto.hmac_sha256(chain, data)
+    let out: Vec<[u8; 32]> = []
+    let last: Vec<u8> = []
+    for i in 1..count + 1 {
+        last.push(i)
+        let made = std.crypto.hmac_sha256(key, last)
+        out.push(made)
+        last = made.to_vec()
+    }
+    out
+}
+
+/// The side that begins, after its first message.
+pub struct NoiseHello {
+    priv state: NoiseState,
+    priv secret: [u8; 32],
+}
+
+/// Begins a handshake: the state, and the message to send. `secret` must be random, and used once.
+pub fn NoiseHello.start(psk: [u8; 32], context: [u8], secret: [u8; 32], payload: [u8]) -> (NoiseHello, Vec<u8>) fails { NoiseFault } {
+    let state = NoiseState.new(psk, context)
+    let public = std.crypto.x25519_public(secret)
+    state.mix_public(public)
+    let message = public.to_vec()
+    for b in state.seal(payload)? { message.push(b) }
+    (NoiseHello { state, secret }, message)
+}
+
+/// Reads the answer: the ciphers to send and to receive with, and its payload.
+pub fn NoiseHello.finish(h: NoiseHello, message: [u8]) -> (NoiseCipher, NoiseCipher, Vec<u8>) fails { NoiseFault } {
+    if message.len() < HANDSHAKE_BYTES { fail NoiseFault {} }
+    let state = h.state.clone()
+    let public = to_array32(message)
+    state.mix_public(public)
+    state.mix_key(std.crypto.x25519_shared(h.secret, public) ?? fail NoiseFault {})
+    let payload = state.open(message[32..])?
+    let (mine, theirs) = state.split()
+    (mine, theirs, payload)
+}
+
+/// What the side that answers makes of a first message. The other side has proven nothing with it yet, for it may be
+/// a copy of an old one: only the first message after the handshake shows that it is there now.
+pub struct NoiseAnswer {
+    pub send: NoiseCipher,
+    pub receive: NoiseCipher,
+    pub payload: Vec<u8>,
+    /// To send back.
+    pub message: Vec<u8>,
+}
+
+/// Answers a handshake. `secret` must be random, and used once.
+pub fn answer_noise(psk: [u8; 32], context: [u8], secret: [u8; 32], message: [u8], payload: [u8]) -> NoiseAnswer fails { NoiseFault } {
+    if message.len() < HANDSHAKE_BYTES { fail NoiseFault {} }
+    let state = NoiseState.new(psk, context)
+    let theirs = to_array32(message)
+    state.mix_public(theirs)
+    let said = state.open(message[32..])?
+    let public = std.crypto.x25519_public(secret)
+    state.mix_public(public)
+    state.mix_key(std.crypto.x25519_shared(secret, theirs) ?? fail NoiseFault {})
+    let answer = public.to_vec()
+    for b in state.seal(payload)? { answer.push(b) }
+    let (receive, send) = state.split()
+    NoiseAnswer { send, receive, payload: said, message: answer }
+}

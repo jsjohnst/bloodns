@@ -17,6 +17,8 @@ pub struct ZoneFile {
     /// When the zone being served was read, in Unix milliseconds.
     pub loaded_at_ms: i64,
     pub state: ZoneState,
+    /// The [[Catalog.generation]] that brought it, 0 until it is in force. While this is the same, so is the zone.
+    pub version: u64 = 0,
 }
 
 pub fn ZoneFile.zone(f: ZoneFile) -> Option<view Zone> from { f } {
@@ -36,6 +38,13 @@ pub fn ZoneFile.error(f: ZoneFile) -> Option<view ZoneError> from { f } {
 /// One immutable load of the zone directory. A reload builds a new one beside it.
 pub struct Catalog {
     pub files: Vec<ZoneFile>,
+    /// Counts the catalogs that were in force since the server started, 0 for one that is not yet.
+    pub generation: u64 = 0,
+    /// When it came into force, on the clock that is never set.
+    pub since_ms: i64 = 0,
+    /// Names that this server should answer for, each with all below it, but cannot now. A node of a fleet has the
+    /// root here until it has its zones.
+    pub unavailable: Vec<Name> = [],
     /// Positions in `files` of the zones being served, by origin.
     priv origins: Map<Name, u64>,
 }
@@ -108,6 +117,12 @@ pub fn Catalog.zone(c: Catalog, origin: Name) -> Option<view Zone> from { c } {
     c.files[i].zone()
 }
 
+/// Where the zone with exactly this origin came from.
+pub fn Catalog.file_of(c: Catalog, origin: Name) -> Option<view ZoneFile> from { c } {
+    let i = c.origins.get_cloned(origin) ?? return .None
+    .Some(c.files[i])
+}
+
 /// The closest zone that contains `name`.
 pub fn Catalog.zone_for(c: Catalog, name: Name) -> Option<view Zone> from { c } {
     let at = name.clone()
@@ -135,6 +150,15 @@ pub fn Catalog.lost_children(c: Catalog) -> Vec<(Name, Name)> {
         if parent.signing is .Some(_) && parent.delegation(child.origin, .A) is .None { out.push((child.origin.clone(), parent.origin.clone())) }
     }
     out
+}
+
+/// Whether the zone that should answer for `name` is one that is missing here. A zone above it that is here must not
+/// answer instead: it would say that the name does not exist.
+pub fn Catalog.is_unavailable(c: Catalog, name: Name, record_type: RecordType) -> bool {
+    if c.unavailable.is_empty() { return false }
+    let .Some(zone) = c.zone_answering(name, record_type) else { return c.unavailable.any({ n => name.is_within(n) }) }
+    let asked = if record_type is .Ds { name.parent() ?? name.clone() } else { name.clone() }
+    c.unavailable.any({ n => asked.is_within(n) && n != zone.origin && n.is_within(zone.origin) })
 }
 
 /// Counts for logs, metrics and the admin interface.
@@ -170,6 +194,9 @@ pub service Zones {
     /// Checks and stores `edit`, notes in the history that `by` asked for it, then serves the result.
     /// A dry run stops after the checks.
     fn edit(origin: Name, edit: ZoneEdit, dry_run: bool, by: str) -> EditSummary fails { EditError }
+    /// Waits until another catalog than the one of generation `seen` is in force, but not much longer than
+    /// `limit_ms`: the generation then.
+    fn wait_change(seen: u64, limit_ms: u64) -> u64
     /// Whether [[Zones.edit]] works at all.
     fn is_editable() -> bool
     /// Up to [[CHANGES_PER_PAGE]] changes with an id below `before`, newest first, to one zone or to all.
@@ -180,21 +207,23 @@ pub service Zones {
 
 /// Zones from the `*.zone` files in `dir`, which are only read.
 pub layer Zones.Directory(dir: str): Zones needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let active: Mutex<Shared<Catalog>> = open_catalog(dir)?
-    defer close_catalog(move active)
+    let active: Mutex<ActiveCatalog> = open_directory(dir)?
+    defer close_active(move active)
     /// Held for a whole reload, so two at once cannot finish out of order.
     let reloading: Mutex<()> = Mutex.new(())
 
-    fn current() -> Shared<Catalog> { active.with { held => held.share() } }
+    fn current() -> Shared<Catalog> { share_active(active) }
+
+    fn wait_change(seen: u64, limit_ms: u64) -> u64 { wait_active(active, seen, limit_ms) }
 
     fn reload() -> CatalogSummary fails { StoreError } {
         reloading.with { _ =>
-            let old = active.with { held => held.share() }
+            let old = share_active(active)
             defer Shared.release(move old)
             let next = old.with { previous => try Catalog.load(dir, previous) } catch {
                 e => fail StoreError { message: "cannot read the zone directory: $e" },
             }
-            swap_catalog(active, move next)
+            swap_active(active, move next)
         }
     }
 
@@ -207,17 +236,52 @@ pub layer Zones.Directory(dir: str): Zones needs { std.sys.Fs, std.sys.Clock } f
     fn change(_id: i64, _limit: u64) -> Option<ChangeRecords> fails { StoreError } { .None }
 }
 
+priv fn open_directory(dir: str) -> Mutex<ActiveCatalog> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } { open_active(Catalog.load(dir, Catalog.empty())?) }
+
+/// The catalog in force.
+priv linear struct ActiveCatalog {
+    catalog: Shared<Catalog>,
+    /// Goes up when another takes its place.
+    replaced: Shared<std.sync.WaitFlag>,
+}
+
+pub fn open_active(move first: Catalog) -> Mutex<ActiveCatalog> needs { std.sys.Clock } { Mutex.new(activate(move first, 0)) }
+
+/// Numbers the catalog, and the zones that are new in it.
+priv fn activate(move next: Catalog, last: u64) -> ActiveCatalog needs { std.sys.Clock } {
+    next.generation = last + 1
+    next.since_ms = steady_ms()
+    for i in 0..next.files.len() { if next.files[i].version == 0 { next.files[i].version = next.generation } }
+    ActiveCatalog { catalog: Shared.new(move next), replaced: Shared.new(std.sync.WaitFlag.new()) }
+}
+
+pub fn share_active(active: Mutex<ActiveCatalog>) -> Shared<Catalog> { active.with { held => held.catalog.share() } }
+
 /// Puts `next` in force.
-priv fn swap_catalog(active: Mutex<Shared<Catalog>>, move next: Catalog) -> CatalogSummary {
+pub fn swap_active(active: Mutex<ActiveCatalog>, move next: Catalog) -> CatalogSummary needs { std.sys.Clock } {
     let summary = next.summary()
-    let replaced = active.with { mut held => std.mem.replace(mut held, Shared.new(move next)) }
-    Shared.release(move replaced)
+    let last = active.with { held => held.catalog.with { c => c.generation } }
+    let replaced = activate(move next, last)
+    let old = active.with { mut held => std.mem.replace(mut held, move replaced) }
+    old.replaced.with { flag => flag.notify_all() }
+    release_active(move old)
     summary
 }
 
-priv fn open_catalog(dir: str) -> Mutex<Shared<Catalog>> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let first = Catalog.load(dir, Catalog.empty())?
-    Mutex.new(Shared.new(move first))
+/// Waits as [[Zones.wait_change]] says.
+pub fn wait_active(active: Mutex<ActiveCatalog>, seen: u64, limit_ms: u64) -> u64 {
+    let flag: Option<Shared<std.sync.WaitFlag>> = active.with { held => if held.catalog.with({ c => c.generation }) == seen { .Some(held.replaced.share()) } else { .None } }
+    if move flag is .Some(replaced) {
+        let _ = replaced.with { f => f.wait_cancel(.Some(limit_ms * 1_000_000)) }
+        Shared.release_with(move replaced, { move f => f.close() })
+    }
+    active.with { held => held.catalog.with { c => c.generation } }
 }
 
-priv fn close_catalog(move active: Mutex<Shared<Catalog>>) { Shared.release(Mutex.into_inner(move active)) }
+priv fn release_active(move a: ActiveCatalog) {
+    let ActiveCatalog { catalog, replaced } = move a
+    Shared.release(move catalog)
+    Shared.release_with(move replaced, { move f => f.close() })
+}
+
+pub fn close_active(move active: Mutex<ActiveCatalog>) { release_active(Mutex.into_inner(move active)) }

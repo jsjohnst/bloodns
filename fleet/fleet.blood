@@ -1,0 +1,479 @@
+/// The nodes of the fleet, as their manager knows them: which may join, and how each of them is doing.
+namespace bloodns
+
+/// Each keeps two or three threads of the manager waiting, and the runtime has room for some 250 on a small machine.
+pub const MAX_NODES: u64 = 32
+/// Over which the rates of a node are worked out.
+priv const RATE_MS: i64 = 10_000
+/// The clock of a node may differ by this much before it counts as wrong. Signatures and logs depend on it.
+priv const MAX_SKEW_MS: i64 = 60_000
+
+/// How far back the page shows how much each node had to do.
+priv const HISTORY_MINUTES: i64 = 60
+/// Connections of one node at once. Earlier ones end by themselves, within seconds.
+priv const MAX_CONNECTIONS: u64 = 3
+/// Two programs that push each other out within this time both run, and it is no restart.
+priv const RIVAL_MS: i64 = 60_000
+/// For how long the database is not read again for the names of strangers.
+priv const REREAD_MS: i64 = 1000
+
+/// Limits for what a node says about itself. Whoever has stolen its key must not be able to upset the manager: sums
+/// of numbers up to these cannot overflow.
+priv const MAX_COUNT: u64 = 1 << 53
+priv const MAX_MINUTE_COUNT: u64 = 1 << 40
+priv const MAX_TEXT: u64 = 2000
+priv const MAX_LISTED: u64 = 100
+/// Calls of a node that are remembered, twice this at most.
+priv const MAX_CALLS: u64 = 20_000
+/// Minutes further back, or further ahead, are left out.
+priv const OLDEST_MINUTE_MS: i64 = 8 * 86_400_000
+priv const NEWEST_MINUTE_MS: i64 = 3_600_000
+
+/// What a node says about itself every second.
+@derive(std.Json, Eq, Show)
+pub struct NodeReport {
+    pub now_ms: i64,
+    pub generation: u64,
+    pub summary: CatalogSummary,
+    pub totals: Totals,
+    pub signatures: SignatureStats,
+    /// Whole minutes and the current one, since the last report.
+    pub minutes: Vec<TrafficPoint>,
+    pub queries: Vec<QueryEvent>,
+}
+
+/// What the admin interface shows of a node.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct NodeView {
+    pub name: str,
+    /// `synced`, `syncing`, `offline`, or `waiting` if it has not joined since the manager started.
+    pub state: str,
+    pub address: str,
+    pub version: str,
+    pub created_at_ms: i64,
+    /// Of its program, by the clock here.
+    pub started_at_ms: i64,
+    pub connected_at_ms: i64,
+    /// When it last said something, 0 if never.
+    pub seen_at_ms: i64,
+    /// Of the zones it serves.
+    pub generation: u64,
+    /// From the last change until the node served it, in milliseconds, or -1 if there was none while it was connected.
+    pub delay_ms: i64,
+    pub queries_per_second: f64,
+    /// On average, to build a reply, lately.
+    pub micros: f64,
+    pub summary: CatalogSummary,
+    pub totals: Totals,
+    pub signatures: SignatureStats,
+    /// Queries in each of the last [[HISTORY_MINUTES]] whole minutes, the latest last.
+    pub history: Vec<u64>,
+    /// What is wrong, though it is connected.
+    pub faults: Vec<str>,
+}
+
+@derive(Copy)
+priv struct NodeSample {
+    at_ms: i64,
+    queries: u64,
+    micros: u64,
+}
+
+priv struct NodeState {
+    key: JoinKey,
+    created_at_ms: i64,
+    /// The connection that counts, 0 for none. A node that calls again gets another.
+    session: u64,
+    address: str,
+    version: str,
+    started_at_ms: i64,
+    connected_at_ms: i64,
+    seen_at_ms: i64,
+    generation: u64,
+    delay_ms: i64,
+    skew_ms: i64,
+    faults: Vec<ZoneFault>,
+    connections: u64,
+    /// [[Greeting.once]] of the latest calls, and of those before them.
+    calls: Map<str, bool>,
+    earlier_calls: Map<str, bool>,
+    /// When programs with this key last pushed each other out, and whether that was the second time in a row.
+    rival_ms: i64,
+    has_rival: bool,
+    /// What an earlier run of the program had counted in the minute in which it ended.
+    before: Option<TrafficPoint>,
+    report: Option<NodeReport>,
+    /// The oldest first, all from the program that runs now.
+    samples: Vec<NodeSample>,
+    traffic: Traffic,
+}
+
+/// A node that is connected.
+pub struct NodeSession {
+    pub name: str,
+    key: JoinKey,
+    pub number: u64,
+    /// Whether another machine seems to use the same key.
+    pub has_rival: bool,
+}
+
+pub service Fleet {
+    /// Whether this server manages nodes at all.
+    fn is_on() -> bool
+    /// All nodes, by name. `generation` is that of the zones here.
+    fn list(generation: u64) -> Vec<NodeView>
+    /// Lets another node join: its key, which is given out only here.
+    fn add(name: str) -> JoinKey fails { Fault, StoreError }
+    /// Ends the connection of the node too.
+    fn remove(name: str) fails { Fault, StoreError }
+    fn find(name: str) -> Option<JoinKey>
+    /// Notes a call of the node with `key`, by its [[Greeting.once]]: whether it is a new one.
+    fn is_new_call(key: JoinKey, once: str) -> bool
+    /// The node has proven that it has `key`. Fails if that is no longer the key of a node.
+    fn joined(key: JoinKey, address: str, hello: NodeHello) -> NodeSession fails { Fault }
+    /// Whether the node may stay: it is still in the list, and has not called again.
+    fn is_current(session: NodeSession) -> bool
+    /// The node serves this generation now. If it got it because of a change, that was `delay_ms` ago.
+    fn applied(session: NodeSession, result: SyncResult, delay_ms: Option<i64>)
+    /// Fails if the report makes no sense.
+    fn reported(session: NodeSession, report: NodeReport) fails { Fault }
+    /// Must be called for every session. Whether it was the connection that counts.
+    fn left(session: NodeSession) -> bool
+    /// Since when there are counts from the nodes.
+    fn since_ms() -> Option<i64>
+    /// What all nodes were asked over the last `minutes`.
+    fn traffic(now_ms: i64, since_ms: i64, minutes: i64) -> TrafficView
+    /// The latest queries to any node, newest first.
+    fn recent() -> Vec<QueryEvent>
+    /// The nodes in the Prometheus text format.
+    fn prometheus(generation: u64) -> str
+}
+
+/// This server has no nodes.
+pub layer Fleet.None: Fleet {
+    fn is_on() -> bool { false }
+    fn list(_generation: u64) -> Vec<NodeView> { [] }
+    fn add(_name: str) -> JoinKey fails { Fault, StoreError } { fail Fault { message: "this server has no nodes; start it with --fleet" } }
+    fn remove(_name: str) fails { Fault, StoreError } { fail Fault { message: "this server has no nodes" } }
+    fn find(_name: str) -> Option<JoinKey> { .None }
+    fn is_new_call(_key: JoinKey, _once: str) -> bool { false }
+    fn joined(_key: JoinKey, _address: str, _hello: NodeHello) -> NodeSession fails { Fault } { fail Fault { message: "this server has no nodes" } }
+    fn is_current(_session: NodeSession) -> bool { false }
+    fn applied(_session: NodeSession, _result: SyncResult, _delay_ms: Option<i64>) {}
+    fn reported(_session: NodeSession, _report: NodeReport) fails { Fault } {}
+    fn left(_session: NodeSession) -> bool { false }
+    fn since_ms() -> Option<i64> { .None }
+    fn traffic(_now_ms: i64, _since_ms: i64, _minutes: i64) -> TrafficView { TrafficView { step_minutes: 1, points: [] } }
+    fn recent() -> Vec<QueryEvent> { [] }
+    fn prometheus(_generation: u64) -> str { "" }
+}
+
+/// The nodes in the database.
+pub layer Fleet.Stored: Fleet needs { sql.Db, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let nodes: Mutex<Vec<NodeState>> = open_nodes()?
+    /// Held while nodes are added or removed. The database may keep them waiting, and `nodes` must not wait. It has
+    /// the time when the database was last read for a name that is not here.
+    let changing: Mutex<Option<i64>> = Mutex.new(.None)
+    let sessions: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let latest: Mutex<Vec<QueryEvent>> = Mutex.new([])
+
+    fn is_on() -> bool { true }
+
+    fn list(generation: u64) -> Vec<NodeView> {
+        let (now_ms, steady) = (std.time.wall_ns() / 1_000_000, steady_ms())
+        nodes.with { all => [n.view(generation, now_ms, steady) for n in all] }
+    }
+
+    fn add(name: str) -> JoinKey fails { Fault, StoreError } {
+        if !is_node_name(name) { fail Fault { message: "a node needs a name of small letters, digits, dots and hyphens, such as ns1" } }
+        changing.with { _ =>
+            let present = stored_nodes()?
+            if present.any({ n => n.key.name == name }) { fail Fault { message: "there is a node $name already" } }
+            if present.len() >= MAX_NODES { fail Fault { message: "a fleet has at most $MAX_NODES nodes" } }
+            let secret = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Fault { message: "the system gives no random bytes" } }
+            let key = JoinKey.new(name, to_array32(secret))
+            let now_ms = std.time.wall_ns() / 1_000_000
+            let stored = std.enc.base64_str(secret, .Standard)
+            try { let _ = sql"INSERT INTO fleet_nodes(name, secret, created_at_ms) VALUES($name, $stored, $now_ms)".exec()? } catch { e => fail StoreError { message: "$e" } }
+            nodes.with { mut all =>
+                all.push(new_node(key, now_ms))
+                all.sort_by({ a, b => a.key.name.cmp(b.key.name) })
+            }
+            key
+        }
+    }
+
+    fn remove(name: str) fails { Fault, StoreError } {
+        changing.with { _ =>
+            if !nodes.with({ all => all.any({ n => n.key.name == name }) }) { fail Fault { message: "there is no node $name" } }
+            try { let _ = sql"DELETE FROM fleet_nodes WHERE name = $name".exec()? } catch { e => fail StoreError { message: "$e" } }
+            nodes.with { mut all => all.retain({ n => n.key.name != name }) }
+        }
+    }
+
+    fn find(name: str) -> Option<JoinKey> {
+        let known: Option<JoinKey> = nodes.with { all =>
+            for n in all { if n.key.name == name { return .Some(n.key.clone()) } }
+            .None
+        }
+        if known is .Some(_) { return known }
+        // Perhaps `--new-node` has added it since this server started.
+        changing.with { mut read_ms =>
+            if read_ms is .Some(ms) && steady_ms() - ms < REREAD_MS { return .None }
+            read_ms = .Some(steady_ms())
+            let stored = stored_nodes() ?? return .None
+            nodes.with { mut all =>
+                for n in stored { if !all.any({ mine => mine.key.name == n.key.name }) { all.push(n.clone()) } }
+                all.sort_by({ a, b => a.key.name.cmp(b.key.name) })
+                for n in all { if n.key.name == name { return .Some(n.key.clone()) } }
+                .None
+            }
+        }
+    }
+
+    fn is_new_call(key: JoinKey, once: str) -> bool {
+        nodes.with { mut all =>
+            let i = all.find_index({ n => n.key.is_same(key) }) ?? return false
+            if all[i].calls.contains(once) || all[i].earlier_calls.contains(once) { return false }
+            if all[i].calls.len() >= MAX_CALLS { all[i].earlier_calls = std.mem.replace(mut all[i].calls, Map.new()) }
+            all[i].calls.insert(once.clone(), true)
+            true
+        }
+    }
+
+    fn joined(key: JoinKey, address: str, hello: NodeHello) -> NodeSession fails { Fault } {
+        if hello.version.len() > 100 || !is_time(hello.started_at_ms) { fail Fault { message: "node ${key.name}: its first message makes no sense" } }
+        let (now_ms, at_ms) = (std.time.wall_ns() / 1_000_000, steady_ms())
+        let session = NodeSession { name: key.name.clone(), key: key.clone(), number: sessions.fetch_add(1, .Relaxed) + 1, has_rival: false }
+        nodes.with { mut all =>
+            // Another node may have got the name since the key was looked up.
+            let i = all.find_index({ n => n.key.is_same(key) }) ?? fail Fault { message: "node ${key.name}: it was removed" }
+            if all[i].connections >= MAX_CONNECTIONS { fail Fault { message: "node ${key.name}: it has too many connections" } }
+            all[i].connections += 1
+            if hello.started_at_ms != all[i].started_at_ms {
+                if all[i].session != 0 {
+                    all[i].has_rival = all[i].rival_ms != 0 && at_ms - all[i].rival_ms < RIVAL_MS
+                    all[i].rival_ms = at_ms
+                } else {
+                    all[i].before = all[i].traffic.latest()
+                }
+            }
+            session.has_rival = all[i].has_rival && at_ms - all[i].rival_ms < RIVAL_MS
+            all[i].session = session.number
+            all[i].address = address.clone()
+            all[i].version = hello.version.clone()
+            all[i].started_at_ms = hello.started_at_ms
+            all[i].connected_at_ms = now_ms
+            all[i].seen_at_ms = now_ms
+            all[i].generation = 0
+            all[i].delay_ms = -1
+            all[i].faults = []
+            all[i].samples = []
+        }
+        session
+    }
+
+    fn is_current(session: NodeSession) -> bool { nodes.with { all => all.any({ n => n.is_in(session) }) } }
+
+    fn applied(session: NodeSession, result: SyncResult, delay_ms: Option<i64>) {
+        nodes.with { mut all =>
+            let i = all.find_index({ n => n.is_in(session) }) ?? return
+            all[i].generation = result.generation
+            all[i].faults = [ZoneFault { origin: cut(f.origin), message: cut(f.message) } for f in result.faults.view_of()[..std.num.min(result.faults.len(), MAX_LISTED)]]
+            if delay_ms is .Some(ms) { all[i].delay_ms = ms }
+        }
+    }
+
+    fn reported(session: NodeSession, report: NodeReport) fails { Fault } {
+        if !report.makes_sense() { fail Fault { message: "its report makes no sense" } }
+        let (now_ms, at_ms) = (std.time.wall_ns() / 1_000_000, steady_ms())
+        let is_known = nodes.with { mut all =>
+            let i = all.find_index({ n => n.is_in(session) }) ?? return false
+            all[i].seen_at_ms = now_ms
+            all[i].skew_ms = report.now_ms - now_ms
+            all[i].samples.push(NodeSample { at_ms, queries: report.totals.udp + report.totals.tcp, micros: report.totals.micros })
+            // The oldest stays while it is needed to look back far enough.
+            while all[i].samples.len() > 2 && at_ms - all[i].samples[1].at_ms >= RATE_MS { all[i].samples = all[i].samples.view_of()[1..].to_vec() }
+            for m in report.minutes {
+                if m.at_ms < now_ms - OLDEST_MINUTE_MS || m.at_ms > now_ms + NEWEST_MINUTE_MS { continue }
+                all[i].traffic.put(if all[i].before is .Some(b) && b.at_ms / 60_000 == m.at_ms / 60_000 { sum_of(m, b) } else { m })
+            }
+            let kept = report.clone()
+            kept.minutes = []
+            kept.queries = []
+            all[i].report = .Some(kept)
+            true
+        }
+        if !is_known || report.queries.is_empty() { return }
+        latest.with { mut events =>
+            let next: Vec<QueryEvent> = []
+            for q in report.queries {
+                // With a wrong clock they would stay on top.
+                if q.at_ms > now_ms + NEWEST_MINUTE_MS { continue }
+                let event = q.clone()
+                event.node = session.name.clone()
+                next.push(event)
+            }
+            for e in events { next.push(e.clone()) }
+            next.sort_by({ a, b => b.at_ms.cmp(a.at_ms) })
+            next.truncate(RECENT_QUERIES)
+            events = next
+        }
+    }
+
+    fn left(session: NodeSession) -> bool {
+        nodes.with { mut all =>
+            if all.find_index({ n => n.key.is_same(session.key) }) is .Some(i) && all[i].connections > 0 { all[i].connections -= 1 }
+            let i = all.find_index({ n => n.is_in(session) }) ?? return false
+            all[i].session = 0
+            true
+        }
+    }
+
+    fn since_ms() -> Option<i64> {
+        nodes.with { all =>
+            let since: Option<i64> = .None
+            for n in all { if n.traffic.first_ms() is .Some(first) { since = .Some(std.num.min(since ?? first, first)) } }
+            since
+        }
+    }
+
+    fn traffic(now_ms: i64, since_ms: i64, minutes: i64) -> TrafficView {
+        nodes.with { all =>
+            let out = Traffic.empty().view(now_ms, since_ms, minutes)
+            for n in all { out.add(n.traffic.view(now_ms, since_ms, minutes)) }
+            out
+        }
+    }
+
+    fn recent() -> Vec<QueryEvent> { latest.with { events => events.clone() } }
+
+    fn prometheus(generation: u64) -> str {
+        let (now_ms, steady) = (std.time.wall_ns() / 1_000_000, steady_ms())
+        let views: Vec<NodeView> = nodes.with { all => [n.view(generation, now_ms, steady) for n in all] }
+        fleet_metrics(views)
+    }
+}
+
+priv fn is_time(ms: i64) -> bool { ms >= 0 && ms <= MAX_COUNT.to_i64() }
+
+priv fn cut(text: str) -> str { if text.len() > MAX_TEXT { "(too long to show)" } else { text.clone() } }
+
+priv fn sum_of(a: TrafficPoint, b: TrafficPoint) -> TrafficPoint {
+    TrafficPoint { at_ms: a.at_ms, queries: std.num.min(a.queries + b.queries, MAX_MINUTE_COUNT), not_found: std.num.min(a.not_found + b.not_found, MAX_MINUTE_COUNT), errors: std.num.min(a.errors + b.errors, MAX_MINUTE_COUNT), limited: std.num.min(a.limited + b.limited, MAX_MINUTE_COUNT) }
+}
+
+/// Whether all of it is in the bounds of what a node can truthfully say.
+pub fn NodeReport.makes_sense(r: NodeReport) -> bool {
+    let (t, s, c) = (r.totals.clone(), r.signatures, r.summary)
+    let counts = [t.udp, t.tcp, t.ignored, t.limited, t.truncated, t.reloads, t.failed_reloads, t.micros, s.reused, s.made, s.held, s.limit, c.zones, c.records, c.broken]
+    let texts_fit = r.queries.all({ q =>
+        let client = q.client.clone() ?? ""
+        is_time(q.at_ms) && q.bytes <= MAX_COUNT && q.micros <= MAX_COUNT && [client, q.transport.clone(), q.name.clone(), q.record_type.clone(), q.code.clone(), q.node.clone()].all({ text => text.len() <= MAX_TEXT })
+    })
+    let last_ms: i64 = -1
+    for m in r.minutes {
+        if m.at_ms <= last_ms { return false }
+        last_ms = m.at_ms
+    }
+    is_time(r.now_ms) && r.minutes.len() <= MAX_MINUTES + 1000 && counts.all({ n => n <= MAX_COUNT })
+        && t.codes.len() <= MAX_LISTED && t.codes.all({ n => n.count <= MAX_COUNT && n.code.len() <= 20 })
+        && r.queries.len() <= RECENT_QUERIES && texts_fit
+        && r.minutes.all({ m => is_time(m.at_ms) && m.queries <= MAX_MINUTE_COUNT && m.not_found <= MAX_MINUTE_COUNT && m.errors <= MAX_MINUTE_COUNT && m.limited <= MAX_MINUTE_COUNT })
+}
+
+priv fn new_node(key: JoinKey, created_at_ms: i64) -> NodeState {
+    NodeState {
+        key: key.clone(), created_at_ms, session: 0, address: "", version: "", started_at_ms: 0, connected_at_ms: 0, seen_at_ms: 0, generation: 0, delay_ms: -1,
+        skew_ms: 0, faults: [], connections: 0, calls: Map.new(), earlier_calls: Map.new(), rival_ms: 0, has_rival: false, before: .None, report: .None, samples: [], traffic: Traffic.empty(),
+    }
+}
+
+priv fn NodeState.is_in(n: NodeState, session: NodeSession) -> bool { n.session != 0 && n.session == session.number && n.key.is_same(session.key) }
+
+priv fn NodeState.view(n: NodeState, generation: u64, now_ms: i64, steady: i64) -> NodeView {
+    let state = if n.session == 0 { if n.seen_at_ms == 0 { "waiting" } else { "offline" } } else if n.generation >= generation { "synced" } else { "syncing" }
+    let (rate, micros): (f64, f64) = (0.0, 0.0)
+    if n.session != 0 && n.samples.len() > 1 {
+        let (first, last) = (n.samples[0], n.samples[n.samples.len() - 1])
+        let queries = (last.queries - std.num.min(first.queries, last.queries)).to_f64()
+        rate = queries * 1000.0 / std.num.max(last.at_ms - first.at_ms, 1).to_f64()
+        if queries > 0.0 { micros = (last.micros - std.num.min(first.micros, last.micros)).to_f64() / queries }
+    }
+    let faults: Vec<str> = if n.session == 0 { [] } else { ["${f.origin} was not taken over: ${f.message}" for f in n.faults] }
+    if n.has_rival && steady - n.rival_ms < RIVAL_MS { faults.push("another machine uses its key too, and the two push each other out") }
+    if n.session != 0 && (n.skew_ms > MAX_SKEW_MS || n.skew_ms < -MAX_SKEW_MS) {
+        let seconds = n.skew_ms / 1000
+        faults.push("its clock is ${if seconds < 0 { -seconds } else { seconds }} seconds ${if seconds < 0 { "behind" } else { "ahead" }}")
+    }
+    let r = n.report ?? empty_report()
+    NodeView {
+        name: n.key.name.clone(), state, address: n.address.clone(), version: n.version.clone(), created_at_ms: n.created_at_ms, started_at_ms: if n.started_at_ms == 0 { 0 } else { n.started_at_ms - n.skew_ms },
+        connected_at_ms: n.connected_at_ms, seen_at_ms: n.seen_at_ms, generation: n.generation, delay_ms: n.delay_ms, queries_per_second: rate, micros,
+        summary: r.summary, totals: r.totals.clone(), signatures: r.signatures, history: n.traffic.history(now_ms, HISTORY_MINUTES), faults,
+    }
+}
+
+priv fn empty_report() -> NodeReport {
+    NodeReport {
+        now_ms: 0, generation: 0, summary: CatalogSummary { zones: 0, records: 0, broken: 0 }, totals: Totals.zero(),
+        signatures: SignatureStats { reused: 0, made: 0, held: 0, limit: 0 }, minutes: [], queries: [],
+    }
+}
+
+pub fn Totals.zero() -> Totals {
+    Totals { udp: 0, tcp: 0, ignored: 0, limited: 0, truncated: 0, reloads: 0, failed_reloads: 0, micros: 0, codes: [CodeCount { code: code.text(), count: 0 } for code in RESPONSE_CODES] }
+}
+
+/// Adds the counts of another server, but not its reloads: a node has none.
+pub fn Totals.add(mut t: Totals, other: Totals) {
+    t.udp += other.udp
+    t.tcp += other.tcp
+    t.ignored += other.ignored
+    t.limited += other.limited
+    t.truncated += other.truncated
+    t.micros += other.micros
+    for c in other.codes {
+        match t.codes.find_index({ mine => mine.code == c.code }) {
+            .Some(i) => t.codes[i].count += c.count,
+            // Only a newer version knows others.
+            .None => {},
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct StoredNode {
+    name: str,
+    secret: str,
+    created_at_ms: i64,
+}
+
+priv fn open_nodes() -> Mutex<Vec<NodeState>> needs { sql.Db } fails { StoreError } { Mutex.new(stored_nodes()?) }
+
+priv fn stored_nodes() -> Vec<NodeState> needs { sql.Db } fails { StoreError } {
+    let rows = sql"SELECT name, secret, created_at_ms FROM fleet_nodes ORDER BY name".query_as<StoredNode>() catch { e => fail StoreError { message: "the nodes of the fleet cannot be read: $e" } }
+    let all: Vec<NodeState> = []
+    for row in rows {
+        let key = JoinKey.parse("${row.name}:${row.secret}") ?? fail StoreError { message: "the node ${row.name} in the database is damaged" }
+        all.push(new_node(key, row.created_at_ms))
+    }
+    all
+}
+
+/// One gauge or counter with a line for each node. Their names need no escapes.
+priv fn push_metric(mut out: str, name: str, kind: str, help: str, nodes: Vec<NodeView>, value: NodeView -> str) {
+    out.push("# HELP bloodns_fleet_$name $help\n# TYPE bloodns_fleet_$name $kind\n")
+    for n in nodes { out.push("bloodns_fleet_$name{node=\"${n.name}\"} ${value(n)}\n") }
+}
+
+priv fn fleet_metrics(nodes: Vec<NodeView>) -> str {
+    let out = ""
+    push_metric(mut out, "node_connected", "gauge", "Whether the node is connected to this manager.", nodes, { n => if n.state == "synced" || n.state == "syncing" { "1" } else { "0" } })
+    push_metric(mut out, "node_synced", "gauge", "Whether the node serves the latest zones.", nodes, { n => if n.state == "synced" { "1" } else { "0" } })
+    push_metric(mut out, "node_faults", "gauge", "Things wrong with a node that is connected.", nodes, { n => "${n.faults.len()}" })
+    push_metric(mut out, "node_last_seen_timestamp_seconds", "gauge", "When the node last reported, 0 if not since the manager started.", nodes, { n => "${n.seen_at_ms / 1000}" })
+    push_metric(mut out, "node_last_delay_seconds", "gauge", "From the last change of a zone until the node served it, -1 if there was none.", nodes, { n => if n.delay_ms < 0 { "-1" } else { "${n.delay_ms.to_f64() / 1000.0}" } })
+    push_metric(mut out, "node_queries_total", "counter", "Queries that the node answered.", nodes, { n => "${n.totals.udp + n.totals.tcp}" })
+    out
+}

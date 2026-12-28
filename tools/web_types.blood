@@ -8,6 +8,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     types.add<bloodns.ZonesPage>("ZonesPage")
     types.add<bloodns.ZonePage>("ZonePage")
     types.add<bloodns.QueriesPage>("QueriesPage")
+    types.add<bloodns.FleetPage>("FleetPage")
+    types.add<bloodns.NewNode>("NewNode")
     types.add<bloodns.AccessPage>("AccessPage")
     types.add<bloodns.ServerPage>("ServerPage")
     types.add<bloodns.ChangeDetail>("ChangeDetail")

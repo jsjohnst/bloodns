@@ -4,7 +4,7 @@ export type OverviewPage = {
   /** What every page needs. */
   "shell": {
     "now_ms": number;
-    /** How the server runs: `static` from zone files, or `live` from a database. */
+    /** How the server runs: `static` from zone files, `live` from a database, or `fleet` as the manager of others. */
     "mode": string;
     /** Whether there is something to see about keys and routers. */
     "has_access": boolean;
@@ -16,6 +16,9 @@ export type OverviewPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
+    /** The nodes of the fleet, and those of them that serve the latest zones. */
+    "nodes": number;
+    "synced_nodes": number;
     /** What the database would not give, so that nothing on the page passes for all there is. */
     "faults": Array<string>;
   };
@@ -41,6 +44,8 @@ export type OverviewPage = {
     "truncated": number;
     "reloads": number;
     "failed_reloads": number;
+    /** Time spent on building replies. */
+    "micros": number;
     "codes": Array<{
       "code": string;
       "count": number;
@@ -62,13 +67,69 @@ export type OverviewPage = {
       "limited": number;
     }>;
   };
+  "nodes": Array<{
+    "name": string;
+    /** `synced`, `syncing`, `offline`, or `waiting` if it has not joined since the manager started. */
+    "state": string;
+    "address": string;
+    "version": string;
+    "created_at_ms": number;
+    /** Of its program, by the clock here. */
+    "started_at_ms": number;
+    "connected_at_ms": number;
+    /** When it last said something, 0 if never. */
+    "seen_at_ms": number;
+    /** Of the zones it serves. */
+    "generation": number;
+    /** From the last change until the node served it, in milliseconds, or -1 if there was none while it was connected. */
+    "delay_ms": number;
+    "queries_per_second": number;
+    /** On average, to build a reply, lately. */
+    "micros": number;
+    /** Counts for logs, metrics and the admin interface. */
+    "summary": {
+      "zones": number;
+      "records": number;
+      /** Files that did not load, including those whose earlier version is still served. */
+      "broken": number;
+    };
+    /** Totals since the server started. */
+    "totals": {
+      "udp": number;
+      "tcp": number;
+      "ignored": number;
+      /** Replies over UDP dropped or cut short, because one network was asking too much. */
+      "limited": number;
+      "truncated": number;
+      "reloads": number;
+      "failed_reloads": number;
+      /** Time spent on building replies. */
+      "micros": number;
+      "codes": Array<{
+        "code": string;
+        "count": number;
+      }>;
+    };
+    /** How much work remembering saves. */
+    "signatures": {
+      /** Signatures that were there already, and those that had to be made. */
+      "reused": number;
+      "made": number;
+      "held": number;
+      "limit": number;
+    };
+    /** Queries in each of the last [[HISTORY_MINUTES]] whole minutes, the latest last. */
+    "history": Array<number>;
+    /** What is wrong, though it is connected. */
+    "faults": Array<string>;
+  }>;
 };
 
 export type ZonesPage = {
   /** What every page needs. */
   "shell": {
     "now_ms": number;
-    /** How the server runs: `static` from zone files, or `live` from a database. */
+    /** How the server runs: `static` from zone files, `live` from a database, or `fleet` as the manager of others. */
     "mode": string;
     /** Whether there is something to see about keys and routers. */
     "has_access": boolean;
@@ -80,6 +141,9 @@ export type ZonesPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
+    /** The nodes of the fleet, and those of them that serve the latest zones. */
+    "nodes": number;
+    "synced_nodes": number;
     /** What the database would not give, so that nothing on the page passes for all there is. */
     "faults": Array<string>;
   };
@@ -149,7 +213,7 @@ export type ZonePage = {
   /** What every page needs. */
   "shell": {
     "now_ms": number;
-    /** How the server runs: `static` from zone files, or `live` from a database. */
+    /** How the server runs: `static` from zone files, `live` from a database, or `fleet` as the manager of others. */
     "mode": string;
     /** Whether there is something to see about keys and routers. */
     "has_access": boolean;
@@ -161,6 +225,9 @@ export type ZonePage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
+    /** The nodes of the fleet, and those of them that serve the latest zones. */
+    "nodes": number;
+    "synced_nodes": number;
     /** What the database would not give, so that nothing on the page passes for all there is. */
     "faults": Array<string>;
   };
@@ -209,7 +276,7 @@ export type QueriesPage = {
   /** What every page needs. */
   "shell": {
     "now_ms": number;
-    /** How the server runs: `static` from zone files, or `live` from a database. */
+    /** How the server runs: `static` from zone files, `live` from a database, or `fleet` as the manager of others. */
     "mode": string;
     /** Whether there is something to see about keys and routers. */
     "has_access": boolean;
@@ -221,6 +288,9 @@ export type QueriesPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
+    /** The nodes of the fleet, and those of them that serve the latest zones. */
+    "nodes": number;
+    "synced_nodes": number;
     /** What the database would not give, so that nothing on the page passes for all there is. */
     "faults": Array<string>;
   };
@@ -264,6 +334,8 @@ export type QueriesPage = {
     "truncated": boolean;
     "bytes": number;
     "micros": number;
+    /** The node of the fleet that answered, empty for this server. */
+    "node": string;
   }>;
   "codes": Array<{
     "code": string;
@@ -271,11 +343,11 @@ export type QueriesPage = {
   }>;
 };
 
-export type AccessPage = {
+export type FleetPage = {
   /** What every page needs. */
   "shell": {
     "now_ms": number;
-    /** How the server runs: `static` from zone files, or `live` from a database. */
+    /** How the server runs: `static` from zone files, `live` from a database, or `fleet` as the manager of others. */
     "mode": string;
     /** Whether there is something to see about keys and routers. */
     "has_access": boolean;
@@ -287,6 +359,102 @@ export type AccessPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
+    /** The nodes of the fleet, and those of them that serve the latest zones. */
+    "nodes": number;
+    "synced_nodes": number;
+    /** What the database would not give, so that nothing on the page passes for all there is. */
+    "faults": Array<string>;
+  };
+  /** Whether this server manages nodes. */
+  "is_on": boolean;
+  /** Where nodes connect. */
+  "address": string;
+  "started_at_ms": number;
+  /** Goes up with every change of the zones since the server started. */
+  "generation": number;
+  "nodes": Array<{
+    "name": string;
+    /** `synced`, `syncing`, `offline`, or `waiting` if it has not joined since the manager started. */
+    "state": string;
+    "address": string;
+    "version": string;
+    "created_at_ms": number;
+    /** Of its program, by the clock here. */
+    "started_at_ms": number;
+    "connected_at_ms": number;
+    /** When it last said something, 0 if never. */
+    "seen_at_ms": number;
+    /** Of the zones it serves. */
+    "generation": number;
+    /** From the last change until the node served it, in milliseconds, or -1 if there was none while it was connected. */
+    "delay_ms": number;
+    "queries_per_second": number;
+    /** On average, to build a reply, lately. */
+    "micros": number;
+    /** Counts for logs, metrics and the admin interface. */
+    "summary": {
+      "zones": number;
+      "records": number;
+      /** Files that did not load, including those whose earlier version is still served. */
+      "broken": number;
+    };
+    /** Totals since the server started. */
+    "totals": {
+      "udp": number;
+      "tcp": number;
+      "ignored": number;
+      /** Replies over UDP dropped or cut short, because one network was asking too much. */
+      "limited": number;
+      "truncated": number;
+      "reloads": number;
+      "failed_reloads": number;
+      /** Time spent on building replies. */
+      "micros": number;
+      "codes": Array<{
+        "code": string;
+        "count": number;
+      }>;
+    };
+    /** How much work remembering saves. */
+    "signatures": {
+      /** Signatures that were there already, and those that had to be made. */
+      "reused": number;
+      "made": number;
+      "held": number;
+      "limit": number;
+    };
+    /** Queries in each of the last [[HISTORY_MINUTES]] whole minutes, the latest last. */
+    "history": Array<number>;
+    /** What is wrong, though it is connected. */
+    "faults": Array<string>;
+  }>;
+};
+
+export type NewNode = {
+  "name": string;
+  /** For `--join-key-file` on the node. Not shown again. */
+  "key": string;
+};
+
+export type AccessPage = {
+  /** What every page needs. */
+  "shell": {
+    "now_ms": number;
+    /** How the server runs: `static` from zone files, `live` from a database, or `fleet` as the manager of others. */
+    "mode": string;
+    /** Whether there is something to see about keys and routers. */
+    "has_access": boolean;
+    /** Whether callers have to sign in. */
+    "login": boolean;
+    "user": string;
+    /** Whether zones can be changed here, and this caller may. */
+    "editable": boolean;
+    /** Whether the zones come from a database. */
+    "has_database": boolean;
+    "zone_source": string;
+    /** The nodes of the fleet, and those of them that serve the latest zones. */
+    "nodes": number;
+    "synced_nodes": number;
     /** What the database would not give, so that nothing on the page passes for all there is. */
     "faults": Array<string>;
   };
@@ -318,7 +486,7 @@ export type ServerPage = {
   /** What every page needs. */
   "shell": {
     "now_ms": number;
-    /** How the server runs: `static` from zone files, or `live` from a database. */
+    /** How the server runs: `static` from zone files, `live` from a database, or `fleet` as the manager of others. */
     "mode": string;
     /** Whether there is something to see about keys and routers. */
     "has_access": boolean;
@@ -330,10 +498,14 @@ export type ServerPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
+    /** The nodes of the fleet, and those of them that serve the latest zones. */
+    "nodes": number;
+    "synced_nodes": number;
     /** What the database would not give, so that nothing on the page passes for all there is. */
     "faults": Array<string>;
   };
   "started_at_ms": number;
+  /** Empty if only the nodes of its fleet answer DNS. */
   "dns_address": string;
   "admin_address": string;
   "dyndns_address": string;

@@ -1,4 +1,4 @@
-import { createEffect, createMemo, For, onSettled, Show, type ParentProps } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show, type ParentProps } from "solid-js";
 import { useHead, type JSX } from "@solidjs/web";
 import { Link } from "blood-solidjs";
 import { isSignedOut, question } from "../lib/session";
@@ -70,6 +70,26 @@ export function autofocus(when = () => true): (el: HTMLElement) => void {
     };
   });
   return el => { element = el; };
+}
+
+/** Something with a secret in it that the server shows only once, and what to do next. */
+export interface Made { title: string; text: string; more?: string }
+
+export function Secret(props: { made: Made; note: string; moreNote?: string; onClose: () => void }) {
+  let text!: HTMLPreElement;
+  const [isCopied, setCopied] = createSignal(false);
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(props.made.text); setCopied(true); setTimeout(() => setCopied(false), 2000); }
+    catch { getSelection()?.selectAllChildren(text); }
+  };
+  return (
+    <div class="editor">
+      <div class="row"><strong>{props.made.title}</strong><span class="grow" /><button type="button" onClick={copy}>{isCopied() ? "Copied" : "Copy"}</button><button type="button" onClick={() => props.onClose()}>Close</button></div>
+      <p>{props.note}</p>
+      <pre class="diff" ref={el => (text = el)}>{props.made.text}</pre>
+      <Show when={props.made.more}><p>{props.moreNote}</p><pre class="diff">{props.made.more}</pre></Show>
+    </div>
+  );
 }
 
 export function Message(props: { text: string; tone?: string }) {

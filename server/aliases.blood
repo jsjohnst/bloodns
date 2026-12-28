@@ -200,6 +200,8 @@ priv enum Here {
     Elsewhere(Name),
     /// It leads round in a circle.
     Endless,
+    /// It is in a zone that should be here and is not.
+    Missing,
 }
 
 /// Follows `name` through the zones here.
@@ -207,6 +209,7 @@ priv fn look_here(catalog: Catalog, name: Name, record_type: RecordType) -> Here
     let at = name.clone()
     let ttl: u32 = 0x7fff_ffff
     for _ in 0..MAX_ALIAS_STEPS {
+        if catalog.is_unavailable(at, record_type) { return .Missing }
         let .Some(zone) = catalog.zone_answering(at, record_type) else { return .Elsewhere(at.clone()) }
         let answer = zone.answer(at, record_type)
         let data: Vec<RecordData> = []
@@ -235,7 +238,7 @@ pub fn fill_alias(catalog: Catalog, answer: Answer, alias: AliasUse, record_type
     let resolved: Option<Resolved> = match look_here(catalog, alias.target, record_type) {
         .Known(r) => .Some(r.clone()),
         .Elsewhere(name) => Aliases.find(name, record_type),
-        .Endless => .None,
+        .Endless | .Missing => .None,
     }
     let .Some(r) = resolved else { return Answer { code: .ServerFailure } }
     let out = answer.clone()
@@ -394,6 +397,7 @@ priv fn leads_back(hops: Vec<Name>, record_type: RecordType) -> bool needs { Zon
         .Known(_) => false,
         .Elsewhere(name) => name != hop,
         .Endless => true,
+        .Missing => false,
     } }) }
 }
 

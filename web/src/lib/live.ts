@@ -3,12 +3,12 @@ import { usePage } from "blood-solidjs";
 import { notify, setConnection, setOutdated, setShell, setSignedOut } from "./session";
 import type { Shell } from "./types";
 
-const EVERY_MS = 2000;
+const USUALLY_EVERY_MS = 2000;
 const TIMEOUT_MS = 8000;
 
 /** What tells one item of a list from another, so that a row keeps its elements, and the focus, when it moves. */
 function identity(item: Record<string, any>): unknown {
-  if ("micros" in item) return undefined;
+  if ("transport" in item) return undefined;
   if ("id" in item) return item.id;
   if ("record_type" in item && "data" in item) return `${item.name} ${item.ttl} ${item.record_type} ${item.data}`;
   if ("status" in item && "signed" in item) return `${item.status.file} ${item.status.origin}`;
@@ -39,10 +39,10 @@ function keepFocus(change: () => void): void {
 }
 
 /**
- * The page's props, kept up to date by asking for the same page again every two seconds. `reload` from
+ * The page's props, kept up to date by asking for the same page again every two seconds, or as often as it says. `reload` from
  * blood-solidjs would load the document when the server does not answer, and lose what is typed.
  */
-export function useLive<P extends { shell: Shell }>(props: P): Live<P> {
+export function useLive<P extends { shell: Shell }>(props: P, everyMs = USUALLY_EVERY_MS): Live<P> {
   const page = usePage();
   const [data, setData] = createStore<P>(() => JSON.parse(JSON.stringify(props)) as P, {} as any, { key: identity });
   createEffect(() => JSON.stringify(data.shell), text => { setShell(JSON.parse(text)); });
@@ -87,7 +87,7 @@ export function useLive<P extends { shell: Shell }>(props: P): Live<P> {
       if (mine === turn) setConnection("lost");
       return mine !== turn;
     } finally {
-      if (mine === turn && !isGone) timer = setTimeout(tick, EVERY_MS);
+      if (mine === turn && !isGone) timer = setTimeout(tick, everyMs);
     }
   };
   const refresh = async () => { await load(); };
@@ -98,7 +98,7 @@ export function useLive<P extends { shell: Shell }>(props: P): Live<P> {
   };
   const tick = () => { if (document.visibilityState === "visible") void refresh(); };
   onSettled(() => {
-    timer = setTimeout(tick, EVERY_MS);
+    timer = setTimeout(tick, everyMs);
     document.addEventListener("visibilitychange", tick);
     return () => { isGone = true; turn++; clearTimeout(timer); document.removeEventListener("visibilitychange", tick); };
   });

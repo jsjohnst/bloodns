@@ -2,7 +2,7 @@
 namespace bloodns
 
 /// A week. It is kept in memory only.
-priv const MAX_MINUTES: u64 = 10_080
+pub const MAX_MINUTES: u64 = 10_080
 /// Points in one chart at most.
 priv const MAX_POINTS: i64 = 180
 
@@ -64,6 +64,53 @@ pub fn Traffic.count_limited(mut t: Traffic, at_ms: i64) {
     t.minutes[i].limited += 1
 }
 
+/// Each minute from `at_ms` on in which something happened.
+pub fn Traffic.since(t: Traffic, at_ms: i64) -> Vec<TrafficPoint> {
+    [TrafficPoint { at_ms: m.at * 60_000, queries: m.queries, not_found: m.not_found, errors: m.errors, limited: m.limited } for m in t.minutes if m.at >= at_ms / 60_000]
+}
+
+/// Takes over what another server counted in one minute. It may be told of the same minute again, later and so
+/// with higher counts.
+pub fn Traffic.put(mut t: Traffic, p: TrafficPoint) {
+    let at = p.at_ms / 60_000
+    // How many are not later than this one.
+    let (i, end): (u64, u64) = (0, t.minutes.len())
+    while i < end {
+        let middle = (i + end) / 2
+        if t.minutes[middle].at > at { end = middle } else { i = middle + 1 }
+    }
+    if i == 0 || t.minutes[i - 1].at != at {
+        t.minutes.insert(i, Minute { at, queries: 0, not_found: 0, errors: 0, limited: 0 }) ?? ()
+        i += 1
+    }
+    let old = t.minutes[i - 1]
+    t.minutes[i - 1] = Minute {
+        at, queries: std.num.max(old.queries, p.queries), not_found: std.num.max(old.not_found, p.not_found),
+        errors: std.num.max(old.errors, p.errors), limited: std.num.max(old.limited, p.limited),
+    }
+    if t.minutes.len() > MAX_MINUTES + 1000 { t.minutes = t.minutes.view_of()[1000..].to_vec() }
+}
+
+/// The latest minute in which something happened.
+pub fn Traffic.latest(t: Traffic) -> Option<TrafficPoint> {
+    if t.minutes.is_empty() { return .None }
+    let m = t.minutes[t.minutes.len() - 1]
+    .Some(TrafficPoint { at_ms: m.at * 60_000, queries: m.queries, not_found: m.not_found, errors: m.errors, limited: m.limited })
+}
+
+/// Adds the counts of `other`, a view of the same time.
+pub fn TrafficView.add(mut v: TrafficView, other: TrafficView) {
+    for p in other.points {
+        for i in 0..v.points.len() {
+            if v.points[i].at_ms != p.at_ms { continue }
+            v.points[i].queries += p.queries
+            v.points[i].not_found += p.not_found
+            v.points[i].errors += p.errors
+            v.points[i].limited += p.limited
+        }
+    }
+}
+
 /// The last `minutes` up to `now_ms`, but nothing before `since_ms`, when counting began.
 pub fn Traffic.view(t: Traffic, now_ms: i64, since_ms: i64, minutes: i64) -> TrafficView {
     let wanted = std.num.clamp(minutes, 1, MAX_MINUTES.to_i64())
@@ -82,4 +129,15 @@ pub fn Traffic.view(t: Traffic, now_ms: i64, since_ms: i64, minutes: i64) -> Tra
         points[at].limited += m.limited
     }
     TrafficView { step_minutes: step, points }
+}
+
+/// The start of the first minute in which something happened.
+pub fn Traffic.first_ms(t: Traffic) -> Option<i64> { if t.minutes.is_empty() { .None } else { .Some(t.minutes[0].at * 60_000) } }
+
+/// How many queries came in each of the last `minutes` whole minutes, the latest last.
+pub fn Traffic.history(t: Traffic, now_ms: i64, minutes: i64) -> Vec<u64> {
+    let out: Vec<u64> = [0 for _ in 0..minutes]
+    let first = now_ms / 60_000 - minutes
+    for m in t.minutes { if m.at >= first && m.at < first + minutes { out[(m.at - first).to_u64()] = m.queries } }
+    out
 }

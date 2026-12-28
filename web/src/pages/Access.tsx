@@ -1,14 +1,11 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import type { AccessPage, NewHost, NewKey } from "../props";
 import type { Host, Key } from "../lib/types";
-import { Action, autofocus, Message, Section, Table, Title } from "../components/ui";
+import { Action, autofocus, Message, Secret, Section, Table, Title, type Made } from "../components/ui";
 import { attempt, createBusy, post } from "../lib/api";
 import { dateTime, splitNames } from "../lib/format";
 import { useLive } from "../lib/live";
 import { ask, isSignedOut, notify } from "../lib/session";
-
-/** Something with a secret in it that the server shows only once. */
-interface Made { title: string; text: string }
 
 export default function Access(props: AccessPage) {
   const { data, refresh } = useLive(props);
@@ -85,22 +82,6 @@ export default function Access(props: AccessPage) {
         </Section>
       </Show>
     </main>
-  );
-}
-
-function Secret(props: { made: Made; note: string; onClose: () => void }) {
-  let text!: HTMLPreElement;
-  const [isCopied, setCopied] = createSignal(false);
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(props.made.text); setCopied(true); setTimeout(() => setCopied(false), 2000); }
-    catch { getSelection()?.selectAllChildren(text); }
-  };
-  return (
-    <div class="editor">
-      <div class="row"><strong>{props.made.title}</strong><span class="grow" /><button type="button" onClick={copy}>{isCopied() ? "Copied" : "Copy"}</button><button type="button" onClick={() => props.onClose()}>Close</button></div>
-      <p>{props.note}</p>
-      <pre class="diff" ref={el => (text = el)}>{props.made.text}</pre>
-    </div>
   );
 }
 
