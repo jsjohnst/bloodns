@@ -180,25 +180,10 @@ A backup holds the zones, and not their history, the login file or the update ke
 
 ## Dynamic DNS
 
-A client can change records by sending a dynamic update (RFC 2136) signed with a TSIG key (RFC 8945). Make a key with BIND's `tsig-keygen`, which macOS includes:
+A client can change records by sending a dynamic update (RFC 2136) signed with a TSIG key (RFC 8945). With `--db`, make a key on the admin page under **Update keys**: give it a name, such as `laptop`, and the names it may change, such as `laptop.example.com`. Each name includes everything below it. The page then shows a key file, this once, to save on the client:
 
 ```sh
-(umask 077; tsig-keygen -a hmac-sha256 laptop > laptop.key)
-```
-
-Copy it into a file for the server, and add an `allow` line with the names it may change. Each name includes everything below it:
-
-```
-key "laptop" {
-    algorithm hmac-sha256;
-    secret "the secret from laptop.key";
-    allow "laptop.example.com";
-};
-```
-
-Start the server with `--db bloodns.db --update-keys update.keys`, then update from the client, which uses its own copy of the key without the `allow` line:
-
-```sh
+(umask 077; cat > laptop.key)      # paste, then press Ctrl-D
 nsupdate -k laptop.key <<'END'
 server 127.0.0.1 5300
 zone example.com
@@ -208,7 +193,19 @@ send
 END
 ```
 
-`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. Each update is carried out once: a copy of it, sent by a client that missed the reply or by someone who captured it, only gets the first result again. An update signed before the server started, or in the same second, is refused with `BADTIME`, since the server may have carried it out before; send it again. A client whose clock runs ahead is not protected across a restart. The file holds secrets, so make it readable only by the server. `SIGHUP` reads it again. The `http` update protocols of commercial Dynamic DNS services are not supported.
+There you can also give a key other names or revoke it, both at once, and see when it was last used. The secrets are in the database. A new database is readable only by the user that runs the server; for one made by an earlier version, run `chmod 600 bloodns.db*`. The admin interface speaks plain HTTP: from another machine, use an SSH tunnel as under [Login](#login).
+
+Keys can come from a file too, with `--update-keys update.keys`, in the syntax of BIND's `tsig-keygen` with an `allow` line. Those are changed in the file, and `SIGHUP` reads it again:
+
+```
+key "laptop" {
+    algorithm hmac-sha256;
+    secret "the secret from tsig-keygen";
+    allow "laptop.example.com";
+};
+```
+
+`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. Each update is carried out once: a copy of it, sent by a client that missed the reply or by someone who captured it, only gets the first result again. An update signed before the server started, or in the same second, is refused with `BADTIME`, since the server may have carried it out before; send it again. A client whose clock runs ahead is not protected across a restart. A key file holds secrets, so make it readable only by the server. The `http` update protocols of commercial Dynamic DNS services are not supported.
 
 ## Signals
 
@@ -236,6 +233,8 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `/api/changes` | the last 50 changes; `?origin=example.com` for one zone, `?before=ID` for older ones |
 | `/api/change?id=ID` | the records a change put in and took out, up to 1000 |
 | `POST /api/reload` | reload the zones |
+| `/api/update-keys` | the update keys, without their secrets |
+| `POST /api/new-update-key`, `/api/limit-update-key`, `/api/revoke-update-key` | make, limit or revoke one, with `--db` |
 | `POST /api/backup` | back up the zones now, with `--backup-dir` |
 | `POST /api/records` | remove and add records as one change |
 | `POST /api/import` | add records in zone file format to a zone, replace the zone or create it |

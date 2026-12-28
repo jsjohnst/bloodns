@@ -128,6 +128,7 @@ pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
             },
             .Busy | .TooOld => .ServerFailure,
             .No => {
+                UpdateKeys.used(k.name, std.time.wall_ns() / 1_000_000)
                 let code = carry_out(message, k, client)
                 SeenUpdates.finish(tsig.mac_text(), code)
                 code
