@@ -6,8 +6,15 @@ priv const MAX_CNAME_CHAIN: u64 = 8
 /// How long a resolver may keep the stand-in reply to an `ANY` query.
 priv const ANY_TTL: u32 = 3600
 
+/// The most bytes that the records of one type at one name may take, to fit in a reply beside the
+/// question.
+priv const MAX_SET_BYTES: u64 = 64_000
+/// What each record in a reply takes besides its data: a pointer to its name, and its type, class, TTL
+/// and length.
+priv const RECORD_BYTES: u64 = 12
+
 /// Why a zone cannot be served: `at` is `FILE:LINE`, or `FILE` when no single line is at fault.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct ZoneError {
     pub at: str,
     pub message: str,
@@ -60,6 +67,18 @@ pub fn Zone.new(file: str, move records: Vec<Record>) -> Zone fails { ZoneError 
     }
     zone.check(file)?
     zone
+}
+
+/// Refuses records that could never be served because no reply can hold them. This is for edits: a
+/// zone file or database that has such records is still served, without them.
+pub fn check_sizes(records: Vec<Record>) fails { Fault } {
+    let sizes: Map<str, u64> = Map.new()
+    for r in records {
+        let set = "${r.owner} ${r.data.record_type().text()}"
+        let size = (sizes.get_cloned(set) ?? 0) + RECORD_BYTES + r.data.least_bytes()
+        if size > MAX_SET_BYTES { fail Fault { message: "$set takes over $MAX_SET_BYTES bytes, too many for a reply" } }
+        sizes.insert(move set, size)
+    }
 }
 
 /// Adds `record`, and an empty node for every name between it and the apex.
@@ -115,6 +134,70 @@ priv fn Zone.check(z: Zone, file: str) fails { ZoneError } {
             fail ZoneError { at: file.clone(), message: "${names[i]} lies below the DNAME at $above" }
         }
     }
+}
+
+/// The data and TTL of one record set, if it exists.
+pub fn Zone.record_set(z: Zone, owner: Name, record_type: RecordType) -> Vec<Record> {
+    let out: Vec<Record> = []
+    if z.nodes.get_view(owner) is .Some(node) && node.set(record_type) is .Some(set) { push_set(mut out, owner, set) }
+    out
+}
+
+/// Adds `record`, whose TTL then holds for its whole set (RFC 2181 §5.2). A zone has one `SOA`, so a
+/// new one replaces it. The result still has to pass [[Zone.new]].
+pub fn Zone.put(mut z: Zone, record: Record) {
+    if record.data is .Soa(_) { let _ = z.remove_set(record.owner, .Soa) }
+    z.insert(record.clone())
+    let node = z.nodes.remove(record.owner) ?? return
+    let record_type = record.data.record_type()
+    if node.sets.find_index({ set => set.record_type == record_type }) is .Some(i) { node.sets[i].ttl = record.ttl }
+    z.nodes.insert(record.owner.clone(), move node)
+}
+
+/// Removes the record with this data, whatever its TTL: whether there was one.
+pub fn Zone.remove(mut z: Zone, owner: Name, data: RecordData) -> bool {
+    let node = z.nodes.remove(owner) ?? return false
+    let removed = false
+    let record_type = data.record_type()
+    if node.sets.find_index({ set => set.record_type == record_type }) is .Some(i) {
+        let before = node.sets[i].data.len()
+        node.sets[i].data = [d.clone() for d in node.sets[i].data if d != data]
+        removed = node.sets[i].data.len() < before
+        if node.sets[i].data.is_empty() { node.sets = [s.clone() for s in node.sets if s.record_type != record_type] }
+    }
+    z.nodes.insert(owner.clone(), move node)
+    removed
+}
+
+/// Removes a whole record set: whether there was one.
+pub fn Zone.remove_set(mut z: Zone, owner: Name, record_type: RecordType) -> bool {
+    let node = z.nodes.remove(owner) ?? return false
+    let found = node.sets.find_index({ set => set.record_type == record_type })
+    if found is .Some(i) { node.sets = [s.clone() for s in node.sets if s.record_type != record_type] }
+    z.nodes.insert(owner.clone(), move node)
+    found is .Some(_)
+}
+
+/// Likely mistakes that are still legal: hosts inside the zone that records point at, but that have
+/// no address or are aliases (RFC 2181 §10.3).
+pub fn Zone.warnings(z: Zone) -> Vec<str> {
+    let out: Vec<str> = []
+    for record in z.records() {
+        let .Some(host) = record.data.target() else { continue }
+        if !host.is_within(z.origin) || host.is_root() || z.delegation(host, .A) is .Some(_) && !(record.data is .Ns(_)) { continue }
+        let what = "${record.owner} ${record.data.record_type().text()} points at $host"
+        if z.redirect(host) is .Some(_) { continue }
+        let .Some(node) = z.node_for(host) else {
+            out.push("$what, which does not exist")
+            continue
+        }
+        if node.set(.Cname) is .Some(_) {
+            out.push("$what, which is an alias")
+        } else if node.set(.A) is .None && node.set(.Aaaa) is .None {
+            out.push("$what, which has no address")
+        }
+    }
+    out
 }
 
 /// The highest zone cut at or above `name`, whose servers must be asked instead. The parent side

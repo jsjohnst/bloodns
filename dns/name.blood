@@ -181,12 +181,18 @@ pub fn Name.text(n: Name) -> str {
     let at: u64 = 0
     while n.wire[at] != 0 {
         let end = at + 1 + n.wire[at].to_u64()
-        for i in at + 1..end { push_escaped(mut out, n.wire[i], '.') }
+        for i in at + 1..end {
+            // These have a meaning of their own in a zone file.
+            if has_zone_file_meaning(n.wire[i]) { out.push_byte('\\') }
+            push_escaped(mut out, n.wire[i], '.')
+        }
         out.push_byte('.')
         at = end
     }
     std.text.from_utf8_lossy(out)
 }
+
+priv fn has_zone_file_meaning(b: u8) -> bool { b == '"' || b == '(' || b == ')' || b == ';' || b == '@' || b == '$' }
 
 /// Appends `b` as master-file text, escaping `special`, the backslash and unprintable bytes.
 pub fn push_escaped(mut out: std.bytes.Bytes, b: u8, special: u8) {

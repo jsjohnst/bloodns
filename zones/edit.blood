@@ -1,0 +1,136 @@
+/// Changes to a zone. Each is worked out on a copy and checked as a whole, so a zone is never served or
+/// stored half changed.
+namespace bloodns
+
+pub enum ZoneEdit {
+    /// Takes out `remove`, each of which must be there, then puts in `add`.
+    Change { remove: Vec<Record>, add: Vec<Record> },
+    /// Adds `records`, or with `replace` makes them the whole zone, creating it if need be.
+    Import { records: Vec<Record>, replace: bool },
+    /// Drops the zone.
+    Delete,
+}
+
+@derive(Eq, Show)
+pub enum EditError {
+    /// The zones come from zone files, which this server only reads.
+    ReadOnly,
+    NoZone,
+    /// A record to be removed is not there, perhaps because someone else changed it.
+    Missing { record: str },
+    /// The zone would be broken.
+    Invalid { message: str },
+    Storage { message: str },
+}
+
+/// What an edit did, or with a dry run would do.
+@derive(std.Json, Eq, Show)
+pub struct EditSummary {
+    pub added: u64,
+    pub removed: u64,
+    /// The zone's serial afterwards, 0 if it was dropped.
+    pub serial: u32,
+    pub warnings: Vec<str>,
+}
+
+/// Works out the zone that `edit` leaves, or `None` if it drops the zone. `old` is the zone now.
+pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option<Zone> fails { EditError } {
+    let next: Zone = match edit {
+        .Delete => {
+            if old is .None { fail .NoZone }
+            return .None
+        },
+        .Import { records, replace } => match old {
+            .Some(zone) if !replace => {
+                check_sizes(records) catch { Fault { message } => fail .Invalid { message } }
+                let next = zone.clone()
+                for record in records { next.put(record) }
+                next
+            },
+            _ => {
+                if old is .None && !replace { fail .NoZone }
+                let all = [r.clone() for r in records]
+                // A replacement may leave out the SOA and so keep the one there is.
+                if old is .Some(zone) && !all.any({ r => r.data is .Soa(_) }) {
+                    for soa in zone.record_set(origin, .Soa) { all.push(soa.clone()) }
+                }
+                build(origin, move all)?
+            },
+        },
+        .Change { remove, add } => {
+            let .Some(zone) = old else { fail .NoZone }
+            let next = zone.clone()
+            for record in remove {
+                if !next.remove(record.owner, record.data) { fail .Missing { record: record.text() } }
+            }
+            for record in add { next.put(record) }
+            next
+        },
+    }
+    let records = next.records()
+    if old is .Some(zone) { advance_serial(mut records, zone) }
+    .Some(build(origin, move records)?)
+}
+
+priv fn build(origin: Name, move records: Vec<Record>) -> Zone fails { EditError } {
+    check_sizes(records) catch { Fault { message } => fail .Invalid { message } }
+    let zone = Zone.new("zone", move records) catch { e => fail .Invalid { message: e.message } }
+    if zone.origin != origin { fail .Invalid { message: "the SOA record is at ${zone.origin}, not at $origin" } }
+    zone
+}
+
+/// Whether serial `a` is newer than `b`, on a number line that wraps round (RFC 1982).
+pub fn is_newer_serial(a: u32, b: u32) -> bool {
+    let ahead = a.wrapping_sub(b)
+    ahead != 0 && ahead < 0x8000_0000
+}
+
+/// Raises the serial past the one in `old` if the records changed and the edit did not do so itself.
+priv fn advance_serial(mut records: Vec<Record>, old: Zone) {
+    if !has_changed(records, old.records()) { return }
+    for i in 0..records.len() {
+        if records[i].data is .Soa(soa) {
+            if is_newer_serial(soa.serial, old.soa.serial) { return }
+            let next = soa.clone()
+            next.serial = old.soa.serial.wrapping_add(1)
+            // Zero has a special meaning to some servers.
+            if next.serial == 0 { next.serial = 1 }
+            records[i].data = .Soa(next)
+            return
+        }
+    }
+}
+
+/// `z` as the next version of `old`, with a newer serial, or `None` if it holds nothing new.
+pub fn Zone.following(z: Zone, old: Zone) -> Option<Zone> fails { ZoneError } {
+    let records = z.records()
+    if !is_newer_serial(z.soa.serial, old.soa.serial) {
+        let same = records.clone()
+        for i in 0..same.len() {
+            if same[i].data is .Soa(soa) {
+                let kept = soa.clone()
+                kept.serial = old.soa.serial
+                same[i].data = .Soa(kept)
+            }
+        }
+        if !has_changed(same, old.records()) { return .None }
+    }
+    advance_serial(mut records, old)
+    .Some(Zone.new("zone", move records)?)
+}
+
+priv fn has_changed(new: Vec<Record>, old: Vec<Record>) -> bool {
+    let (added, removed) = difference(new, old)
+    !added.is_empty() || !removed.is_empty()
+}
+
+/// The records only in `new`, and those only in `old`. A record with another TTL counts as both.
+pub fn difference(new: Vec<Record>, old: Vec<Record>) -> (Vec<Record>, Vec<Record>) {
+    (only_in(new, old), only_in(old, new))
+}
+
+priv fn only_in(these: Vec<Record>, those: Vec<Record>) -> Vec<Record> {
+    let known: Map<str, bool> = Map.new()
+    for record in those { known.insert(record.text(), true) }
+    [r.clone() for r in these if !known.contains(r.text())]
+}

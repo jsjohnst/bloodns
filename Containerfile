@@ -24,7 +24,8 @@ RUN blood --frozen build -o /bloodns
 
 FROM docker.io/library/debian:trixie-slim
 RUN useradd --system --no-create-home --shell /usr/sbin/nologin bloodns \
- && mkdir -p /etc/bloodns/zones
+ && mkdir -p /etc/bloodns/zones \
+ && install -d -o bloodns -g bloodns /var/lib/bloodns
 COPY --from=build /bloodns /usr/local/bin/bloodns
 USER bloodns
 EXPOSE 5300/udp 5300/tcp 8053/tcp

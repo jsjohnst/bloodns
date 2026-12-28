@@ -25,7 +25,9 @@ pub struct ServerStatus {
     pub now_ms: i64,
     pub dns_address: str,
     pub admin_address: str,
-    pub zone_dir: str,
+    pub zone_source: str,
+    /// Whether zones can be changed here.
+    pub editable: bool,
     pub summary: CatalogSummary,
     pub totals: Totals,
     pub zones: Vec<ZoneStatus>,
@@ -43,6 +45,40 @@ pub struct RecordView {
 pub struct ZoneView {
     pub origin: str,
     pub records: Vec<RecordView>,
+}
+
+/// Records to take out and put in, as one change. Names may be relative to the zone.
+@derive(std.Json, Eq, Show)
+pub struct RecordsEdit {
+    pub origin: str,
+    pub remove: Vec<RecordView>,
+    pub add: Vec<RecordView>,
+    /// Only check, and say what would happen.
+    pub dry_run: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImportRequest {
+    pub origin: str,
+    /// Zone file text, without `$$INCLUDE`.
+    pub text: str,
+    /// Make this the whole zone, creating it if need be, instead of adding to it.
+    pub replace: bool,
+    pub dry_run: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ZoneRequest {
+    pub origin: str,
+}
+
+/// Why an edit was turned down.
+@derive(std.Json, Eq, Show)
+pub struct Problem {
+    pub code: str,
+    pub message: str,
+    /// Each bad line of an import.
+    pub lines: Vec<ZoneError>,
 }
 
 /// What a client asking this question would be told.
@@ -79,17 +115,33 @@ pub service Admin {
     @http.get(path: "/api/lookup")
     fn lookup(name: str, record_type: str) -> LookupView fails { http.Answered }
 
+    /// The zone as a zone file.
+    @http.get(path: "/api/export")
+    fn export(origin: str) -> http.Response fails { std.NotFound }
+
+    @http.post(path: "/api/records")
+    @http.headers(_requested_by: "X-Requested-By")
+    fn edit_records(_requested_by: str, edit: RecordsEdit) -> EditSummary fails { http.Answered }
+
+    @http.post(path: "/api/import", max_body: 16_000_000)
+    @http.headers(_requested_by: "X-Requested-By")
+    fn import(_requested_by: str, request: ImportRequest) -> EditSummary fails { http.Answered }
+
+    @http.post(path: "/api/delete-zone")
+    @http.headers(_requested_by: "X-Requested-By")
+    fn delete_zone(_requested_by: str, request: ZoneRequest) -> EditSummary fails { http.Answered }
+
     /// Another site's page cannot send the header without a CORS preflight, which this server never
     /// grants. [[Admin.HostCheck]] stops a site that passes itself off as this one.
     @http.post(path: "/api/reload")
     @http.headers(_requested_by: "X-Requested-By")
-    fn reload(_requested_by: str) -> CatalogSummary fails { std.sys.IoError }
+    fn reload(_requested_by: str) -> CatalogSummary fails { http.Answered }
 }
 
 /// What the server was started with, for the status page.
 pub struct ServerInfo {
     pub addresses: Addresses,
-    pub zone_dir: str,
+    pub zone_source: str,
     pub started_at_ms: i64,
 }
 
@@ -116,7 +168,8 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, std.Log,
             now_ms: std.time.wall_ns() / 1_000_000,
             dns_address: info.addresses.dns.text(),
             admin_address: info.addresses.admin.text(),
-            zone_dir: info.zone_dir.clone(),
+            editable: Zones.is_editable(),
+            zone_source: info.zone_source.clone(),
             summary: catalog.with({ c => c.summary() }),
             totals: Telemetry.totals(),
             zones: catalog.with({ c => c.files.map { f => zone_status(f) } }),
@@ -142,7 +195,38 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, std.Log,
         catalog.with { c => lookup_view(answer_question(c, owner, wanted, CLASS_IN)) }
     }
 
-    fn reload(_requested_by: str) -> CatalogSummary fails { std.sys.IoError } { reload_zones("admin")? }
+    fn export(origin: str) -> http.Response fails { std.NotFound } {
+        let name = Name.parse(origin, Name.root()) ?? fail std.NotFound {}
+        let catalog = Zones.current()
+        defer Shared.release(move catalog)
+        let lines = catalog.with({ c => zone_lines(c, name) }) ?? fail std.NotFound {}
+        http.Response.text(200, std.text.join(lines, "\n"))
+    }
+
+    fn edit_records(_requested_by: str, edit: RecordsEdit) -> EditSummary fails { http.Answered } {
+        let origin = read_origin(edit.origin)?
+        let change: ZoneEdit = .Change { remove: read_inputs(origin, edit.remove)?, add: read_inputs(origin, edit.add)? }
+        change_zone(origin, change, edit.dry_run)?
+    }
+
+    fn import(_requested_by: str, request: ImportRequest) -> EditSummary fails { http.Answered } {
+        let origin = read_origin(request.origin)?
+        let records = read_records(request.text, origin) catch {
+            BadLines { faults } => fail problem(422, "bad_lines", "Nothing was imported, because some lines are wrong", faults),
+        }
+        if records.is_empty() { fail problem(422, "empty", "there are no records to import", []) }
+        change_zone(origin, .Import { records, replace: request.replace }, request.dry_run)?
+    }
+
+    fn delete_zone(_requested_by: str, request: ZoneRequest) -> EditSummary fails { http.Answered } {
+        change_zone(read_origin(request.origin)?, .Delete, false)?
+    }
+
+    fn reload(_requested_by: str) -> CatalogSummary fails { http.Answered } {
+        reload_zones("admin") catch {
+            StoreError { message } => fail http.Answered { answer: http.Response.error_json(500, "storage", message) },
+        }
+    }
 }
 
 /// Refuses requests addressed to a host name other than `localhost`. Without this, a hostile site
@@ -167,6 +251,50 @@ priv fn is_safe_host(host: str) -> bool {
 
 priv fn bad_request(message: str) -> http.Answered {
     http.Answered { answer: http.Response.error_json(400, "bad_request", message) }
+}
+
+priv fn problem(status: u16, code: str, message: str, lines: Vec<ZoneError>) -> http.Answered {
+    http.Answered { answer: http.Response.json(status, Problem { code: code.clone(), message: message.clone(), lines: lines.clone() }) }
+}
+
+priv fn read_origin(text: str) -> Name fails { http.Answered } {
+    let origin = Name.parse(text, Name.root()) catch { e => fail problem(422, "bad_zone", "bad zone name: $e", []) }
+    if origin.is_root() { fail problem(422, "bad_zone", "the root zone cannot be edited", []) }
+    origin
+}
+
+priv fn read_inputs(origin: Name, inputs: Vec<RecordView>) -> Vec<Record> fails { http.Answered } {
+    let out: Vec<Record> = []
+    for r in inputs {
+        out.push(parse_record(origin, r.name, r.ttl, r.record_type, r.data) catch {
+            Fault { message } => fail problem(422, "bad_record", message, []),
+        })
+    }
+    out
+}
+
+priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool) -> EditSummary
+    needs { Zones, Telemetry, std.Log }
+    fails { http.Answered }
+{
+    edit_zone(origin, edit, dry_run, "admin") catch {
+        EditError.ReadOnly => fail problem(409, "read_only", "the zones come from zone files; start the server with --db to edit them here", []),
+        EditError.NoZone => fail problem(404, "no_zone", "this server has no zone $origin", []),
+        EditError.Missing { record } => fail problem(409, "changed", "this record is no longer there: $record", []),
+        EditError.Invalid { message } => fail problem(422, "invalid", message, []),
+        EditError.Storage { message } => fail problem(500, "storage", message, []),
+    }
+}
+
+/// The zone at `origin` as zone file text, the SOA first.
+priv fn zone_lines(catalog: Catalog, origin: Name) -> Option<Vec<str>> {
+    let .Some(zone) = catalog.zone(origin) else { return .None }
+    let lines: Vec<str> = ["$$ORIGIN $origin"]
+    let records = zone.records()
+    for r in records { if r.data is .Soa(_) { lines.push(r.text()) } }
+    for r in records { if !(r.data is .Soa(_)) { lines.push(r.text()) } }
+    lines.push("")
+    .Some(lines)
 }
 
 priv fn zone_status(f: ZoneFile) -> ZoneStatus {

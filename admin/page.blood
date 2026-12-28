@@ -55,6 +55,19 @@ td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabul
 .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
 form { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .8rem; }
 form input { flex: 1 1 16rem; font-family: var(--mono); }
+#export { color: var(--accent); text-underline-offset: 3px; }
+fieldset { border: 0; margin: 0 0 .6rem; padding: 0; display: flex; flex-wrap: wrap; gap: .3rem 1.2rem; }
+textarea { width: 100%; min-height: 11rem; font: .85rem/1.5 var(--mono); color: inherit; background: var(--panel); border: 1px solid var(--rule); border-radius: 5px; padding: .6rem; margin-bottom: .6rem; }
+.editor { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem; margin-bottom: .8rem; }
+.editor form { margin: 0; align-items: end; }
+.editor label { display: grid; gap: .2rem; font-size: .85rem; color: var(--quiet); }
+.editor label input { color: var(--ink); font-size: .95rem; }
+.editor .name { flex: 2 1 11rem; } .editor .ttl { flex: 0 1 7rem; } .editor .type { flex: 0 1 7rem; } .editor .data { flex: 4 1 18rem; }
+.editor .ttl input, .editor .type input { width: 100%; }
+.message { margin: .6rem 0 0; white-space: pre-line; }
+.message:empty { display: none; }
+td.actions { white-space: nowrap; text-align: right; }
+td.actions button + button { margin-left: .9rem; }
 .row { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
 </style>
 </head>
@@ -70,18 +83,53 @@ form input { flex: 1 1 16rem; font-family: var(--mono); }
   <div id="notice" role="alert" hidden></div>
   <section aria-label="Totals"><dl class="facts" id="totals"></dl></section>
   <section>
-    <h2>Zones</h2>
+    <div class="row"><h2>Zones</h2><span class="grow"></span><button id="import-open" hidden>Import records</button></div>
     <div class="scroll"><table>
-      <thead><tr><th>Zone</th><th>File</th><th>State</th><th class="n">Serial</th><th class="n">Records</th><th>Loaded</th></tr></thead>
+      <thead><tr><th>Zone</th><th>Source</th><th>State</th><th class="n">Serial</th><th class="n">Records</th><th>Loaded</th></tr></thead>
       <tbody id="zones"></tbody>
     </table></div>
   </section>
+  <section id="import-section" hidden>
+    <div class="row"><h2>Import records</h2><span class="grow"></span><button id="import-close">Close</button></div>
+    <form id="import">
+      <input name="origin" aria-label="Zone" placeholder="Zone, such as example.com" list="zone-names" required autocomplete="off" spellcheck="false">
+      <input name="file" type="file" aria-label="Zone file to load into the box below">
+      <textarea name="text" aria-label="Records in zone file format" required spellcheck="false" placeholder="$TTL 1h&#10;www   A      192.0.2.80&#10;mail  A      192.0.2.25&#10;@     MX 10  mail"></textarea>
+      <fieldset>
+        <label><input type="radio" name="mode" value="add" checked> Add to the zone</label>
+        <label><input type="radio" name="mode" value="replace"> Replace the whole zone, or create it</label>
+      </fieldset>
+      <button type="submit" value="check">Check only</button>
+      <button type="submit" value="import" class="main">Import</button>
+    </form>
+    <datalist id="zone-names"></datalist>
+    <p class="message" id="import-message" role="status"></p>
+  </section>
   <section id="records-section" hidden>
-    <div class="row"><h2 id="records-title"></h2><span class="grow"></span><button id="records-close">Close</button></div>
+    <div class="row"><h2 id="records-title"></h2><span class="grow"></span>
+      <input id="records-filter" aria-label="Filter records" placeholder="Filter" autocomplete="off" spellcheck="false">
+      <a id="export" download>Export</a>
+      <button id="record-add" hidden>Add record</button>
+      <button id="zone-delete" hidden>Delete zone</button>
+      <button id="records-close">Close</button>
+    </div>
+    <div class="editor" id="editor" hidden>
+      <form id="record">
+        <label class="name">Name<input name="name" required autocomplete="off" spellcheck="false"></label>
+        <label class="type">Type<input name="record_type" list="types" required autocomplete="off" spellcheck="false"></label>
+        <label class="ttl">TTL, seconds<input name="ttl" type="number" min="0" max="2147483647" required></label>
+        <label class="data">Data<input name="data" autocomplete="off" spellcheck="false"></label>
+        <button class="main">Save</button>
+        <button type="button" id="record-cancel">Cancel</button>
+      </form>
+      <datalist id="types"></datalist>
+      <p class="message bad" id="record-message" role="alert"></p>
+    </div>
     <div class="scroll tall"><table>
-      <thead><tr><th>Name</th><th class="n">TTL</th><th>Type</th><th>Data</th></tr></thead>
+      <thead><tr><th>Name</th><th class="n">TTL</th><th>Type</th><th>Data</th><th></th></tr></thead>
       <tbody id="records"></tbody>
     </table></div>
+    <p class="quiet" id="records-note"></p>
   </section>
   <section>
     <h2>Look up a name</h2>
@@ -119,9 +167,19 @@ form input { flex: 1 1 16rem; font-family: var(--mono); }
 const $ = id => document.getElementById(id);
 const number = n => n.toLocaleString();
 const time = ms => new Date(ms).toLocaleTimeString();
-const TYPES = ["A", "AAAA", "NS", "CNAME", "DNAME", "SOA", "MX", "TXT", "SRV", "CAA", "PTR", "DS", "ANY"];
+const HINTS = {
+  A: "192.0.2.80", AAAA: "2001:db8::80", CNAME: "www", DNAME: "other.example.", MX: "10 mail", TXT: "\"some text\"", NS: "ns1",
+  SRV: "0 5 5060 host", CAA: "0 issue \"ca.example.net\"", PTR: "host.example.com.", SOA: "ns1 hostmaster 1 2h 30m 2w 5m", DS: "\\# length hex",
+};
+const TYPES = Object.keys(HINTS);
+const MOST_ROWS = 500;
 const CODE_CLASS = { NOERROR: "good", NXDOMAIN: "warn", REFUSED: "warn" };
 let queries = [];
+let editable = false;
+let asked = 0; // counts requests for a zone, so that a late reply is dropped
+let pending = 0; // requests for a zone still under way
+let open = null; // the zone on show: { origin, records }
+let editing = null; // the record being replaced, or null for a new one
 
 function cell(value, className) {
   const td = document.createElement("td");
@@ -162,8 +220,19 @@ async function get(path, options) {
   const text = await reply.text();
   let body = null;
   try { body = JSON.parse(text); } catch { /* an error page, reported by status below */ }
-  if (!reply.ok) throw new Error((body && (body.message || body.detail)) || `The server answered ${reply.status}`);
+  if (!reply.ok) {
+    const lines = (body && body.lines || []).map(l => `\n${l.at.replace(/^line:/, "Line ")}: ${l.message}`).join("");
+    throw new Error(((body && (body.message || body.detail)) || `The server answered ${reply.status}`) + lines);
+  }
   return body;
+}
+const post = (path, value) => get(path, { method: "POST", headers: { "X-Requested-By": "admin-page", "Content-Type": "application/json" }, body: JSON.stringify(value) });
+const count = (n, what) => `${number(n)} ${what}${n === 1 ? "" : "s"}`;
+/// What an edit did, in words. The SOA counts as one in and one out when its serial goes up.
+function outcome(s, verb) {
+  const warnings = s.warnings.map(w => "\nWarning: " + w).join("");
+  if (!s.added && !s.removed) return "Nothing to change." + warnings;
+  return `${verb} ${count(s.added, "record")} in, ${count(s.removed, "record")} out, serial ${s.serial}.${warnings}`;
 }
 function duration(ms) {
   const s = Math.floor(ms / 1000), d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
@@ -185,7 +254,7 @@ function showStatus(s) {
     ["Uptime", duration(s.now_ms - s.started_at_ms)],
   ]);
   facts($("codes"), t.codes.map(c => [c.code, number(c.count)]));
-  facts($("setup"), [["DNS", s.dns_address], ["Admin", s.admin_address], ["Zone directory", s.zone_dir], ["Started", new Date(s.started_at_ms).toLocaleString()]]);
+  facts($("setup"), [["DNS", s.dns_address], ["Admin", s.admin_address], ["Zones from", s.zone_source], ["Started", new Date(s.started_at_ms).toLocaleString()]]);
   fill($("zones"), s.zones.map(z => {
     let name = "not loaded";
     if (z.origin) {
@@ -193,21 +262,105 @@ function showStatus(s) {
       name.className = "link";
       name.textContent = z.origin;
       name.onclick = () => showZone(z.origin);
+      // Someone else changed the zone on show.
+      if (!pending && open && open.origin === z.origin && serialOf(open) !== z.serial) showZone(z.origin);
+    } else if (s.editable && z.file.startsWith("database: ")) {
+      const origin = z.file.slice("database: ".length);
+      name = action("not loaded, delete", "Delete the broken zone " + origin, () => deleteZone(origin, ", which did not load"));
     }
     const state = document.createElement("span");
     state.className = { current: "good", stale: "warn", failed: "bad" }[z.state];
     state.textContent = z.error ? `${z.state}: ${z.error}` : z.state;
     return row(cell(name), cell(z.file), cell(state), cell(z.origin ? z.serial : "", "n"), cell(number(z.records), "n"), cell(time(z.loaded_at_ms)));
-  }), 6, "No .zone files in the zone directory");
+  }), 6, s.editable ? "The database holds no zones yet: import one" : "No .zone files in the zone directory");
+  editable = s.editable;
+  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = !editable;
+  $("zone-names").replaceChildren(...s.zones.filter(z => z.origin).map(z => new Option(z.origin)));
 }
 async function showZone(origin) {
+  const turn = ++asked;
+  pending++;
   try {
     const zone = await get("/api/zone?origin=" + encodeURIComponent(origin));
+    if (turn !== asked) return;
+    const isNew = !open || open.origin !== zone.origin;
+    // The top of the zone first, then by name from the right, so that hosts sort under their domain.
+    const key = r => (r.record_type === "SOA" ? "0" : "1") + r.name.split(".").reverse().join(".") + " " + r.record_type;
+    zone.records = zone.records.map(r => [key(r), r]).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0).map(x => x[1]);
+    open = zone;
+    if (isNew) { closeEditor(); $("records-filter").value = ""; }
     $("records-title").textContent = "Records in " + zone.origin;
-    fill($("records"), zone.records.map(r => row(cell(r.name), cell(r.ttl, "n"), cell(r.record_type), cell(r.data))), 4, "No records");
+    $("export").href = "/api/export?origin=" + encodeURIComponent(zone.origin);
+    $("export").download = zone.origin + "zone";
+    showRecords();
     $("records-section").hidden = false;
-    $("records-section").scrollIntoView({ block: "nearest" });
-  } catch (e) { notify(e.message, "bad"); }
+    if (isNew) $("records-section").scrollIntoView({ block: "nearest" });
+  } catch (e) { if (turn === asked) notify(e.message, "bad"); }
+  finally { pending--; }
+}
+function closeZone() { asked++; open = null; $("records-section").hidden = true; closeEditor(); }
+/// Shows what an edit of `origin` left, unless the user has moved on.
+async function afterEdit(origin) {
+  if (open && open.origin === origin) await showZone(origin);
+  refresh();
+}
+const serialOf = zone => Number((zone.records.find(r => r.record_type === "SOA") || { data: "" }).data.split(" ")[2]);
+async function deleteZone(origin, size) {
+  if (!confirm(`Delete the zone ${origin}${size}? Export it first if you may want it back.`)) return;
+  try {
+    await post("/api/delete-zone", { origin });
+    notify(`Deleted the zone ${origin}`, "good");
+    if (open && open.origin === origin) closeZone();
+  } catch (e) { notify("Not deleted: " + e.message, "bad"); }
+  refresh();
+}
+function action(text, label, run) {
+  const button = document.createElement("button");
+  button.className = "link";
+  button.textContent = text;
+  button.setAttribute("aria-label", label);
+  button.onclick = run;
+  return button;
+}
+function showRecords() {
+  const want = $("records-filter").value.toLowerCase();
+  const found = open.records.filter(r => !want || [r.name, r.record_type, r.data].join(" ").toLowerCase().includes(want));
+  fill($("records"), found.slice(0, MOST_ROWS).map(r => {
+    const cells = [cell(r.name), cell(r.ttl, "n"), cell(r.record_type), cell(r.data), cell("", "actions")];
+    if (editable) {
+      const what = `${r.name} ${r.record_type}`;
+      cells[4].append(action("Edit", "Edit " + what, () => openEditor(r)));
+      if (r.record_type !== "SOA") cells[4].append(action("Delete", "Delete " + what, () => removeRecord(r)));
+    }
+    return row(...cells);
+  }), 5, want ? "No record matches the filter" : "No records");
+  $("records-note").textContent = found.length > MOST_ROWS ? `Showing ${MOST_ROWS} of ${number(found.length)}. Filter to see others.` : "";
+}
+function openEditor(record) {
+  const f = $("record").elements;
+  editing = record;
+  f.name.value = record ? record.name : "";
+  f.name.placeholder = "www, or @ for the zone itself";
+  f.record_type.value = record ? record.record_type : "A";
+  f.ttl.value = record ? record.ttl : 3600;
+  f.data.value = record ? record.data : "";
+  showHint();
+  $("record-message").textContent = "";
+  $("editor").hidden = false;
+  f.name.focus();
+}
+function closeEditor() { editing = null; $("editor").hidden = true; }
+function showHint() {
+  const f = $("record").elements;
+  f.data.placeholder = HINTS[f.record_type.value.toUpperCase()] || "";
+}
+async function removeRecord(record) {
+  if (!confirm(`Delete this record?\n\n${record.name} ${record.record_type} ${record.data}`)) return;
+  const origin = open.origin;
+  try {
+    notify(outcome(await post("/api/records", { origin, remove: [record], add: [], dry_run: false }), "Deleted:"), "good");
+  } catch (e) { notify("Not deleted: " + e.message, "bad"); }
+  await afterEdit(origin);
 }
 function showQueries() {
   const want = $("filter").value.toLowerCase();
@@ -236,11 +389,57 @@ $("reload").onclick = async () => {
     notify(s.broken ? `Reloaded ${s.zones} zones. Files that did not load: ${s.broken}, listed below.` : `Reloaded ${s.zones} zones with ${s.records} records.`, s.broken ? "warn" : "good");
   } catch (e) { notify("Reload failed: " + e.message + ". The zones loaded before are still served.", "bad"); }
   $("reload").disabled = false;
+  if (open) showZone(open.origin);
   refresh();
 };
-$("records-close").onclick = () => { $("records-section").hidden = true; };
+$("records-close").onclick = closeZone;
+$("records-filter").oninput = showRecords;
+$("record-add").onclick = () => openEditor(null);
+$("record-cancel").onclick = closeEditor;
+$("record").elements.record_type.oninput = showHint;
+$("types").append(...TYPES.map(t => new Option(t)));
+$("record").onsubmit = async event => {
+  event.preventDefault();
+  const f = event.target.elements, origin = open.origin;
+  const record = { name: f.name.value.trim(), ttl: Number(f.ttl.value), record_type: f.record_type.value.trim(), data: f.data.value };
+  try {
+    const s = await post("/api/records", { origin, remove: editing ? [editing] : [], add: [record], dry_run: false });
+    notify(outcome(s, "Saved:"), s.warnings.length ? "warn" : "good");
+    closeEditor();
+  } catch (e) { $("record-message").textContent = "Not saved: " + e.message; return; }
+  await afterEdit(origin);
+};
+$("zone-delete").onclick = () => deleteZone(open.origin, ` and its ${count(open.records.length, "record")}`);
+$("import-open").onclick = () => {
+  $("import-section").hidden = false;
+  if (open) $("import").elements.origin.value = open.origin;
+  $("import").elements.origin.focus();
+};
+$("import-close").onclick = () => { $("import-section").hidden = true; };
+$("import").elements.file.onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const f = $("import").elements;
+  f.text.value = await file.text();
+  if (!f.origin.value && file.name.endsWith(".zone")) f.origin.value = file.name.slice(0, -5);
+};
+$("import").onsubmit = async event => {
+  event.preventDefault();
+  const f = event.target.elements, message = $("import-message"), check = event.submitter.value === "check";
+  const replace = f.mode.value === "replace", origin = f.origin.value.trim();
+  if (!check && replace && !confirm(`Make this text the whole of ${origin}? Records that are not in it are deleted.`)) return;
+  try {
+    const s = await post("/api/import", { origin, text: f.text.value, replace, dry_run: check });
+    message.textContent = outcome(s, check ? "No mistakes. Importing would put" : "Imported:");
+    message.className = "message " + (s.warnings.length ? "warn" : "good");
+    if (!check) { await showZone(origin); refresh(); }
+  } catch (e) {
+    message.textContent = e.message;
+    message.className = "message bad";
+  }
+};
 $("filter").oninput = showQueries;
-$("lookup").elements.record_type.append(...TYPES.map(t => new Option(t)));
+$("lookup").elements.record_type.append(...[...TYPES, "ANY"].map(t => new Option(t)));
 $("lookup").onsubmit = async event => {
   event.preventDefault();
   try {

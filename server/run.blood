@@ -1,7 +1,7 @@
 /// Runs the server: opens its sockets, starts its workers and obeys signals.
 namespace bloodns
 
-/// TCP clients served at once: the most `for_n_bounded` runs. Each gives way within seconds.
+/// TCP clients served at once. Each gives way within seconds.
 priv const TCP_WORKERS: u64 = 64
 /// More readers than this only queue behind each other on the one UDP socket.
 priv const MAX_UDP_WORKERS: u64 = 4
@@ -13,12 +13,12 @@ pub struct Addresses {
 }
 
 /// Reloads the zones, and reports the result to the log and the metrics.
-pub fn reload_zones(reason: str) -> CatalogSummary needs { Zones, Telemetry, std.Log } fails { std.sys.IoError } {
+pub fn reload_zones(reason: str) -> CatalogSummary needs { Zones, Telemetry, std.Log } fails { StoreError } {
     let before = served_origins()
     let summary = Zones.reload() catch {
         e => {
             Telemetry.reloaded(.None)
-            let error = "$e"
+            let error = e.message.clone()
             std.Log.error("reload failed; serving the zones already loaded", [.Str("reason", reason), .Str("error", error)])
             fail e
         },
@@ -37,6 +37,32 @@ priv fn served_origins() -> Vec<str> needs { Zones } {
     let catalog = Zones.current()
     defer Shared.release(move catalog)
     catalog.with { c => [zone.origin.text() for f in c.files if f.zone() is .Some(zone)] }
+}
+
+/// Edits a zone, and reports it to the log and the metrics. `reason` says who asked.
+pub fn edit_zone(origin: Name, edit: ZoneEdit, dry_run: bool, reason: str) -> EditSummary
+    needs { Zones, Telemetry, std.Log }
+    fails { EditError }
+{
+    let zone = origin.text()
+    let is_delete = edit is .Delete
+    let summary = Zones.edit(origin, edit, dry_run) catch {
+        e => {
+            if e is .Storage { message } {
+                std.Log.error("edit failed", [.Str("zone", zone), .Str("reason", reason), .Str("error", message)])
+            }
+            fail e
+        },
+    }
+    if dry_run || !is_delete && summary.added == 0 && summary.removed == 0 { return summary }
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    Telemetry.serving(catalog.with { c => c.summary() })
+    std.Log.info("zone changed", [
+        .Str("zone", zone), .Str("reason", reason), .Uint("added", summary.added), .Uint("removed", summary.removed),
+        .Uint("serial", summary.serial.to_u64()),
+    ])
+    summary
 }
 
 /// Logs each zone file whose last load failed.
@@ -86,9 +112,7 @@ pub fn run(addresses: Addresses)
 
     scope {
         let stop = std.tasks.scope_token()
-        let udp_workers = std.num.clamp(std.tasks.Tasks.width(), 1, MAX_UDP_WORKERS)
-        let udp_task = fork { std.tasks.for_n_bounded(udp_workers, udp_workers) { _ => serve_udp(udp, stop) } }
-        let tcp_task = fork { std.tasks.for_n_bounded(TCP_WORKERS, TCP_WORKERS) { _ => serve_tcp(tcp, stop) } }
+        let dns_task = fork { serve_dns(udp, tcp, stop) }
         let admin_task = fork { serve_admin(admin) }
         obey_signals(signals) catch {
             e => {
@@ -97,11 +121,22 @@ pub fn run(addresses: Addresses)
             },
         }
         stop.cancel()
-        udp_task.join_ok()
-        tcp_task.join_ok()
+        dns_task.join_ok()
         admin_task.join_ok()
     }
     std.Log.info("stopped")
+}
+
+/// Answers DNS on both sockets until `stop` is cancelled.
+priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { Zones, Telemetry, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+{
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MAX_UDP_WORKERS) { workers.push(fork { serve_udp(udp, stop) }) }
+        for _ in 0..TCP_WORKERS { workers.push(fork { serve_tcp(tcp, stop) }) }
+        for worker in move workers { worker.join_ok() }
+    }
 }
 
 /// Runs the admin interface. DNS keeps working if it fails.
@@ -122,7 +157,7 @@ priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, s
             .Some(.Hup) => {
                 let _ = reload_zones("SIGHUP") catch {
                     // Already logged, and the old zones are still served.
-                    std.sys.IoError { .. } => continue,
+                    StoreError { .. } => continue,
                 }
             },
             .Some(.Usr1) => {
