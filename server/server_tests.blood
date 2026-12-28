@@ -3,7 +3,7 @@ namespace bloodns
 priv const GOOD_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\n"
 
 /// Runs `body` over an in-memory zone directory `zones` that holds `example.com.zone`.
-priv bundle TestHost = { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null }
+priv bundle TestHost = { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, UpdateKeys.None }
 
 priv fn write_zone(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("zones")?
@@ -85,6 +85,38 @@ test "random and damaged packets never trap or get an oversized reply" (seed: u6
     }
 }
 
+/// `packet` with a signature that nobody made, in the section whose count is at `count_at`.
+priv fn forged(packet: [u8], key: str, algorithm: str, count_at: u64) -> Vec<u8> fails { NameError } {
+    let out = packet.to_vec()
+    out[count_at + 1] = 1
+    for b in Name.parse(key, Name.root())?.as_wire() { out.push(b) }
+    let algorithm_wire = Name.parse(algorithm, Name.root())?.as_wire().to_vec()
+    for field in [TSIG, CLASS_ANY, 0, 0, (algorithm_wire.len() + 16).to_u16()] { out.push_u16_be(field) }
+    for b in algorithm_wire { out.push(b) }
+    for _ in 0..8 { out.push_u16_be(0) }
+    out
+}
+
+test "forged signatures with long names or in the wrong place are answered, not fatal" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let catalog = Catalog.load("zones", Catalog.empty())?
+        let label = "a".repeat(62)
+        let long = "$label.$label.$label.$label."
+        for (question, key, algorithm, count_at, want) in [
+            ("www.example.com.", long.clone(), long.clone(), 10u64, ResponseCode.FormatError),
+            (long.clone(), long.clone(), "hmac-sha256.", 10, .FormatError),
+            ("www.example.com.", long.clone(), "hmac-sha256.", 10, .NotAuthoritative),
+            ("www.example.com.", "laptop.", "hmac-sha256.", 6, .FormatError),
+            ("www.example.com.", "laptop.", "hmac-sha256.", 8, .FormatError),
+        ] {
+            let packet = forged(test_query(question, .A)?, key, algorithm, count_at)?
+            let .Replied { bytes, code, .. } = respond(catalog, packet, .Udp) else { fail std.NotFound {} }
+            assert code == want && bytes.len() <= 512
+        }
+    }
+}
+
 /// Asks for `www.example.com` once over UDP and returns the reply.
 priv fn ask_udp(port: u16, packet: [u8]) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
     let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -117,7 +149,7 @@ priv fn ask_tcp(client: std.os.Fd, packet: [u8]) -> Vec<Vec<u8>> needs { std.sys
 test "UDP and TCP answer over real sockets, and stop when told" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live } {
+        provide { Zones.Directory("zones"), Telemetry.Live, UpdateKeys.None } {
             let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
             defer std.sys.Net.close_quiet(move udp)
             let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -126,9 +158,11 @@ test "UDP and TCP answer over real sockets, and stop when told" {
             let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(tcp)?), .None)?
             defer std.sys.Net.close_quiet(move client)
             let packet = test_query("www.example.com.", .A)?
+            let updates: std.sync.Channel<WaitingUpdate> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move updates)
             let (over_udp, over_tcp) = scope {
                 let stop = std.tasks.scope_token()
-                let udp_task = fork { serve_udp(udp, stop) }
+                let udp_task = fork { serve_udp(udp, updates, stop) }
                 let tcp_task = fork { serve_tcp(tcp, stop) }
                 let over_udp = ask_udp(udp_port, packet) ?? []
                 let over_tcp = ask_tcp(client, packet) ?? []

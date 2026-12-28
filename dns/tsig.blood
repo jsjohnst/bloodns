@@ -1,0 +1,214 @@
+/// Transaction signatures (RFC 8945): who sent a message, and that nobody altered it on the way.
+namespace bloodns
+
+pub const TSIG: u16 = 250
+pub const CLASS_ANY: u16 = 255
+/// The most seconds a client's clock may be off, whatever leeway it asks for.
+priv const MAX_FUDGE: u64 = 300
+/// Longer than the name of any algorithm there is. The reply repeats the name, so it has to fit.
+priv const MAX_ALGORITHM_BYTES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum MacAlgorithm { Sha256, Sha384, Sha512 }
+
+pub fn MacAlgorithm.text(a: MacAlgorithm) -> str {
+    match a {
+        .Sha256 => "hmac-sha256",
+        .Sha384 => "hmac-sha384",
+        .Sha512 => "hmac-sha512",
+    }
+}
+
+/// Finds an algorithm by name, with or without the final dot.
+pub fn MacAlgorithm.parse(text: str) -> Option<MacAlgorithm> {
+    let name = std.text.ascii_lower_str(std.text.strip_suffix(text, ".") ?? text)
+    for a in [MacAlgorithm.Sha256, MacAlgorithm.Sha384, MacAlgorithm.Sha512] { if a.text() == name { return .Some(a) } }
+    .None
+}
+
+pub fn MacAlgorithm.mac(a: MacAlgorithm, secret: [u8], data: [u8]) -> Vec<u8> {
+    match a {
+        .Sha256 => std.crypto.hmac_sha256(secret, data).to_vec(),
+        .Sha384 => std.crypto.hmac_sha384(secret, data).to_vec(),
+        .Sha512 => std.crypto.hmac_sha512(secret, data).to_vec(),
+    }
+}
+
+/// Whether `tag` is the whole MAC. Takes as long for a near miss as for any other.
+priv fn MacAlgorithm.verify(a: MacAlgorithm, secret: [u8], data: [u8], tag: [u8]) -> bool {
+    match a {
+        .Sha256 => std.crypto.hmac_sha256_verify(secret, data, tag),
+        .Sha384 => std.crypto.hmac_sha384_verify(secret, data, tag),
+        .Sha512 => std.crypto.hmac_sha512_verify(secret, data, tag),
+    }
+}
+
+/// A secret shared with one client, and the names it may change.
+pub struct UpdateKey {
+    pub name: Name,
+    pub algorithm: MacAlgorithm,
+    pub secret: Vec<u8>,
+    /// Each allows itself and every name below it.
+    pub allowed: Vec<Name>,
+}
+
+pub fn UpdateKey.allows(k: UpdateKey, owner: Name) -> bool { k.allowed.any({ top => owner.is_within(top) }) }
+
+/// A signature as received.
+pub struct Tsig {
+    pub key: Name,
+    algorithm: Name,
+    /// Unix seconds.
+    signed_at: u64,
+    fudge: u16,
+    mac: Vec<u8>,
+    original_id: u16,
+    error: u16,
+    other: Vec<u8>,
+    /// Where in the message the signature starts: it covers what comes before.
+    start: u64,
+}
+
+/// Why a signature is no good (RFC 8945 §3), with its code.
+@derive(Copy, Eq, Show)
+pub enum TsigFault { BadSignature, BadKey, BadTime }
+
+priv fn TsigFault.code(f: TsigFault) -> u16 {
+    match f {
+        .BadSignature => 16,
+        .BadKey => 17,
+        .BadTime => 18,
+    }
+}
+
+pub fn TsigFault.text(f: TsigFault) -> str {
+    match f {
+        .BadSignature => "BADSIG",
+        .BadKey => "BADKEY",
+        .BadTime => "BADTIME",
+    }
+}
+
+/// Reads the signature whose record starts at `start` with its owner `key`, and its data at `at`.
+pub fn read_tsig(packet: [u8], start: u64, key: Name, at: u64, length: u64) -> Tsig fails { NameError } {
+    let end = at + length
+    if end > packet.len() { fail .Truncated }
+    let within = packet[..end]
+    let cursor = at
+    let algorithm = Name.read(within, mut cursor)?
+    if algorithm.as_wire().len() > MAX_ALGORITHM_BYTES { fail .Truncated }
+    let high = read_u16(within, mut cursor)?.to_u64()
+    let signed_at = (high << 32) | read_u32(within, mut cursor)?.to_u64()
+    let fudge = read_u16(within, mut cursor)?
+    let mac = read_block(within, mut cursor)?
+    let original_id = read_u16(within, mut cursor)?
+    let error = read_u16(within, mut cursor)?
+    let other = read_block(within, mut cursor)?
+    if cursor != end { fail .Truncated }
+    Tsig { key: key.clone(), algorithm, signed_at, fudge, mac, original_id, error, other, start }
+}
+
+/// Reads bytes that follow their length.
+priv fn read_block(packet: [u8], mut at: u64) -> Vec<u8> fails { NameError } {
+    let size = read_u16(packet, mut at)?.to_u64()
+    if size > packet.len() - at { fail .Truncated }
+    let block = packet[at..at + size].to_vec()
+    at += size
+    block
+}
+
+/// The most bytes that [[sign_reply]] adds.
+pub fn Tsig.reply_bytes(t: Tsig) -> u64 { t.key.as_wire().len() + t.algorithm.as_wire().len() + 96 }
+
+/// The parts of a signature that its MAC covers besides the message (RFC 8945 §4.3.3).
+pub struct Covered {
+    key: Name,
+    algorithm: Name,
+    signed_at: u64,
+    fudge: u16,
+    error: u16,
+    other: Vec<u8>,
+}
+
+pub fn Covered.push_to(c: Covered, mut out: std.bytes.Bytes) {
+    out.push_bytes(c.key.as_wire())
+    out.push_u16_be(CLASS_ANY)
+    out.push_u32_be(0)
+    out.push_bytes(c.algorithm.as_wire())
+    push_time(mut out, c.signed_at)
+    out.push_u16_be(c.fudge)
+    out.push_u16_be(c.error)
+    out.push_u16_be(c.other.len().to_u16())
+    out.push_bytes(c.other)
+}
+
+priv fn push_time(mut out: std.bytes.Bytes, seconds: u64) {
+    out.push_u16_be((seconds >> 32).to_u16())
+    out.push_u32_be((seconds & 0xffff_ffff).to_u32())
+}
+
+/// Checks that `key` signed `packet` at about `now`, in Unix seconds.
+pub fn Tsig.verify(t: Tsig, packet: [u8], key: Option<UpdateKey>, now: u64) fails { TsigFault } {
+    let .Some(k) = key else { fail .BadKey }
+    let algorithm = MacAlgorithm.parse(t.algorithm.text()) ?? fail .BadKey
+    if algorithm != k.algorithm { fail .BadKey }
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.start + 128)
+    data.push_bytes(packet[..t.start])
+    // The MAC was made before the signature was added, and maybe before a forwarder changed the id.
+    data.put_u16_be(0, t.original_id)
+    let additional = (packet[10].to_u16() << 8) | packet[11].to_u16()
+    if additional == 0 { fail .BadSignature }
+    data.put_u16_be(10, additional - 1)
+    let covered = Covered {
+        key: t.key.clone(), algorithm: t.algorithm.clone(), signed_at: t.signed_at, fudge: t.fudge,
+        error: t.error, other: t.other.clone(),
+    }
+    covered.push_to(mut data)
+    if !algorithm.verify(k.secret, data, t.mac) { fail .BadSignature }
+    let drift = if now > t.signed_at { now - t.signed_at } else { t.signed_at - now }
+    if drift > std.num.min(t.fudge.to_u64(), MAX_FUDGE) { fail .BadTime }
+}
+
+/// Adds the signature that answers `request` to `reply`. A client whose key or signature was no good
+/// gets one without a MAC, which only says so.
+pub fn sign_reply(mut reply: std.bytes.Bytes, request: Tsig, key: Option<UpdateKey>, fault: Option<TsigFault>, now: u64) {
+    let is_late = fault is .Some(.BadTime)
+    let other: std.bytes.Bytes = std.bytes.Bytes.new()
+    if is_late { push_time(mut other, now) }
+    let covered = Covered {
+        key: request.key.clone(),
+        algorithm: request.algorithm.clone(),
+        signed_at: if is_late { request.signed_at } else { now },
+        fudge: MAX_FUDGE.to_u16(),
+        error: if fault is .Some(f) { f.code() } else { 0 },
+        other: other.into_vec(),
+    }
+    let mac: Vec<u8> = []
+    if key is .Some(k) && (fault is .None || is_late) {
+        let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(reply.len() + 256)
+        data.push_u16_be(request.mac.len().to_u16())
+        data.push_bytes(request.mac)
+        data.push_bytes(reply)
+        covered.push_to(mut data)
+        mac = k.algorithm.mac(k.secret, data)
+    }
+    let id = (reply.view_of()[0].to_u16() << 8) | reply.view_of()[1].to_u16()
+    let additional = (reply.view_of()[10].to_u16() << 8) | reply.view_of()[11].to_u16()
+    reply.push_bytes(covered.key.as_wire())
+    reply.push_u16_be(TSIG)
+    reply.push_u16_be(CLASS_ANY)
+    reply.push_u32_be(0)
+    let length_at = reply.len()
+    reply.push_u16_be(0)
+    reply.push_bytes(covered.algorithm.as_wire())
+    push_time(mut reply, covered.signed_at)
+    reply.push_u16_be(covered.fudge)
+    reply.push_u16_be(mac.len().to_u16())
+    reply.push_bytes(mac)
+    reply.push_u16_be(id)
+    reply.push_u16_be(covered.error)
+    reply.push_u16_be(covered.other.len().to_u16())
+    reply.push_bytes(covered.other)
+    reply.put_u16_be(length_at, (reply.len() - length_at - 2).to_u16())
+    reply.put_u16_be(10, additional + 1)
+}

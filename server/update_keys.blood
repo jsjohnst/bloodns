@@ -1,0 +1,174 @@
+/// The keys that may sign dynamic updates, read from a file in the syntax of BIND's `tsig-keygen`:
+///
+///     key "laptop" {
+///         algorithm hmac-sha256;
+///         secret "c2VjcmV0IHNlY3JldCBzZWNyZXQ=";
+///         allow "laptop.home.example";
+///     };
+///
+/// `allow` is this server's own addition, and required: a key changes only the names it lists and those
+/// below them.
+namespace bloodns
+
+/// Shorter secrets could be guessed.
+priv const MIN_SECRET_BYTES: u64 = 16
+
+pub shareable service UpdateKeys {
+    fn find(name: Name) -> Option<UpdateKey>
+    /// Reads the file again: how many keys it holds. A bad file changes nothing.
+    fn reload() -> u64 fails { StoreError }
+}
+
+/// The keys in the file at `path`, or none.
+pub layer UpdateKeys.File(path: Option<str>): UpdateKeys needs { std.sys.Fs } fails { StoreError } {
+    let keys: Mutex<Vec<UpdateKey>> = open_keys(path)?
+
+    fn find(name: Name) -> Option<UpdateKey> {
+        keys.with { held =>
+            for key in held { if key.name == name { return .Some(key.clone()) } }
+            .None
+        }
+    }
+
+    fn reload() -> u64 fails { StoreError } {
+        let next = load_keys(path)?
+        let count = next.len()
+        keys.with { mut held => held = move next }
+        count
+    }
+}
+
+/// No keys, so nobody can send updates.
+pub layer UpdateKeys.None: UpdateKeys {
+    fn find(_name: Name) -> Option<UpdateKey> { .None }
+    fn reload() -> u64 fails { StoreError } { 0 }
+}
+
+priv fn open_keys(path: Option<str>) -> Mutex<Vec<UpdateKey>> needs { std.sys.Fs } fails { StoreError } { Mutex.new(load_keys(path)?) }
+
+priv fn load_keys(path: Option<str>) -> Vec<UpdateKey> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(file) = path else { return [] }
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind, .. } => fail StoreError { message: "$file: cannot read: $kind" },
+        std.Malformed { .. } => fail StoreError { message: "$file: not UTF-8 text" },
+    }
+    parse_keys(text) catch { Fault { message } => fail StoreError { message: "$file: $message" } }
+}
+
+/// Reads every `key` statement.
+pub fn parse_keys(text: str) -> Vec<UpdateKey> fails { Fault } {
+    let w = Words { words: split_words(text)? }
+    let keys: Vec<UpdateKey> = []
+    while w.at < w.words.len() {
+        w.expect("key")?
+        let title = w.next()?
+        let name = w.name(title)?
+        if keys.any({ k => k.name == name }) { fail Fault { message: "key $title appears twice" } }
+        w.expect("{")?
+        let algorithm: Option<MacAlgorithm> = .None
+        let secret: Vec<u8> = []
+        let allowed: Vec<Name> = []
+        loop {
+            match w.next()? {
+                "}" => break,
+                "algorithm" => {
+                    let wanted = w.next()?
+                    algorithm = .Some(MacAlgorithm.parse(wanted) ?? fail w.fault("the algorithm must be hmac-sha256, hmac-sha384 or hmac-sha512"))
+                    w.expect(";")?
+                },
+                "secret" => {
+                    // The value itself stays out of the message, which goes to the log.
+                    secret = std.enc.base64_decode_vec(w.next()?, .Standard) ?? fail Fault { message: "key $title: the secret is not base64" }
+                    w.expect(";")?
+                },
+                "allow" => loop {
+                    let word = w.next()?
+                    if word == ";" { break }
+                    allowed.push(w.name(word)?)
+                },
+                _ => fail w.fault("expected `algorithm`, `secret`, `allow` or `}`"),
+            }
+        }
+        w.expect(";")?
+        let algorithm = algorithm ?? fail Fault { message: "key $title has no algorithm" }
+        if secret.len() < MIN_SECRET_BYTES { fail Fault { message: "key $title needs a secret of at least $MIN_SECRET_BYTES bytes" } }
+        if allowed.is_empty() { fail Fault { message: "key $title has no `allow` line, so it could change nothing" } }
+        keys.push(UpdateKey { name, algorithm, secret, allowed })
+    }
+    keys
+}
+
+priv struct Word {
+    text: str,
+    line: u64,
+}
+
+/// The words of a key file, read in order. Faults name the line and not the word, which could be a
+/// misplaced secret on its way to the log.
+priv struct Words {
+    words: Vec<Word>,
+    at: u64 = 0,
+}
+
+priv fn Words.next(mut w: Words) -> str fails { Fault } {
+    if w.at >= w.words.len() { fail Fault { message: "the last key is not finished" } }
+    w.at += 1
+    w.words[w.at - 1].text.clone()
+}
+
+/// A fault at the word read last.
+priv fn Words.fault(w: Words, message: str) -> Fault { Fault { message: "line ${w.words[w.at - 1].line}: $message" } }
+
+/// `text`, the word read last, as a name.
+priv fn Words.name(w: Words, text: str) -> Name fails { Fault } {
+    Name.parse(text, Name.root()) catch { e => fail w.fault("bad name: $e") }
+}
+
+priv fn Words.expect(mut w: Words, want: str) fails { Fault } { if w.next()? != want { fail w.fault("expected `$want`") } }
+
+priv fn is_sign(b: u8) -> bool { b == '{' || b == '}' || b == ';' }
+
+/// Splits off words, quoted strings and the signs `{`, `}` and `;`, without `#`, `//` and `/* */`
+/// comments.
+priv fn split_words(text: str) -> Vec<Word> fails { Fault } {
+    let words: Vec<Word> = []
+    let line: u64 = 1
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let start = at
+        if std.text.is_ascii_space(b) {
+            if b == '\n' { line += 1 }
+            at += 1
+        } else if b == '#' || starts_at(text, at, "//") {
+            while at < text.len() && text.byte(at) != '\n' { at += 1 }
+        } else if starts_at(text, at, "/*") {
+            at += 2
+            while at < text.len() && !starts_at(text, at, "*/") {
+                if text.byte(at) == '\n' { line += 1 }
+                at += 1
+            }
+            if at >= text.len() { fail Fault { message: "unterminated comment" } }
+            at += 2
+        } else if is_sign(b) {
+            at += 1
+            words.push(Word { text: text[start..at].clone(), line })
+        } else if b == '"' {
+            at += 1
+            while at < text.len() && text.byte(at) != '"' && text.byte(at) != '\n' { at += 1 }
+            if at >= text.len() || text.byte(at) != '"' { fail Fault { message: "line $line: unterminated string" } }
+            words.push(Word { text: text[start + 1..at].clone(), line })
+            at += 1
+        } else {
+            while at < text.len() && !std.text.is_ascii_space(text.byte(at)) && !is_sign(text.byte(at)) && text.byte(at) != '"' { at += 1 }
+            words.push(Word { text: text[start..at].clone(), line })
+        }
+    }
+    words
+}
+
+priv fn starts_at(text: str, at: u64, want: str) -> bool {
+    if at + want.len() > text.len() { return false }
+    for i in 0..want.len() { if text.byte(at + i) != want.byte(i) { return false } }
+    true
+}

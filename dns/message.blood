@@ -8,7 +8,7 @@ pub const CLASSIC_UDP_BYTES: u64 = 512
 pub const MAX_UDP_BYTES: u64 = 1232
 pub const MAX_TCP_BYTES: u64 = 65535
 pub const CLASS_IN: u16 = 1
-priv const OPT_BYTES: u64 = 11
+pub const OPT_BYTES: u64 = 11
 
 @derive(Copy, Eq, Show)
 pub enum Transport { Udp, Tcp }
@@ -28,14 +28,20 @@ pub enum ResponseCode {
     NameError,
     NotImplemented,
     Refused,
-    /// A DNAME made a name too long (RFC 6672).
+    /// A name exists that should not, or a DNAME made one too long (RFC 6672).
     NameExists,
+    SetExists,
+    SetMissing,
+    /// The server holds no such zone, or the signature is no good.
+    NotAuthoritative,
+    NotInZone,
     BadVersion,
 }
 
 /// Every code, for reports that list them all.
-pub const RESPONSE_CODES: [ResponseCode; 8] = [
-    .NoError, .FormatError, .ServerFailure, .NameError, .NotImplemented, .Refused, .NameExists, .BadVersion,
+pub const RESPONSE_CODES: [ResponseCode; 12] = [
+    .NoError, .FormatError, .ServerFailure, .NameError, .NotImplemented, .Refused,
+    .NameExists, .SetExists, .SetMissing, .NotAuthoritative, .NotInZone, .BadVersion,
 ]
 
 pub fn ResponseCode.code(c: ResponseCode) -> u16 {
@@ -47,6 +53,10 @@ pub fn ResponseCode.code(c: ResponseCode) -> u16 {
         .NotImplemented => 4,
         .Refused => 5,
         .NameExists => 6,
+        .SetExists => 7,
+        .SetMissing => 8,
+        .NotAuthoritative => 9,
+        .NotInZone => 10,
         .BadVersion => 16,
     }
 }
@@ -60,6 +70,10 @@ pub fn ResponseCode.text(c: ResponseCode) -> str {
         .NotImplemented => "NOTIMP",
         .Refused => "REFUSED",
         .NameExists => "YXDOMAIN",
+        .SetExists => "YXRRSET",
+        .SetMissing => "NXRRSET",
+        .NotAuthoritative => "NOTAUTH",
+        .NotInZone => "NOTZONE",
         .BadVersion => "BADVERS",
     }
 }
@@ -91,6 +105,8 @@ pub struct Query {
     pub header: QueryHeader,
     pub question: Question,
     pub edns: Option<Edns>,
+    /// Not checked yet.
+    pub tsig: Option<Tsig>,
 }
 
 /// Why a packet has no [[Query]] to answer.
@@ -122,34 +138,48 @@ pub fn read_query(packet: [u8]) -> Query fails { Rejected } {
         let class = read_u16(packet, mut at)?
         let wire = packet[HEADER_BYTES..at].to_vec()
         let edns: Option<Edns> = .None
+        let tsig: Option<Tsig> = .None
         let count = answers.to_u64() + authorities.to_u64() + additionals.to_u64()
         for i in 0..count {
+            // A signature must come last.
+            if tsig is .Some(_) { fail NameError.Truncated }
+            let start = at
             let owner = Name.read(packet, mut at)?
             let kind = RecordType.from_code(read_u16(packet, mut at)?)
+            // Also the class of an ordinary record, and then its TTL.
             let udp_bytes = read_u16(packet, mut at)?
             let extended = read_u16(packet, mut at)?
-            let _ = read_u16(packet, mut at)?
+            let flags = read_u16(packet, mut at)?
             let length = read_u16(packet, mut at)?.to_u64()
             if length > packet.len() - at { fail NameError.Truncated }
             at += length
+            let additional = i >= answers.to_u64() + authorities.to_u64()
+            if kind.code() == TSIG {
+                if !additional || udp_bytes != CLASS_ANY || extended != 0 || flags != 0 { fail NameError.Truncated }
+                tsig = .Some(read_tsig(packet, start, owner, at - length, length)?)
+            }
             if kind is .Opt {
-                let additional = i >= answers.to_u64() + authorities.to_u64()
                 if !additional || edns is .Some(_) || !owner.is_root() { fail NameError.Truncated }
                 edns = .Some(Edns { udp_bytes, version: (extended & 255).to_u8() })
             }
         }
-        Query { header, question: Question { name, record_type, class, wire }, edns }
+        Query { header, question: Question { name, record_type, class, wire }, edns, tsig }
     } catch {
         NameError.EmptyLabel | NameError.LabelTooLong | NameError.NameTooLong | NameError.BadEscape | NameError.Truncated =>
             fail .Refuse { header, code: .FormatError },
     }
 }
 
-priv fn read_u16(packet: [u8], mut at: u64) -> u16 fails { NameError } {
+pub fn read_u16(packet: [u8], mut at: u64) -> u16 fails { NameError } {
     if packet.len() - at < 2 { fail .Truncated }
     let value = (packet[at].to_u16() << 8) | packet[at + 1].to_u16()
     at += 2
     value
+}
+
+pub fn read_u32(packet: [u8], mut at: u64) -> u32 fails { NameError } {
+    let high = read_u16(packet, mut at)?.to_u32()
+    (high << 16) | read_u16(packet, mut at)?.to_u32()
 }
 
 /// The records of a reply, by section.
@@ -271,7 +301,7 @@ pub struct Reply {
 }
 
 /// The most bytes a reply to `query` may take over `transport`.
-priv fn reply_limit(edns: Option<Edns>, transport: Transport) -> u64 {
+pub fn reply_limit(edns: Option<Edns>, transport: Transport) -> u64 {
     match (transport, edns) {
         (.Tcp, _) => MAX_TCP_BYTES,
         (.Udp, .Some(e)) => std.num.clamp(e.udp_bytes.to_u64(), CLASSIC_UDP_BYTES, MAX_UDP_BYTES),
@@ -280,11 +310,14 @@ priv fn reply_limit(edns: Option<Edns>, transport: Transport) -> u64 {
 }
 
 /// Writes `answer` to `query`. A reply too big for `transport` goes out empty with `TC` set, so the
-/// client asks again over TCP. Additional records are a courtesy and only fill what room is left,
-/// except in a referral, which is useless without its glue (RFC 9471).
+/// client asks again over TCP. Room is left for a signature if the query has one. Additional records are
+/// a courtesy and only fill what room is left, except in a referral, which is useless without its glue
+/// (RFC 9471).
 pub fn write_reply(query: Query, answer: Answer, transport: Transport) -> Reply {
     let limit = reply_limit(query.edns, transport)
-    let room = if query.edns is .Some(_) { limit - OPT_BYTES } else { limit }
+    let signature = if query.tsig is .Some(t) { t.reply_bytes() } else { 0 }
+    let reserved = signature + if query.edns is .Some(_) { OPT_BYTES } else { 0 }
+    let room = if reserved < limit { limit - reserved } else { 0 }
     let w = Writer { out: std.bytes.Bytes.with_capacity(CLASSIC_UDP_BYTES), names: Map.new() }
     w.out.resize(HEADER_BYTES, 0)
     w.remember(query.question.name, HEADER_BYTES)

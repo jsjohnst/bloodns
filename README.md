@@ -4,16 +4,17 @@ A small authoritative DNS server written in the [Blood](https://blood-lang.org) 
 
 - Answers over UDP and TCP from zone files in the standard format (RFC 1035).
 - Or keeps its zones in an SQLite database, seeded from zone files, where you can edit them while the server runs.
+- Takes dynamic updates (RFC 2136) signed with TSIG keys, so `nsupdate` and other Dynamic DNS clients work.
 - Reloads its zones on `SIGHUP` without dropping queries. A broken file keeps its last good version in service.
 - Has a web page for zone status, recent queries and test lookups, and for editing and importing records, with JSON and Prometheus endpoints.
 - Runs in an [Apple container](https://github.com/apple/container) or directly on your machine.
 
-It does not resolve other people's names (no recursion), and offers no zone transfers, dynamic updates or DNSSEC signing.
+It does not resolve other people's names (no recursion), and offers no zone transfers or DNSSEC signing.
 
 > [!WARNING]
 > This is a basic server, and Blood itself is [early pre-alpha](https://github.com/anomalyco/blood#readme) and says not to use it in production. Use this to learn and experiment, and read [Limits](#limits) before exposing it to a network.
 
-**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
+**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Dynamic DNS](#dynamic-dns) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
 
 ## Quick start
 
@@ -58,7 +59,7 @@ container rm bloodns           # once it is stopped
 
 To serve real clients, publish the standard port instead: `-p 53:5300/udp -p 53:5300/tcp`.
 
-This serves the zone files as they are, and nothing can change them over the network. To edit zones in the admin interface, use a [database](#database).
+This serves the zone files as they are, and nothing can change them over the network. To edit zones in the admin interface or take dynamic updates, use a [database](#database).
 
 **The admin interface has no login, and with a database it can change your zones.** Publish its port on `127.0.0.1` only, as above. Other containers on the same container network, and your Mac, can also reach it at the container's own address. It answers only to an IP address or `localhost` in the URL, so that a hostile web page cannot reach it under a name of its own.
 
@@ -80,6 +81,7 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--db FILE` | | keep the zones in this SQLite database instead; see [Database](#database) |
 | `--seed` | | at startup, copy in zone files for zones the database lacks |
 | `--overwrite` | | at startup, copy in every zone file, replacing zones the database has |
+| `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns) signed with these keys; needs `--db` |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
 | `--admin ADDR` | `127.0.0.1:8053` | admin interface address |
 | `--check` | | check the zone files, report problems and exit (status 1 if any is broken) |
@@ -140,11 +142,43 @@ container run -d --name bloodns \
     --listen 0.0.0.0:5300 --admin 0.0.0.0:8053
 ```
 
+## Dynamic DNS
+
+A client can change records by sending a dynamic update (RFC 2136) signed with a TSIG key (RFC 8945). Make a key with BIND's `tsig-keygen`, which macOS includes:
+
+```sh
+(umask 077; tsig-keygen -a hmac-sha256 laptop > laptop.key)
+```
+
+Copy it into a file for the server, and add an `allow` line with the names it may change. Each name includes everything below it:
+
+```
+key "laptop" {
+    algorithm hmac-sha256;
+    secret "the secret from laptop.key";
+    allow "laptop.example.com";
+};
+```
+
+Start the server with `--db bloodns.db --update-keys update.keys`, then update from the client, which uses its own copy of the key without the `allow` line:
+
+```sh
+nsupdate -k laptop.key <<'END'
+server 127.0.0.1 5300
+zone example.com
+update delete laptop.example.com A
+update add laptop.example.com 60 A 192.0.2.44
+send
+END
+```
+
+`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. A captured update could be sent again within those 5 minutes; a client that minds can add a `prereq` line. The file holds secrets, so make it readable only by the server. `SIGHUP` reads it again. The `http` update protocols of commercial Dynamic DNS services are not supported.
+
 ## Signals
 
 | Signal | Effect |
 | --- | --- |
-| `SIGHUP` | reload every zone file, and pick up added and removed ones; with `--db`, read the database again |
+| `SIGHUP` | reload every zone file, and pick up added and removed ones; with `--db`, read the database and the update keys again |
 | `SIGUSR1` | log the query totals |
 | `SIGINT`, `SIGTERM` | stop |
 
@@ -193,15 +227,17 @@ TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 w
 - **Queries get `REFUSED`.** No loaded zone holds that name. The admin page lists the zones and any file that did not load.
 - **The admin page answers `wrong_host`.** Open it by IP address or as `localhost`.
 - **`database ... cannot be opened`.** The server's user cannot write to the directory. In a container, run the `chown` command under [Database](#database).
+- **An update gets `NOTAUTH`.** With `BADKEY`, the server has no key of that name and algorithm; with `BADSIG`, the secrets differ; with `BADTIME`, a clock is wrong. Without any of these, the server does not hold the zone.
+- **An update gets `REFUSED`.** It was not signed, the key's `allow` line does not cover the name, or the change would break the zone. The log says which.
 - **`container run` says the name exists.** Run `container start bloodns`, or remove the old one first.
 
 ## Development
 
 | Directory | Holds |
 | --- | --- |
-| `dns/` | names, records, and reading and writing messages |
+| `dns/` | names, records, reading and writing messages, and signatures |
 | `zones/` | the zone file parser, answering from a zone, editing, and the set of zones, from files or the database |
-| `server/` | the UDP and TCP servers, metrics and signals |
+| `server/` | the UDP and TCP servers, dynamic updates, metrics and signals |
 | `admin/` | the admin API and page |
 
 Tests sit beside the code in `*_tests.blood` files. After a change, run:

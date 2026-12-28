@@ -7,6 +7,8 @@ pub enum ZoneEdit {
     Change { remove: Vec<Record>, add: Vec<Record> },
     /// Adds `records`, or with `replace` makes them the whole zone, creating it if need be.
     Import { records: Vec<Record>, replace: bool },
+    /// A dynamic update.
+    Update(UpdateRequest),
     /// Drops the zone.
     Delete,
 }
@@ -20,6 +22,8 @@ pub enum EditError {
     Missing { record: str },
     /// The zone would be broken.
     Invalid { message: str },
+    /// A dynamic update asked for something that does not hold.
+    Unmet(ResponseCode),
     Storage { message: str },
 }
 
@@ -65,6 +69,10 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
             }
             for record in add { next.put(record) }
             next
+        },
+        .Update(request) => {
+            let .Some(zone) = old else { fail .NoZone }
+            request.apply(zone)?
         },
     }
     let records = next.records()

@@ -7,7 +7,7 @@ priv const MAX_CNAME_CHAIN: u64 = 8
 priv const ANY_TTL: u32 = 3600
 
 /// The most bytes that the records of one type at one name may take, to fit in a reply beside the
-/// question.
+/// question and a signature.
 priv const MAX_SET_BYTES: u64 = 64_000
 /// What each record in a reply takes besides its data: a pointer to its name, and its type, class, TTL
 /// and length.
@@ -141,6 +141,18 @@ pub fn Zone.record_set(z: Zone, owner: Name, record_type: RecordType) -> Vec<Rec
     let out: Vec<Record> = []
     if z.nodes.get_view(owner) is .Some(node) && node.set(record_type) is .Some(set) { push_set(mut out, owner, set) }
     out
+}
+
+/// Every record at `owner` itself.
+pub fn Zone.records_at(z: Zone, owner: Name) -> Vec<Record> {
+    let out: Vec<Record> = []
+    if z.nodes.get_view(owner) is .Some(node) { for set in node.sets { push_set(mut out, owner, set) } }
+    out
+}
+
+/// Whether any record is at `owner` itself.
+pub fn Zone.has_name(z: Zone, owner: Name) -> bool {
+    if z.nodes.get_view(owner) is .Some(node) { !node.sets.is_empty() } else { false }
 }
 
 /// Adds `record`, whose TTL then holds for its whole set (RFC 2181 §5.2). A zone has one `SOA`, so a

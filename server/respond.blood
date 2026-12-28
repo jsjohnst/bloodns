@@ -14,21 +14,44 @@ pub enum Outcome {
     },
 }
 
-pub fn respond(catalog: Catalog, packet: [u8], transport: Transport) -> Outcome {
+pub fn respond(catalog: Catalog, packet: [u8], transport: Transport) -> Outcome needs { UpdateKeys, std.sys.Clock } {
     let query = read_query(packet) catch {
         Rejected.Ignore => return .Ignored,
         Rejected.Refuse { header, code } =>
             return .Replied { bytes: write_refusal(header, code), code, truncated: false, asked: .None },
     }
-    let answer = answer_query(catalog, query)
-    let code = answer.code
-    let Reply { bytes, truncated } = write_reply(query, answer, transport)
-    if truncated && transport is .Tcp {
-        // Truncation tells a client to try TCP, which would get it no further here.
-        let failure = write_reply(query, Answer { code: .ServerFailure }, transport)
-        return .Replied { bytes: failure.bytes, code: .ServerFailure, truncated: false, asked: .Some((query.question.name.clone(), query.question.record_type)) }
+    let asked: Option<(Name, RecordType)> = .Some((query.question.name.clone(), query.question.record_type))
+    let .Some(tsig) = query.tsig else {
+        let (reply, code) = answer_and_write(catalog, query, transport)
+        return .Replied { bytes: reply.bytes, code, truncated: reply.truncated, asked }
     }
-    .Replied { bytes, code, truncated, asked: .Some((query.question.name.clone(), query.question.record_type)) }
+    let least = HEADER_BYTES + query.question.wire.len() + tsig.reply_bytes() + if query.edns is .Some(_) { OPT_BYTES } else { 0 }
+    if least > reply_limit(query.edns, transport) {
+        // Names this long leave no room for even an empty signed reply.
+        return .Replied { bytes: write_refusal(query.header, .FormatError), code: .FormatError, truncated: false, asked }
+    }
+    let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    let key = UpdateKeys.find(tsig.key)
+    let fault = (try tsig.verify(packet, key, now)).err()
+    let (reply, code): (Reply, ResponseCode) = if fault is .Some(_) {
+        (write_reply(query, Answer { code: .NotAuthoritative }, transport), .NotAuthoritative)
+    } else {
+        answer_and_write(catalog, query, transport)
+    }
+    let signed: std.bytes.Bytes = std.bytes.Bytes.from_vec(reply.bytes.clone())
+    sign_reply(mut signed, tsig, key, fault, now)
+    .Replied { bytes: signed.into_vec(), code, truncated: reply.truncated, asked }
+}
+
+/// Answers `query`, with the code the reply ended up with.
+priv fn answer_and_write(catalog: Catalog, query: Query, transport: Transport) -> (Reply, ResponseCode) {
+    let answer = answer_query(catalog, query)
+    let reply = write_reply(query, answer, transport)
+    if reply.truncated && transport is .Tcp {
+        // Truncation tells a client to try TCP, which would get it no further here.
+        return (write_reply(query, Answer { code: .ServerFailure }, transport), .ServerFailure)
+    }
+    (reply, answer.code)
 }
 
 priv fn answer_query(catalog: Catalog, query: Query) -> Answer {
@@ -45,35 +68,42 @@ pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, cl
     }
 }
 
-/// Answers `packet` from the current zones and records it for the admin interface.
+/// Answers `packet`, a query or a dynamic update, and records it for the admin interface.
 pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Option<Vec<u8>>
-    needs { Zones, Telemetry, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Clock }
 {
     let started = std.sys.Clock.now()
-    let catalog = Zones.current()
-    defer Shared.release(move catalog)
-    match move catalog.with({ c => respond(c, packet, transport) }) {
-        .Ignored => {
-            Telemetry.ignored()
-            .None
-        },
-        .Replied { bytes, code, truncated, asked } => {
-            let (name, record_type) = match asked {
-                .Some((name, record_type)) => (name.text(), record_type.text()),
-                .None => ("", ""),
-            }
-            Telemetry.replied(QueryEvent {
-                at_ms: std.time.wall_ns() / 1_000_000,
-                client: if client is .Some(address) { .Some(address.text()) } else { .None },
-                transport: transport.text(),
-                name,
-                record_type,
-                code: code.text(),
-                truncated,
-                bytes: bytes.len(),
-                micros: (std.sys.Clock.now() - started) / 1000,
-            })
-            .Some(bytes)
-        },
+    let from: Option<str> = if client is .Some(address) { .Some(address.text()) } else { .None }
+    let (bytes, code, truncated, name, record_type) = if is_update(packet) {
+        let (bytes, code, zone) = answer_update(packet, from.clone() ?? "unknown")
+        (bytes, code, false, zone, "UPDATE")
+    } else {
+        let catalog = Zones.current()
+        defer Shared.release(move catalog)
+        match move catalog.with({ c => respond(c, packet, transport) }) {
+            .Ignored => {
+                Telemetry.ignored()
+                return .None
+            },
+            .Replied { bytes, code, truncated, asked } => {
+                let (name, record_type) = match asked {
+                    .Some((name, record_type)) => (name.text(), record_type.text()),
+                    .None => ("", ""),
+                }
+                (bytes, code, truncated, name, record_type)
+            },
+        }
     }
+    Telemetry.replied(QueryEvent {
+        at_ms: std.time.wall_ns() / 1_000_000,
+        client: from,
+        transport: transport.text(),
+        name,
+        record_type,
+        code: code.text(),
+        truncated,
+        bytes: bytes.len(),
+        micros: (std.sys.Clock.now() - started) / 1000,
+    })
+    .Some(bytes)
 }
