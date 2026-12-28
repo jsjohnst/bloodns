@@ -1,0 +1,63 @@
+namespace bloodns
+
+priv fn test_info() -> ServerInfo {
+    let addresses = Addresses { dns: std.sys.SocketAddr.localhost(53), admin: std.sys.SocketAddr.localhost(80) }
+    ServerInfo { addresses, zone_dir: "zones", started_at_ms: 0 }
+}
+
+test "the admin interface reports, looks up and reloads" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck, http.Call.Loopback } {
+            let api = Admin.Http.Client { base: "http://localhost" }
+            let status = api.status()?
+            assert status.dns_address == "127.0.0.1:53"
+            assert status.zones.len() == 1 && status.zones[0].state == "current" && status.zones[0].serial == 1
+
+            assert api.zone("example.com.")?.records.len() == 4
+            assert http.call(.Get, "/api/zone?origin=other.").status == 404
+
+            let found = api.lookup("www.example.com", "a")?
+            assert found.code == "NOERROR" && found.answers[0].data == "192.0.2.80"
+            assert http.call(.Get, "/api/lookup?name=x&record_type=NOPE").status == 400
+
+            write_zone("example.com.zone", "broken")?
+            assert api.reload("test")?.broken == 1
+            assert api.status()?.zones[0].state == "stale"
+        }
+    }
+}
+
+test "a reload needs the header other sites cannot send" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck } {
+            assert http.call(.Post, "/api/reload").status == 400
+            assert Telemetry.totals().reloads == 0
+        }
+    }
+}
+
+test "the page is HTML with a content policy" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck } {
+            let page = http.call(.Get, "/")
+            assert page.status == 200 && page.content_type == "text/html; charset=utf-8"
+            assert page.header("Content-Security-Policy") is .Some(_)
+            assert http.call(.Get, "/healthz").status == 200
+            assert http.call(.Get, "/metrics").content_type.starts_with("text/plain; version=0.0.4")
+        }
+    }
+}
+
+test "only an IP address or localhost is accepted as the host" {
+    for host in ["localhost", "localhost:8053", "127.0.0.1", "192.168.64.4:8053", "[::1]", "[::1]:8053"] { assert is_safe_host(host) }
+    for host in ["", "evil.example", "evil.example:8053", "localhost.evil.example", "127.0.0.1.evil.example"] { assert !is_safe_host(host) }
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck } {
+            assert http.call(.Get, "/api/status", "Host: evil.example").status == 421
+        }
+    }
+}

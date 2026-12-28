@@ -1,0 +1,343 @@
+/// Reads master files (RFC 1035 §5) with `$ORIGIN`, `$TTL` (RFC 2308) and `$INCLUDE`.
+namespace bloodns
+
+priv const MAX_INCLUDE_DEPTH: u64 = 8
+/// `DNAME` (RFC 6672) changes how a whole subtree is answered, so serving it as plain data would be wrong.
+priv const DNAME: u16 = 39
+priv const MAX_TTL: u64 = 2_147_483_647
+
+/// One field: its text with escapes still in place, and whether it was quoted.
+priv struct Token {
+    text: str,
+    quoted: bool,
+}
+
+/// One logical line: parentheses join physical lines, and comments are gone.
+priv struct Entry {
+    line: u64,
+    /// The line began with white space, so it reuses the previous owner.
+    continues_owner: bool,
+    tokens: Vec<Token>,
+}
+
+/// What carries over from one entry to the next.
+priv struct Reader {
+    origin: Name,
+    owner: Option<Name>,
+    default_ttl: Option<u32>,
+    last_ttl: Option<u32>,
+    records: Vec<Record>,
+}
+
+/// Reads the zone in the file at `path`. Names are relative to `origin` until `$ORIGIN` says
+/// otherwise.
+pub fn Zone.load(path: str, origin: Name) -> Zone needs { std.sys.Fs } fails { ZoneError } {
+    let reader = Reader { origin: origin.clone(), owner: .None, default_ttl: .None, last_ttl: .None, records: [] }
+    reader.file(path, 0)?
+    let Reader { records, .. } = move reader
+    Zone.new(path, move records)?
+}
+
+priv fn Reader.file(mut r: Reader, path: str, depth: u64) needs { std.sys.Fs } fails { ZoneError } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => fail ZoneError { at: path.clone(), message: "cannot read: $kind" },
+    }
+    // Opening a pipe would wait for a writer, and hold up signals meanwhile.
+    if !(info.kind is .File) { fail ZoneError { at: path.clone(), message: "not a regular file" } }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail ZoneError { at: path.clone(), message: "cannot read: $kind" },
+        std.Malformed { .. } => fail ZoneError { at: path.clone(), message: "not UTF-8 text" },
+    }
+    for entry in read_entries(path, text)? {
+        try { r.entry(path, entry, depth)? } catch {
+            Fault { message } => fail ZoneError { at: "$path:${entry.line}", message },
+            ZoneError { at, message } => fail ZoneError { at, message },
+        }
+    }
+}
+
+/// What is wrong with an entry; [[Reader.file]] adds where it is.
+priv struct Fault {
+    message: str,
+}
+
+priv fn read_entries(path: str, text: str) -> Vec<Entry> fails { ZoneError } {
+    let entries: Vec<Entry> = []
+    let tokens: Vec<Token> = []
+    let line: u64 = 1
+    let first_line: u64 = 1
+    let depth: u64 = 0
+    let continues_owner = false
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\n' {
+            if depth == 0 && !tokens.is_empty() {
+                entries.push(Entry { line: first_line, continues_owner, tokens: std.mem.take(mut tokens) })
+            }
+            line += 1
+            at += 1
+            if depth == 0 {
+                first_line = line
+                continues_owner = at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t')
+            }
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            if at == 0 { continues_owner = true }
+            at += 1
+        } else if b == ';' {
+            while at < text.len() && text.byte(at) != '\n' { at += 1 }
+        } else if b == '(' {
+            depth += 1
+            at += 1
+        } else if b == ')' {
+            if depth == 0 { fail ZoneError { at: "$path:$line", message: "`)` without `(`" } }
+            depth -= 1
+            at += 1
+        } else {
+            let quoted = b == '"'
+            if quoted { at += 1 }
+            let start = at
+            while at < text.len() && !ends_token(text.byte(at), quoted) {
+                at += if text.byte(at) == '\\' && at + 1 < text.len() && text.byte(at + 1) != '\n' { 2 } else { 1 }
+            }
+            if quoted && (at >= text.len() || text.byte(at) != '"') {
+                fail ZoneError { at: "$path:$line", message: "unterminated string" }
+            }
+            // An escaped byte can be the first of a longer UTF-8 character: finish it.
+            while !text.is_char_boundary(at) { at += 1 }
+            tokens.push(Token { text: text[start..at].clone(), quoted })
+            if quoted { at += 1 }
+        }
+    }
+    if depth > 0 { fail ZoneError { at: "$path:$first_line", message: "`(` without `)`" } }
+    if !tokens.is_empty() { entries.push(Entry { line: first_line, continues_owner, tokens }) }
+    entries
+}
+
+priv fn ends_token(b: u8, quoted: bool) -> bool {
+    if quoted { return b == '"' || b == '\n' }
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ';' || b == '(' || b == ')' || b == '"'
+}
+
+/// The fields of one entry, read left to right.
+priv struct Fields {
+    tokens: Vec<Token>,
+    at: u64 = 0,
+}
+
+priv fn Fields.peek(f: Fields) -> Option<str> {
+    if f.at < f.tokens.len() { .Some(f.tokens[f.at].text.clone()) } else { .None }
+}
+
+priv fn Fields.next(mut f: Fields, what: str) -> str fails { Fault } {
+    let text = f.peek() ?? fail Fault { message: "missing $what" }
+    f.at += 1
+    text
+}
+
+priv fn Fields.finish(f: Fields) fails { Fault } {
+    if f.peek() is .Some(extra) { fail Fault { message: "unexpected `$extra`" } }
+}
+
+priv fn Fields.name(mut f: Fields, what: str, origin: Name) -> Name fails { Fault } {
+    parse_name(f.next(what)?, origin)?
+}
+
+priv fn Fields.number(mut f: Fields, what: str, max: u64) -> u64 fails { Fault } {
+    let text = f.next(what)?
+    let value = std.num.parse_u64(text) ?? fail Fault { message: "bad $what `$text`" }
+    if value > max { fail Fault { message: "$what $value is over $max" } }
+    value
+}
+
+priv fn Fields.ttl(mut f: Fields, what: str) -> u32 fails { Fault } {
+    let text = f.next(what)?
+    parse_ttl(text) ?? fail Fault { message: "bad $what `$text`" }
+}
+
+/// One character string: at most 255 bytes once its escapes are decoded.
+priv fn Fields.string(mut f: Fields, what: str) -> Vec<u8> fails { Fault } {
+    let bytes = unescape(f.next(what)?)?
+    if bytes.len() > 255 { fail Fault { message: "$what is over 255 bytes" } }
+    bytes
+}
+
+priv fn unescape(text: str) -> Vec<u8> fails { Fault } {
+    let bytes: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        bytes.push(read_escaped(text, mut at) ?? fail Fault { message: "bad escape in `$text`" })
+    }
+    bytes
+}
+
+priv fn parse_name(text: str, origin: Name) -> Name fails { Fault } {
+    Name.parse(text, origin) catch { e => fail Fault { message: "bad name `$text`: $e" } }
+}
+
+/// Parses seconds, or a sum such as `1h30m` with the units `s`, `m`, `h`, `d` and `w`.
+pub fn parse_ttl(text: str) -> Option<u32> {
+    let total: u64 = 0
+    let value: u64 = 0
+    let digits: u64 = 0
+    let has_unit = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_digit(b) {
+            value = value * 10 + (b - '0').to_u64()
+            digits += 1
+            if value > MAX_TTL { return .None }
+            continue
+        }
+        let unit: u64 = match b | 0x20 {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 604800,
+            _ => return .None,
+        }
+        if digits == 0 { return .None }
+        total += value * unit
+        if total > MAX_TTL { return .None }
+        value = 0
+        digits = 0
+        has_unit = true
+    }
+    if digits == 0 && !has_unit { return .None }
+    total += value
+    if total > MAX_TTL { .None } else { .Some(total.to_u32()) }
+}
+
+priv fn Reader.entry(mut r: Reader, path: str, entry: Entry, depth: u64) needs { std.sys.Fs } fails { Fault, ZoneError } {
+    let f = Fields { tokens: entry.tokens.clone() }
+    if !entry.continues_owner && !entry.tokens[0].quoted && entry.tokens[0].text.starts_with("$$") {
+        match std.text.ascii_upper_str(f.next("directive")?) {
+            "$$ORIGIN" => {
+                r.origin = f.name("origin", r.origin)?
+                f.finish()?
+            },
+            "$$TTL" => {
+                r.default_ttl = .Some(f.ttl("TTL")?)
+                f.finish()?
+            },
+            "$$INCLUDE" => {
+                let file = f.next("file name")?
+                let outer = r.origin.clone()
+                if f.peek() is .Some(_) { r.origin = f.name("origin", outer)? }
+                f.finish()?
+                if depth >= MAX_INCLUDE_DEPTH { fail Fault { message: "$$INCLUDE is nested too deeply" } }
+                let owner = r.owner.clone()
+                r.file(std.path.join(std.path.parent(path) ?? ".", file), depth + 1)?
+                r.origin = move outer
+                r.owner = move owner
+            },
+            other => fail Fault { message: "unknown directive `$other`" },
+        }
+        return
+    }
+    if !entry.continues_owner { r.owner = .Some(f.name("owner", r.origin)?) }
+    let owner = r.owner.clone() ?? fail Fault { message: "the first record has no owner name" }
+    let ttl = read_ttl_and_class(mut f)?
+    let type_text = f.next("record type")?
+    let record_type = RecordType.parse(type_text) ?? fail Fault { message: "unknown record type `$type_text`" }
+    if record_type.is_meta() { fail Fault { message: "$type_text records cannot appear in a zone" } }
+    let data = read_data(mut f, record_type, r.origin)?
+    f.finish()?
+    if ttl is .Some(_) { r.last_ttl = ttl }
+    let ttl = ttl ?? r.default_ttl ?? r.last_ttl ?? if data is .Soa(soa) {
+        soa.minimum
+    } else {
+        fail Fault { message: "no TTL: add one, or a $$TTL line above" }
+    }
+    r.records.push(Record { owner, ttl, data })
+}
+
+/// Reads the optional TTL and class, which may come in either order.
+priv fn read_ttl_and_class(mut f: Fields) -> Option<u32> fails { Fault } {
+    let ttl: Option<u32> = .None
+    let has_class = false
+    while f.peek() is .Some(text) {
+        let upper = std.text.ascii_upper_str(text)
+        if !has_class && upper == "IN" {
+            has_class = true
+        } else if upper == "CH" || upper == "HS" || upper == "CS" {
+            fail Fault { message: "class $upper is not supported" }
+        } else if ttl is .None && std.text.is_ascii_digit(if text.is_empty() { 0 } else { text.byte(0) }) {
+            ttl = .Some(parse_ttl(text) ?? fail Fault { message: "bad TTL `$text`" })
+        } else {
+            break
+        }
+        f.at += 1
+    }
+    ttl
+}
+
+priv fn read_data(mut f: Fields, record_type: RecordType, origin: Name) -> RecordData fails { Fault } {
+    // RFC 3597: any type may be written as `\# LENGTH HEX`.
+    if f.at < f.tokens.len() && !f.tokens[f.at].quoted && f.tokens[f.at].text == "\\#" {
+        f.at += 1
+        let length = f.number("length", 65535)?
+        let bytes: Vec<u8> = []
+        while f.peek() is .Some(hex) {
+            let _ = bytes.push_hex_decoded(hex) ?? fail Fault { message: "bad hex `$hex`" }
+            f.at += 1
+        }
+        if bytes.len() != length { fail Fault { message: "data is ${bytes.len()} bytes, not $length" } }
+        return parse_raw(record_type, move bytes)?
+    }
+    match record_type {
+        .A => {
+            let text = f.next("IPv4 address")?
+            .A(std.sys.Ipv4Addr.parse(text) ?? fail Fault { message: "bad IPv4 address `$text`" })
+        },
+        .Aaaa => {
+            let text = f.next("IPv6 address")?
+            .Aaaa(std.sys.Ipv6Addr.parse(text) ?? fail Fault { message: "bad IPv6 address `$text`" })
+        },
+        .Ns => .Ns(f.name("name server", origin)?),
+        .Cname => .Cname(f.name("target", origin)?),
+        .Ptr => .Ptr(f.name("target", origin)?),
+        .Mx => {
+            let preference = f.number("preference", 65535)?.to_u16()
+            .Mx { preference, exchange: f.name("mail exchange", origin)? }
+        },
+        .Soa => {
+            let primary = f.name("primary server", origin)?
+            let contact = f.name("contact", origin)?
+            let serial = f.number("serial", 0xffff_ffff)?.to_u32()
+            let refresh = f.ttl("refresh")?
+            let retry = f.ttl("retry")?
+            let expire = f.ttl("expire")?
+            let minimum = f.ttl("minimum")?
+            .Soa(Soa { primary, contact, serial, refresh, retry, expire, minimum })
+        },
+        .Txt => {
+            let strings: Vec<Vec<u8>> = [f.string("text")?]
+            while f.peek() is .Some(_) { strings.push(f.string("text")?) }
+            .Txt(strings)
+        },
+        .Srv => {
+            let priority = f.number("priority", 65535)?.to_u16()
+            let weight = f.number("weight", 65535)?.to_u16()
+            let port = f.number("port", 65535)?.to_u16()
+            .Srv { priority, weight, port, target: f.name("target", origin)? }
+        },
+        .Caa => {
+            let flags = f.number("flags", 255)?.to_u8()
+            let tag = f.next("tag")?
+            if tag.is_empty() || tag.len() > 15 { fail Fault { message: "bad CAA tag `$tag`" } }
+            .Caa { flags, tag, value: unescape(f.next("value")?)? }
+        },
+        _ => fail Fault { message: "write ${record_type.text()} data as `\\# LENGTH HEX`" },
+    }
+}
+
+/// Keeps `bytes` as they are, unless this server must understand the type to serve it correctly.
+priv fn parse_raw(record_type: RecordType, move bytes: Vec<u8>) -> RecordData fails { Fault } {
+    match record_type {
+        .Other(DNAME) => fail Fault { message: "DNAME records are not supported" },
+        .Hinfo | .Ds | .Other(_) => .Raw { record_type, bytes },
+        _ => fail Fault { message: "write ${record_type.text()} data in its usual form" },
+    }
+}

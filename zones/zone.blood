@@ -1,0 +1,199 @@
+/// One authoritative zone, and how it answers a question (RFC 1034 §4.3.2).
+namespace bloodns
+
+/// The longest `CNAME` chain followed inside a zone.
+priv const MAX_CNAME_CHAIN: u64 = 8
+/// How long a resolver may keep the stand-in reply to an `ANY` query.
+priv const ANY_TTL: u32 = 3600
+
+/// Why a zone cannot be served: `at` is `FILE:LINE`, or `FILE` when no single line is at fault.
+@derive(Eq, Show)
+pub struct ZoneError {
+    pub at: str,
+    pub message: str,
+}
+
+/// Every record of one type at one name.
+priv struct RecordSet {
+    record_type: RecordType,
+    ttl: u32,
+    data: Vec<RecordData>,
+}
+
+/// The record sets at one name. A name that only has names below it holds none.
+priv struct Node {
+    sets: Vec<RecordSet>,
+}
+
+pub struct Zone {
+    pub origin: Name,
+    pub soa: Soa,
+    pub record_count: u64,
+    /// How long resolvers may remember that something does not exist (RFC 2308).
+    priv negative_ttl: u32,
+    priv nodes: Map<Name, Node>,
+}
+
+priv fn Node.set(n: Node, record_type: RecordType) -> Option<view RecordSet> from { n } {
+    let i = n.sets.find_index({ set => set.record_type == record_type }) ?? return .None
+    n.sets.get_view(i)
+}
+
+/// Builds the zone whose apex owns the only `SOA` in `records`, and checks that it is servable.
+pub fn Zone.new(file: str, move records: Vec<Record>) -> Zone fails { ZoneError } {
+    let apex: Option<(Name, Soa, u32)> = .None
+    for record in records {
+        if record.data is .Soa(soa) {
+            if apex is .Some(_) { fail ZoneError { at: file.clone(), message: "more than one SOA record" } }
+            apex = .Some((record.owner.clone(), soa.clone(), std.num.min(record.ttl, soa.minimum)))
+        }
+    }
+    let .Some((origin, soa, negative_ttl)) = move apex else {
+        fail ZoneError { at: file.clone(), message: "no SOA record" }
+    }
+    let zone = Zone { origin, soa, record_count: 0, negative_ttl, nodes: Map.new() }
+    for record in move records {
+        if !record.owner.is_within(zone.origin) {
+            fail ZoneError { at: file.clone(), message: "${record.owner} is outside the zone ${zone.origin}" }
+        }
+        zone.insert(move record)
+    }
+    zone.check(file)?
+    zone
+}
+
+/// Adds `record`, and an empty node for every name between it and the apex.
+priv fn Zone.insert(mut z: Zone, move record: Record) {
+    let above = record.owner.parent()
+    while move above is .Some(name) {
+        if !name.is_within(z.origin) || z.nodes.contains(name) { break }
+        above = name.parent()
+        z.nodes.insert(move name, Node { sets: [] })
+    }
+    let node: Node = z.nodes.remove(record.owner) ?? Node { sets: [] }
+    let record_type = record.data.record_type()
+    match node.sets.find_index({ set => set.record_type == record_type }) {
+        .Some(i) => {
+            node.sets[i].ttl = std.num.min(node.sets[i].ttl, record.ttl)
+            if !node.sets[i].data.contains(record.data) {
+                node.sets[i].data.push(record.data.clone())
+                z.record_count += 1
+            }
+        },
+        .None => {
+            node.sets.push(RecordSet { record_type, ttl: record.ttl, data: [record.data.clone()] })
+            z.record_count += 1
+        },
+    }
+    z.nodes.insert(record.owner.clone(), move node)
+}
+
+priv fn Zone.check(z: Zone, file: str) fails { ZoneError } {
+    let has_ns = if z.nodes.get_view(z.origin) is .Some(apex) { apex.set(.Ns) is .Some(_) } else { false }
+    if !has_ns { fail ZoneError { at: file.clone(), message: "no NS record at ${z.origin}" } }
+    let names = z.nodes.keys_view()
+    let nodes = z.nodes.values_view()
+    for i in 0..names.len() {
+        if nodes[i].set(.Cname) is .Some(aliases) {
+            if nodes[i].sets.len() > 1 {
+                fail ZoneError { at: file.clone(), message: "${names[i]} has a CNAME beside other records" }
+            }
+            if aliases.data.len() > 1 {
+                fail ZoneError { at: file.clone(), message: "${names[i]} has more than one CNAME" }
+            }
+        }
+    }
+}
+
+/// The highest zone cut at or above `name`, whose servers must be asked instead. The parent side
+/// answers `DS` at the cut itself.
+priv fn Zone.delegation(z: Zone, name: Name, record_type: RecordType) -> Option<Name> {
+    let cut: Option<Name> = .None
+    let at = name.clone()
+    while at != z.origin {
+        let own_ds = record_type is .Ds && at == name
+        if !own_ds && z.nodes.get_view(at) is .Some(node) && node.set(.Ns) is .Some(_) { cut = .Some(at.clone()) }
+        at = at.parent() ?? break
+    }
+    cut
+}
+
+/// The node that answers for `name`: its own, or the wildcard at its closest existing ancestor.
+priv fn Zone.node_for(z: Zone, name: Name) -> Option<view Node> from { z } {
+    if z.nodes.get_view(name) is .Some(node) { return .Some(node) }
+    let encloser = name.parent() ?? return .None
+    while !z.nodes.contains(encloser) { encloser = encloser.parent() ?? return .None }
+    let wildcard = encloser.wildcard() ?? return .None
+    z.nodes.get_view(wildcard)
+}
+
+/// Answers a question about `name`, which must lie within the zone.
+pub fn Zone.answer(z: Zone, name: Name, record_type: RecordType) -> Answer {
+    let sections = Sections {}
+    let owner = name.clone()
+    for _ in 0..MAX_CNAME_CHAIN {
+        if z.delegation(owner, record_type) is .Some(cut) {
+            let authoritative = !sections.answers.is_empty()
+            if z.nodes.get_view(cut) is .Some(node) && node.set(.Ns) is .Some(servers) {
+                push_set(mut sections.authority, cut, servers)
+                z.push_addresses(mut sections, servers)
+            }
+            return Answer { code: .NoError, authoritative, sections }
+        }
+        let .Some(node) = z.node_for(owner) else {
+            sections.authority.push(z.negative_soa())
+            return Answer { code: .NameError, authoritative: true, sections }
+        }
+        if record_type is .Any && !node.sets.is_empty() {
+            // RFC 8482: a small fixed answer, so `ANY` cannot be used to amplify traffic.
+            let bytes = std.slice.to_vec(b"\x07RFC8482\x00")
+            sections.answers.push(Record { owner, ttl: ANY_TTL, data: .Raw { record_type: .Hinfo, bytes } })
+            return Answer { code: .NoError, authoritative: true, sections }
+        }
+        if node.set(record_type) is .Some(set) {
+            push_set(mut sections.answers, owner, set)
+            z.push_addresses(mut sections, set)
+            return Answer { code: .NoError, authoritative: true, sections }
+        }
+        let .Some(alias) = node.set(.Cname) else {
+            sections.authority.push(z.negative_soa())
+            return Answer { code: .NoError, authoritative: true, sections }
+        }
+        push_set(mut sections.answers, owner, alias)
+        let .Cname(target) = alias.data[0] else { break }
+        // A loop is answered once round, not until the chain limit.
+        if !target.is_within(z.origin) || sections.answers.any({ record => record.owner == target }) { break }
+        owner = target.clone()
+    }
+    Answer { code: .NoError, authoritative: true, sections }
+}
+
+priv fn Zone.negative_soa(z: Zone) -> Record {
+    Record { owner: z.origin.clone(), ttl: z.negative_ttl, data: .Soa(z.soa.clone()) }
+}
+
+priv fn push_set(mut out: Vec<Record>, owner: Name, set: RecordSet) {
+    for data in set.data { out.push(Record { owner: owner.clone(), ttl: set.ttl, data: data.clone() }) }
+}
+
+/// Adds the addresses this zone knows for the hosts `set` names, glue included.
+priv fn Zone.push_addresses(z: Zone, mut sections: Sections, set: RecordSet) {
+    for data in set.data {
+        let .Some(host) = data.target() else { continue }
+        let .Some(node) = z.nodes.get_view(host) else { continue }
+        if sections.additional.any({ record => record.owner == host }) { continue }
+        if node.set(.A) is .Some(v4) { push_set(mut sections.additional, host, v4) }
+        if node.set(.Aaaa) is .Some(v6) { push_set(mut sections.additional, host, v6) }
+    }
+}
+
+/// Every record, those of one name together.
+pub fn Zone.records(z: Zone) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let names = z.nodes.keys_view()
+    let nodes = z.nodes.values_view()
+    for i in 0..names.len() {
+        for set in nodes[i].sets { push_set(mut out, names[i], set) }
+    }
+    out
+}

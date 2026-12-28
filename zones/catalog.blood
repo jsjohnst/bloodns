@@ -1,0 +1,173 @@
+/// The set of zones being served, and the service that loads and swaps it.
+namespace bloodns
+
+/// Files in the zone directory with this suffix are zones, named after their starting origin.
+priv const ZONE_SUFFIX: str = ".zone"
+
+/// How the last load of a zone file went.
+pub enum ZoneState {
+    Current { zone: Zone },
+    /// The file is broken now, so the zone it held before is still served.
+    Stale { zone: Zone, error: ZoneError },
+    Failed { error: ZoneError },
+}
+
+pub struct ZoneFile {
+    pub file: str,
+    /// When the zone being served was read, in Unix milliseconds.
+    pub loaded_at_ms: i64,
+    pub state: ZoneState,
+}
+
+pub fn ZoneFile.zone(f: ZoneFile) -> Option<view Zone> from { f } {
+    match f.state {
+        .Current { zone } | .Stale { zone, .. } => .Some(zone),
+        .Failed { .. } => .None,
+    }
+}
+
+pub fn ZoneFile.error(f: ZoneFile) -> Option<view ZoneError> from { f } {
+    match f.state {
+        .Current { .. } => .None,
+        .Stale { error, .. } | .Failed { error } => .Some(error),
+    }
+}
+
+/// One immutable load of the zone directory. A reload builds a new one beside it.
+pub struct Catalog {
+    pub files: Vec<ZoneFile>,
+    /// Positions in `files` of the zones being served, by origin.
+    priv origins: Map<Name, u64>,
+}
+
+pub fn Catalog.empty() -> Catalog { Catalog { files: [], origins: Map.new() } }
+
+/// Loads every `*.zone` file in `dir`. A file that no longer loads keeps the zone `previous` had for
+/// it. One that loads with another origin replaces that zone: [[reload_zones]] warns about that.
+pub fn Catalog.load(dir: str, previous: Catalog) -> Catalog needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(dir)? if entry.name.ends_with(ZONE_SUFFIX) && !entry.name.starts_with(".")]
+    names.sort()
+    let catalog = Catalog.empty()
+    for file in move names {
+        let loaded_at_ms = std.time.wall_ns() / 1_000_000
+        match (try load_file(dir, file)) {
+            .Ok(zone) => catalog.add(ZoneFile { file, loaded_at_ms, state: .Current { zone } }),
+            .Err(error) => catalog.add(previous.fall_back(file, loaded_at_ms, error)),
+        }
+    }
+    catalog
+}
+
+priv fn load_file(dir: str, file: str) -> Zone needs { std.sys.Fs } fails { ZoneError } {
+    let stem = file[..file.len() - ZONE_SUFFIX.len()]
+    let origin = Name.parse(stem, Name.root()) catch {
+        e => fail ZoneError { at: file.clone(), message: "the file name is not a domain name: $e" },
+    }
+    Zone.load(std.path.join(dir, file), origin)?
+}
+
+/// What to serve for `file` now that it fails to load with `error`.
+priv fn Catalog.fall_back(previous: Catalog, file: str, now_ms: i64, error: ZoneError) -> ZoneFile {
+    for old in previous.files {
+        if old.file == file && old.zone() is .Some(zone) {
+            let state: ZoneState = .Stale { zone: zone.to_owned(), error: error.clone() }
+            return ZoneFile { file: file.clone(), loaded_at_ms: old.loaded_at_ms, state }
+        }
+    }
+    ZoneFile { file: file.clone(), loaded_at_ms: now_ms, state: .Failed { error: error.clone() } }
+}
+
+/// Adds `f`, unless an earlier file already holds its zone.
+priv fn Catalog.add(mut c: Catalog, move f: ZoneFile) {
+    if f.zone() is .Some(zone) {
+        let origin = zone.origin.clone()
+        if c.origins.get_cloned(origin) is .Some(i) {
+            let error = ZoneError { at: f.file.clone(), message: "$origin is already loaded from ${c.files[i].file}" }
+            c.files.push(ZoneFile { file: f.file.clone(), loaded_at_ms: f.loaded_at_ms, state: .Failed { error } })
+            return
+        }
+        c.origins.insert(move origin, c.files.len())
+    }
+    c.files.push(move f)
+}
+
+/// The zone with exactly this origin.
+pub fn Catalog.zone(c: Catalog, origin: Name) -> Option<view Zone> from { c } {
+    let i = c.origins.get_cloned(origin) ?? return .None
+    c.files[i].zone()
+}
+
+/// The closest zone that contains `name`.
+pub fn Catalog.zone_for(c: Catalog, name: Name) -> Option<view Zone> from { c } {
+    let at = name.clone()
+    loop {
+        if c.zone(at) is .Some(zone) { return .Some(zone) }
+        at = at.parent() ?? return .None
+    }
+}
+
+/// The zone that answers for `name`. `DS` records live on the parent side of a cut (RFC 4035
+/// §3.1.4.1), so a parent zone served here answers them before the child does.
+pub fn Catalog.zone_answering(c: Catalog, name: Name, record_type: RecordType) -> Option<view Zone> from { c } {
+    if record_type is .Ds && name.parent() is .Some(parent) && c.zone_for(parent) is .Some(zone) { return .Some(zone) }
+    c.zone_for(name)
+}
+
+/// Counts for logs, metrics and the admin interface.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CatalogSummary {
+    pub zones: u64,
+    pub records: u64,
+    /// Files that did not load, including those whose earlier version is still served.
+    pub broken: u64,
+}
+
+pub fn Catalog.summary(c: Catalog) -> CatalogSummary {
+    let out = CatalogSummary { zones: 0, records: 0, broken: 0 }
+    for f in c.files {
+        if f.zone() is .Some(zone) {
+            out.zones += 1
+            out.records += zone.record_count
+        }
+        if f.error() is .Some(_) { out.broken += 1 }
+    }
+    out
+}
+
+/// The zones being served.
+pub shareable service Zones {
+    /// The catalog in force now. It stays whole while the caller holds it, even across a reload.
+    fn current() -> Shared<Catalog>
+    /// Reads the zone files again and swaps the result in. Fails, changing nothing, if the directory
+    /// cannot be listed.
+    fn reload() -> CatalogSummary fails { std.sys.IoError }
+}
+
+/// Zones from the `*.zone` files in `dir`.
+pub layer Zones.Directory(dir: str): Zones needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let active: Mutex<Shared<Catalog>> = open_catalog(dir)?
+    defer close_catalog(move active)
+    /// Held for a whole reload, so two at once cannot finish out of order.
+    let reloading: Mutex<()> = Mutex.new(())
+
+    fn current() -> Shared<Catalog> { active.with { held => held.share() } }
+
+    fn reload() -> CatalogSummary fails { std.sys.IoError } {
+        reloading.with { _ =>
+            let old = active.with { held => held.share() }
+            defer Shared.release(move old)
+            let next = old.with { previous => try Catalog.load(dir, previous) }?
+            let summary = next.summary()
+            let replaced = active.with { mut held => std.mem.replace(mut held, Shared.new(move next)) }
+            Shared.release(move replaced)
+            summary
+        }
+    }
+}
+
+priv fn open_catalog(dir: str) -> Mutex<Shared<Catalog>> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let first = Catalog.load(dir, Catalog.empty())?
+    Mutex.new(Shared.new(move first))
+}
+
+priv fn close_catalog(move active: Mutex<Shared<Catalog>>) { Shared.release(Mutex.into_inner(move active)) }

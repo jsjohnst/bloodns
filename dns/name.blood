@@ -1,0 +1,196 @@
+/// Domain names (RFC 1035 §3.1), held in uncompressed wire form and folded to lower case, so
+/// equality, hashing and suffix tests are plain byte comparisons.
+namespace bloodns
+
+pub const MAX_NAME_BYTES: u64 = 255
+pub const MAX_LABEL_BYTES: u64 = 63
+
+/// Why text or wire bytes are not a domain name.
+@derive(Copy, Eq)
+pub enum NameError {
+    EmptyLabel,
+    LabelTooLong,
+    NameTooLong,
+    BadEscape,
+    /// A name in a message ran past its end, or a compression pointer did not point backwards.
+    Truncated,
+}
+
+impl std.Show for NameError {
+    fn show(e: Self, mut out: str) {
+        out.push(match e {
+            .EmptyLabel => "empty label",
+            .LabelTooLong => "label over $MAX_LABEL_BYTES bytes",
+            .NameTooLong => "name over $MAX_NAME_BYTES bytes",
+            .BadEscape => "bad escape",
+            .Truncated => "name is cut short",
+        })
+    }
+}
+
+/// An absolute domain name: length-prefixed labels ending in the empty root label.
+@derive(Eq, Hash)
+pub struct Name {
+    priv wire: Vec<u8>,
+}
+
+impl std.Show for Name {
+    fn show(n: Self, mut out: str) { out.push(n.text()) }
+}
+
+/// The root, `.`.
+pub fn Name.root() -> Name { Name { wire: [0] } }
+
+/// Parses master-file text. A name without a trailing dot is relative to `origin`.
+pub fn Name.parse(text: str, origin: Name) -> Name fails { NameError } {
+    if text == "@" { return origin.clone() }
+    if text == "." { return Name.root() }
+    if text.is_empty() { fail .EmptyLabel }
+    let wire: Vec<u8> = []
+    let label: Vec<u8> = []
+    let at: u64 = 0
+    let absolute = false
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '.' {
+            push_label(mut wire, label)?
+            label.clear()
+            at += 1
+            absolute = at == text.len()
+        } else {
+            label.push(std.text.ascii_lower(read_escaped(text, mut at)?))
+        }
+    }
+    if absolute {
+        wire.push(0)
+    } else {
+        push_label(mut wire, label)?
+        for byte in origin.wire { wire.push(byte) }
+    }
+    if wire.len() > MAX_NAME_BYTES { fail .NameTooLong }
+    Name { wire }
+}
+
+priv fn push_label(mut wire: Vec<u8>, label: Vec<u8>) fails { NameError } {
+    if label.is_empty() { fail .EmptyLabel }
+    if label.len() > MAX_LABEL_BYTES { fail .LabelTooLong }
+    wire.push(label.len().to_u8())
+    for byte in label { wire.push(byte) }
+}
+
+/// Reads one character of master-file text at `at`, decoding `\X` and `\DDD` (RFC 1035 §5.1).
+pub fn read_escaped(text: str, mut at: u64) -> u8 fails { NameError } {
+    let b = text.byte(at)
+    at += 1
+    if b != '\\' { return b }
+    if at >= text.len() { fail .BadEscape }
+    let first = text.byte(at)
+    if !std.text.is_ascii_digit(first) {
+        at += 1
+        return first
+    }
+    if at + 3 > text.len() { fail .BadEscape }
+    let value: u32 = 0
+    for i in at..at + 3 {
+        let digit = text.byte(i)
+        if !std.text.is_ascii_digit(digit) { fail .BadEscape }
+        value = value * 10 + (digit - '0').to_u32()
+    }
+    if value > 255 { fail .BadEscape }
+    at += 3
+    value.to_u8()
+}
+
+/// The most labels a name can hold, and so the most pointers an honest one needs.
+priv const MAX_JUMPS: u64 = 127
+
+/// Reads a possibly compressed name from `packet`, leaving `at` just past it. Pointers must point
+/// strictly backwards, so a hostile packet cannot make this loop, and are limited in number, so it
+/// cannot make this slow.
+pub fn Name.read(packet: [u8], mut at: u64) -> Name fails { NameError } {
+    let wire: Vec<u8> = []
+    let cursor = at
+    let jumped = false
+    let limit = at
+    let jumps: u64 = 0
+    loop {
+        if cursor >= packet.len() { fail .Truncated }
+        let len = packet[cursor].to_u64()
+        if len >= 0xc0 {
+            if cursor + 1 >= packet.len() { fail .Truncated }
+            let target = ((len & 0x3f) << 8) | packet[cursor + 1].to_u64()
+            if target >= limit || jumps == MAX_JUMPS { fail .Truncated }
+            jumps += 1
+            if !jumped { at = cursor + 2 }
+            jumped = true
+            limit = target
+            cursor = target
+            continue
+        }
+        if len > MAX_LABEL_BYTES { fail .LabelTooLong }
+        if cursor + 1 + len > packet.len() { fail .Truncated }
+        if wire.len() + 1 + len > MAX_NAME_BYTES { fail .NameTooLong }
+        wire.push(len.to_u8())
+        for i in 0..len { wire.push(std.text.ascii_lower(packet[cursor + 1 + i])) }
+        cursor += 1 + len
+        if len == 0 { break }
+    }
+    if !jumped { at = cursor }
+    Name { wire }
+}
+
+/// The uncompressed wire form, root label included.
+pub fn Name.as_wire(n: Name) -> [u8] from { n } { n.wire.view_of() }
+
+pub fn Name.is_root(n: Name) -> bool { n.wire.len() == 1 }
+
+/// `n` without its first label, or `None` for the root.
+pub fn Name.parent(n: Name) -> Option<Name> {
+    if n.is_root() { return .None }
+    let start = 1 + n.wire[0].to_u64()
+    .Some(Name { wire: n.wire.slice(start, n.wire.len()) })
+}
+
+/// Whether `n` is `zone` or lies below it.
+pub fn Name.is_within(n: Name, zone: Name) -> bool {
+    let at: u64 = 0
+    while n.wire.len() - at > zone.wire.len() { at += 1 + n.wire[at].to_u64() }
+    n.wire.view_of()[at..].eq(zone.wire)
+}
+
+/// `*.n`, the owner of the records a wildcard at `n` supplies, or `None` if that is too long.
+pub fn Name.wildcard(n: Name) -> Option<Name> {
+    if n.wire.len() + 2 > MAX_NAME_BYTES { return .None }
+    let wire: Vec<u8> = [1, '*']
+    for byte in n.wire { wire.push(byte) }
+    .Some(Name { wire })
+}
+
+/// Absolute master-file text, such as `www.example.com.`.
+pub fn Name.text(n: Name) -> str {
+    if n.is_root() { return "." }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.wire.len() + 1)
+    let at: u64 = 0
+    while n.wire[at] != 0 {
+        let end = at + 1 + n.wire[at].to_u64()
+        for i in at + 1..end { push_escaped(mut out, n.wire[i], '.') }
+        out.push_byte('.')
+        at = end
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Appends `b` as master-file text, escaping `special`, the backslash and unprintable bytes.
+pub fn push_escaped(mut out: std.bytes.Bytes, b: u8, special: u8) {
+    if b == special || b == '\\' {
+        out.push_byte('\\')
+        out.push_byte(b)
+    } else if b > ' ' && b < 127 || b == ' ' && special == '"' {
+        out.push_byte(b)
+    } else {
+        out.push_byte('\\')
+        out.push_byte('0' + b / 100)
+        out.push_byte('0' + b / 10 % 10)
+        out.push_byte('0' + b % 10)
+    }
+}

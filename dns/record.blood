@@ -1,0 +1,175 @@
+/// Resource record types and data (RFC 1035 §3.2, RFC 3596, RFC 2782, RFC 8659).
+namespace bloodns
+
+/// A record type this server knows by name, or `Other` with its number (RFC 3597).
+@derive(Copy, Eq, Hash)
+pub enum RecordType {
+    A,
+    Ns,
+    Cname,
+    Soa,
+    Ptr,
+    Hinfo,
+    Mx,
+    Txt,
+    Aaaa,
+    Srv,
+    Ds,
+    Opt,
+    Ixfr,
+    Axfr,
+    Any,
+    Caa,
+    Other(u16),
+}
+
+priv struct TypeRow {
+    record_type: RecordType,
+    code: u16,
+    name: str,
+}
+
+/// Every named type once: its number and its mnemonic.
+priv const TYPES: [TypeRow; 16] = [
+    TypeRow { record_type: .A, code: 1, name: "A" },
+    TypeRow { record_type: .Ns, code: 2, name: "NS" },
+    TypeRow { record_type: .Cname, code: 5, name: "CNAME" },
+    TypeRow { record_type: .Soa, code: 6, name: "SOA" },
+    TypeRow { record_type: .Ptr, code: 12, name: "PTR" },
+    TypeRow { record_type: .Hinfo, code: 13, name: "HINFO" },
+    TypeRow { record_type: .Mx, code: 15, name: "MX" },
+    TypeRow { record_type: .Txt, code: 16, name: "TXT" },
+    TypeRow { record_type: .Aaaa, code: 28, name: "AAAA" },
+    TypeRow { record_type: .Srv, code: 33, name: "SRV" },
+    TypeRow { record_type: .Opt, code: 41, name: "OPT" },
+    TypeRow { record_type: .Ds, code: 43, name: "DS" },
+    TypeRow { record_type: .Ixfr, code: 251, name: "IXFR" },
+    TypeRow { record_type: .Axfr, code: 252, name: "AXFR" },
+    TypeRow { record_type: .Any, code: 255, name: "ANY" },
+    TypeRow { record_type: .Caa, code: 257, name: "CAA" },
+]
+
+pub fn RecordType.from_code(code: u16) -> RecordType {
+    for row in TYPES { if row.code == code { return row.record_type } }
+    .Other(code)
+}
+
+pub fn RecordType.code(t: RecordType) -> u16 {
+    if t is .Other(code) { return code }
+    for row in TYPES { if row.record_type == t { return row.code } }
+    0
+}
+
+/// The mnemonic, or `TYPE123` for a type without one.
+pub fn RecordType.text(t: RecordType) -> str {
+    for row in TYPES { if row.record_type == t { return row.name.clone() } }
+    "TYPE${t.code()}"
+}
+
+/// Parses a mnemonic or `TYPE123`, in any case.
+pub fn RecordType.parse(text: str) -> Option<RecordType> {
+    let upper = std.text.ascii_upper_str(text)
+    for row in TYPES { if row.name == upper { return .Some(row.record_type) } }
+    let digits = std.text.strip_prefix(upper, "TYPE") ?? return .None
+    let code = std.num.parse_u64(digits) ?? return .None
+    if code > 65535 { .None } else { .Some(RecordType.from_code(code.to_u16())) }
+}
+
+/// Whether this type only makes sense in a question or as message metadata, never in a zone.
+pub fn RecordType.is_meta(t: RecordType) -> bool {
+    let code = t.code()
+    code == 0 || t is .Opt || code >= 128 && code <= 255
+}
+
+/// Start of authority: the zone's version and timers.
+@derive(Eq)
+pub struct Soa {
+    pub primary: Name,
+    pub contact: Name,
+    pub serial: u32,
+    pub refresh: u32,
+    pub retry: u32,
+    pub expire: u32,
+    pub minimum: u32,
+}
+
+/// The data of one record. Class is always `IN`.
+@derive(Eq)
+pub enum RecordData {
+    A(std.sys.Ipv4Addr),
+    Aaaa(std.sys.Ipv6Addr),
+    Ns(Name),
+    Cname(Name),
+    Ptr(Name),
+    Soa(Soa),
+    Mx { preference: u16, exchange: Name },
+    Txt(Vec<Vec<u8>>),
+    Srv { priority: u16, weight: u16, port: u16, target: Name },
+    Caa { flags: u8, tag: str, value: Vec<u8> },
+    /// Any other type as opaque bytes.
+    Raw { record_type: RecordType, bytes: Vec<u8> },
+}
+
+pub fn RecordData.record_type(d: RecordData) -> RecordType {
+    match d {
+        .A(_) => .A,
+        .Aaaa(_) => .Aaaa,
+        .Ns(_) => .Ns,
+        .Cname(_) => .Cname,
+        .Ptr(_) => .Ptr,
+        .Soa(_) => .Soa,
+        .Mx { .. } => .Mx,
+        .Txt(_) => .Txt,
+        .Srv { .. } => .Srv,
+        .Caa { .. } => .Caa,
+        .Raw { record_type, .. } => record_type,
+    }
+}
+
+/// The host this record sends clients to, whose addresses belong in the additional section.
+pub fn RecordData.target(d: RecordData) -> Option<Name> {
+    match d {
+        .Ns(host) => .Some(host.clone()),
+        .Mx { exchange, .. } => .Some(exchange.clone()),
+        .Srv { target, .. } => .Some(target.clone()),
+        _ => .None,
+    }
+}
+
+priv fn quoted(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 2)
+    out.push_byte('"')
+    for b in bytes { push_escaped(mut out, b, '"') }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out)
+}
+
+/// The data as master-file text.
+pub fn RecordData.text(d: RecordData) -> str {
+    match d {
+        .A(ip) => ip.text(),
+        .Aaaa(ip) => ip.text(),
+        .Ns(name) | .Cname(name) | .Ptr(name) => name.text(),
+        .Soa(soa) => "${soa.primary} ${soa.contact} ${soa.serial} ${soa.refresh} ${soa.retry} ${soa.expire} ${soa.minimum}",
+        .Mx { preference, exchange } => "$preference $exchange",
+        .Txt(strings) => std.text.join([quoted(s) for s in strings], " "),
+        .Srv { priority, weight, port, target } => "$priority $weight $port $target",
+        .Caa { flags, tag, value } => "$flags $tag ${quoted(value)}",
+        .Raw { bytes, .. } => {
+            let out = "\\# ${bytes.len()}"
+            if !bytes.is_empty() { out.push(" ") }
+            for b in bytes {
+                out.push(std.text.from_utf8_lossy([std.enc.hex_digit_lower((b >> 4).to_u64()), std.enc.hex_digit_lower((b & 15).to_u64())]))
+            }
+            out
+        },
+    }
+}
+
+/// One resource record.
+@derive(Eq)
+pub struct Record {
+    pub owner: Name,
+    pub ttl: u32,
+    pub data: RecordData,
+}

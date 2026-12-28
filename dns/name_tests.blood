@@ -1,0 +1,54 @@
+namespace bloodns
+
+priv fn name(text: str) -> Name fails { NameError } { Name.parse(text, Name.root())? }
+
+test "names parse relative to an origin and fold case" {
+    let origin = name("Example.COM.")?
+    assert Name.parse("www", origin)?.text() == "www.example.com."
+    assert Name.parse("@", origin)? == origin
+    assert Name.parse("ns.other.net.", origin)?.text() == "ns.other.net."
+    assert Name.root().text() == "."
+}
+
+test "escapes survive a round trip" {
+    let odd = name(r"a\.b\032c\\d.example.")?
+    assert odd.text() == r"a\.b\032c\\d.example."
+    assert name(odd.text())? == odd
+}
+
+test "bad names are refused" {
+    let long = "a".repeat(64)
+    for (text, why) in [
+        ("a..b.", NameError.EmptyLabel),
+        ("", NameError.EmptyLabel),
+        (r"a\25", NameError.BadEscape),
+        (r"a\256", NameError.BadEscape),
+        (long, NameError.LabelTooLong),
+        ("${"abcdefg.".repeat(32)}", NameError.NameTooLong),
+    ] {
+        assert (try name(text)).err() == .Some(why)
+    }
+}
+
+test "suffixes match whole labels only" {
+    let zone = name("example.com.")?
+    assert zone.is_within(zone)
+    assert name("a.b.example.com.")?.is_within(zone)
+    assert !name("badexample.com.")?.is_within(zone)
+    assert !name("com.")?.is_within(zone)
+    assert zone.is_within(Name.root())
+}
+
+test "a compressed name follows pointers backwards" {
+    let packet = b"\x03com\x00\x07example\xc0\x00\x03WWW\xc0\x05"
+    let at: u64 = 15
+    assert Name.read(packet, mut at)?.text() == "www.example.com."
+    assert at == packet.len()
+}
+
+test "pointer loops and truncated names are refused" {
+    for packet in [b"\xc0\x00".to_vec(), b"\x01a\xc0\x00".to_vec(), b"\xc0\x05".to_vec(), b"\x05ab".to_vec(), b"\x01a".to_vec(), b"\xc0".to_vec()] {
+        let at: u64 = 0
+        assert (try Name.read(packet, mut at)).err() == .Some(NameError.Truncated)
+    }
+}
