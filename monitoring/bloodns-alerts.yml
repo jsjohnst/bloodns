@@ -1,0 +1,52 @@
+# Alerts for Prometheus. They expect the job to be named `bloodns`.
+groups:
+  - name: bloodns
+    rules:
+      - alert: BloodnsDown
+        expr: up{job="bloodns"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "bloodns on {{ $labels.instance }} does not answer"
+          description: "Prometheus could not read its metrics for 2 minutes. DNS may be down too."
+      - alert: BloodnsServerFailures
+        expr: |
+          sum by (instance) (rate(bloodns_responses_total{code="SERVFAIL"}[5m]))
+            / sum by (instance) (rate(bloodns_responses_total[5m])) > 0.01
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the replies of {{ $labels.instance }} are SERVFAIL"
+          description: "A zone that did not load is answered with SERVFAIL. The admin page and the log say why."
+      - alert: BloodnsBrokenZoneFiles
+        expr: bloodns_broken_zone_files > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} zones on {{ $labels.instance }} did not load"
+          description: "The last good version is served, if there was one. The admin page says what is wrong."
+      - alert: BloodnsSlow
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(bloodns_response_seconds_bucket[5m]))) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "1 in 100 replies of {{ $labels.instance }} takes over {{ $value | humanizeDuration }}"
+      - alert: BloodnsRateLimiting
+        expr: rate(bloodns_limited_responses_total[5m]) > 10
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} holds back {{ $value | humanize }} replies a second"
+          description: "One network is asking a lot, or its address is being forged for an amplification attack."
+      - alert: BloodnsBackupFailed
+        expr: increase(bloodns_backups_total{result="failed"}[1h]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A backup of the zones on {{ $labels.instance }} failed"
+          description: "It is tried again every five minutes. The admin page and the log say why."
+      - alert: BloodnsBackupOld
+        # For the default of one backup a day. 0 means there was none since the start, or backups are off.
+        expr: time() - (bloodns_last_backup_timestamp_seconds > 0) > 2 * 86400
+        labels: { severity: warning }
+        annotations:
+          summary: "The zones on {{ $labels.instance }} were last backed up {{ $value | humanizeDuration }} ago"

@@ -45,7 +45,9 @@ pub struct Totals {
 pub shareable service Telemetry {
     fn replied(event: QueryEvent)
     fn ignored()
-    fn limited()
+    fn limited(at_ms: i64)
+    /// What was asked over the last `minutes`.
+    fn traffic(now_ms: i64, since_ms: i64, minutes: i64) -> TrafficView
     /// A reload finished, or with `None` could not read the zone directory at all.
     fn reloaded(summary: Option<CatalogSummary>)
     /// The zones in force changed without a reload: the first load.
@@ -166,6 +168,7 @@ pub layer Telemetry.Live: Telemetry fails { metrics.Error } {
     let meters: Meters = Meters.open()?
     defer Meters.close(move meters)
     let log: Mutex<Recent> = Mutex.new(Recent { events: [], next: 0 })
+    let traffic_log: Mutex<Traffic> = Mutex.new(Traffic.empty())
 
     fn replied(event: QueryEvent) {
         let record_type = if event.record_type.is_empty() { "NONE" } else { type_label(event.record_type) }
@@ -175,11 +178,17 @@ pub layer Telemetry.Live: Telemetry fails { metrics.Error } {
         if event.truncated { meters.truncated.inc() }
         meters.latency.observe(event.micros.to_f64() / 1_000_000.0)
         log.with { mut recent => recent.push(event) }
+        traffic_log.with { mut t => t.count_reply(event.at_ms, event.code) }
     }
 
     fn ignored() { meters.ignored.inc() }
 
-    fn limited() { meters.limited.inc() }
+    fn limited(at_ms: i64) {
+        meters.limited.inc()
+        traffic_log.with { mut t => t.count_limited(at_ms) }
+    }
+
+    fn traffic(now_ms: i64, since_ms: i64, minutes: i64) -> TrafficView { traffic_log.with { t => t.view(now_ms, since_ms, minutes) } }
 
     fn reloaded(summary: Option<CatalogSummary>) {
         count(meters.reloads, [if summary is .Some(_) { "ok" } else { "failed" }])

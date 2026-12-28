@@ -20,6 +20,7 @@ priv const PAGE: str = r##"<!doctype html>
   --good: light-dark(#1d6b45, #74c69d);
   --warn: light-dark(#8a5a00, #e9b949);
   --bad: light-dark(#a3202c, #f0808a);
+  --line: light-dark(#a3202c, #dd5f6c);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 * { box-sizing: border-box; }
@@ -70,6 +71,21 @@ td.actions { white-space: nowrap; text-align: right; }
 td.actions button + button { margin-left: .9rem; }
 pre.diff { margin: 0; font: .85rem/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .row { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
+.chart { position: relative; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem .9rem .5rem; min-width: 0; }
+.chart h3 { font-size: .9rem; font-weight: 500; color: var(--quiet); margin: 0; }
+.chart p { margin: 0 0 .3rem; font-size: 1.3rem; }
+.chart svg { display: block; width: 100%; height: 130px; overflow: visible; touch-action: pan-y; }
+.chart text { fill: var(--quiet); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart .grid { stroke: var(--rule); stroke-width: 1; }
+.chart .cross { stroke: var(--quiet); stroke-width: 1; }
+.chart .data { fill: none; stroke: var(--line); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .wash { fill: var(--line); opacity: .1; }
+.chart .dot { fill: var(--line); stroke: var(--panel); stroke-width: 2; }
+.tip { position: absolute; top: 3.4rem; pointer-events: none; background: var(--panel); border: 1px solid var(--rule); border-radius: 5px; padding: .25rem .55rem; font-size: .8rem; white-space: nowrap; }
+.tip b { display: block; font-size: .95rem; }
+details { margin-top: .8rem; }
+summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
 </style>
 </head>
 <body>
@@ -95,6 +111,19 @@ pre.diff { margin: 0; font: .85rem/1.5 var(--mono); white-space: pre-wrap; overf
 <main id="content">
   <div id="notice" role="alert" hidden></div>
   <section aria-label="Totals"><dl class="facts" id="totals"></dl></section>
+  <section>
+    <div class="row"><h2>Traffic</h2>
+      <select id="range" aria-label="Time shown"><option value="60">Last hour</option><option value="360">Last 6 hours</option><option value="1440">Last day</option><option value="10080">Last week</option></select>
+      <span class="quiet" id="traffic-note"></span>
+    </div>
+    <div class="charts" id="charts"></div>
+    <details><summary>Show as a table</summary>
+      <div class="scroll tall"><table>
+        <thead><tr><th>From</th><th class="n">Queries</th><th class="n">Names not found</th><th class="n">Errors</th><th class="n">Rate limited</th></tr></thead>
+        <tbody id="traffic"></tbody>
+      </table></div>
+    </details>
+  </section>
   <section>
     <div class="row"><h2>Zones</h2><span class="grow"></span><button id="import-open" hidden>Import records</button></div>
     <div class="scroll"><table>
@@ -290,7 +319,7 @@ function showStatus(s) {
   $("backups-section").hidden = !b.dir;
   facts($("backups"), [
     ["Directory", b.dir], ["Every", duration(b.every_seconds * 1000)], ["Copies", `${b.copies.length}, at most ${b.keep}`], ["Latest", b.copies[0] || "none yet"],
-    ["Up to date at", b.checked_at_ms ? new Date(b.checked_at_ms).toLocaleString() : "not checked yet"], ...(b.error ? [["Latest try failed", b.error, "bad"]] : []), ...(b.missing.length ? [["Lacks, did not load", b.missing.join(", "), "bad"]] : []),
+    ["Last checked", b.checked_at_ms ? new Date(b.checked_at_ms).toLocaleString() : "not since the start"], ...(b.error ? [["Latest try failed", b.error, "bad"]] : []), ...(b.missing.length ? [["Lacks, did not load", b.missing.join(", "), "bad"]] : []),
   ]);
   fill($("zones"), s.zones.map(z => {
     let name = "not loaded";
@@ -479,11 +508,11 @@ function showQueries() {
 /// Swaps the page for the sign-in form, and forgets what was on show.
 function showSignIn(needed) {
   if (needed && !$("content").hidden) {
-    closeZone();
+    closeZone(); trafficAt = 0;
     queries = [];
     Object.assign(changes, { zone: "", list: [], more: false, key: "" });
     notify("");
-    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names", "backups"]) $(id).replaceChildren();
+    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names", "backups", "traffic", "charts"]) $(id).replaceChildren();
     $("lookup-result").hidden = true;
     $("import").reset();
     $("import-message").textContent = "";
@@ -501,6 +530,95 @@ async function start() {
   } catch { /* the refresh below says that the server is not responding */ }
   await refresh();
 }
+const CHARTS = [["queries", "Queries"], ["not_found", "Names not found"], ["errors", "Errors"], ["limited", "Rate limited replies"]];
+let traffic = null, trafficAt = 0;
+function svg(tag, attributes, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attributes)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+const compact = n => n < 10000 ? n.toLocaleString() : new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(n);
+function clock(ms) {
+  const long = traffic.step_minutes * traffic.points.length > 1440 || new Date(ms).toDateString() !== new Date().toDateString();
+  return new Date(ms).toLocaleString(undefined, long ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
+}
+/* The top of the axis: 2, 4, 10, 20, 40, 100 and so on, so that half of it is a round number too. */
+function axisTop(max) {
+  for (let unit = 1; ; unit *= 10) for (const n of [2, 4, 10]) if (n * unit >= max) return n * unit;
+}
+function drawChart(box, key, title) {
+  const all = traffic.points, old = box.querySelector("svg"), hadFocus = old && old === document.activeElement;
+  const W = Math.max(box.clientWidth - 30, 200), H = 130, left = 40, right = 6, top = 8, bottom = 20;
+  const highest = axisTop(Math.max(...all.map(p => p[key]), 0));
+  const x = i => left + i * (W - left - right) / Math.max(all.length - 1, 1), y = v => top + (1 - v / highest) * (H - top - bottom);
+  const total = all.reduce((sum, p) => sum + p[key], 0);
+  const picture = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0", "aria-label": `${title}: ${total} in all, at most ${Math.max(...all.map(p => p[key]))} in ${traffic.step_minutes} min. Arrow keys read single points.` });
+  for (const v of [0, highest / 2, highest]) {
+    picture.append(svg("line", { class: "grid", x1: left, x2: W - right, y1: y(v), y2: y(v) }), svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, compact(v)));
+  }
+  picture.append(svg("text", { x: left, y: H - 4 }, clock(all[0].at_ms)));
+  if (all.length > 1) picture.append(svg("text", { x: W - right, y: H - 4, "text-anchor": "end" }, clock(all.at(-1).at_ms)));
+  const line = all.map((p, i) => `${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`).join("L");
+  picture.append(svg("path", { class: "wash", d: `M${left},${y(0)}L${line}L${x(all.length - 1)},${y(0)}Z` }), svg("path", { class: "data", d: "M" + line }));
+  const cross = svg("line", { class: "cross", y1: top, y2: H - bottom }), dot = svg("circle", { class: "dot", r: 5 });
+  picture.append(cross, dot);
+  const tip = document.createElement("div"), value = document.createElement("b"), when = document.createElement("span");
+  tip.className = "tip"; when.className = "quiet"; tip.append(value, when);
+  const point = at => {
+    box.at = at;
+    const i = at === null ? all.length - 1 : all.findIndex(p => p.at_ms === at), shown = at !== null && i >= 0;
+    tip.hidden = !shown; cross.style.display = shown ? "" : "none";
+    const p = all[Math.max(i, 0)];
+    dot.setAttribute("cx", x(Math.max(i, 0))); dot.setAttribute("cy", y(p[key]));
+    if (!shown) return;
+    cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i));
+    value.textContent = p[key].toLocaleString(); when.textContent = clock(p.at_ms);
+    const middle = x(i) > W / 2;
+    tip.style.left = middle ? "" : x(i) + 28 + "px"; tip.style.right = middle ? W - x(i) + 28 + "px" : "";
+  };
+  picture.onpointermove = e => {
+    const r = picture.getBoundingClientRect(), i = Math.round(((e.clientX - r.left) * W / r.width - left) / ((W - left - right) / Math.max(all.length - 1, 1)));
+    point(all[Math.min(Math.max(i, 0), all.length - 1)].at_ms);
+  };
+  picture.onpointerleave = () => { if (picture.isConnected) point(null); };
+  picture.onkeydown = e => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const i = all.findIndex(p => p.at_ms === box.at);
+    point(all[i < 0 ? all.length - 1 : Math.min(Math.max(i + step, 0), all.length - 1)].at_ms);
+  };
+  const h = document.createElement("h3"), sum = document.createElement("p");
+  h.textContent = title; sum.textContent = total.toLocaleString();
+  const at = box.at ?? null;
+  box.replaceChildren(h, sum, picture, tip);
+  point(at);
+  if (hadFocus) picture.focus();
+  picture.onblur = () => point(null);
+}
+function showTraffic() {
+  /* The latest point is still being counted, and would look like a drop. */
+  traffic.points.pop();
+  const some = traffic.points.length > 0;
+  const step = traffic.step_minutes === 1 ? "a minute" : traffic.step_minutes + " minutes";
+  $("traffic-note").textContent = some ? `One point covers ${step}. Counted since the server started.` : `The first point follows after ${step}.`;
+  $("charts").hidden = !some;
+  if (some) for (const [i, [key, title]] of CHARTS.entries()) {
+    if (!$("charts").children[i]) { const box = document.createElement("div"); box.className = "chart"; $("charts").append(box); }
+    drawChart($("charts").children[i], key, title);
+  }
+  fill($("traffic"), [...traffic.points].reverse().map(p => row(cell(clock(p.at_ms)), ...[p.queries, p.not_found, p.errors, p.limited].map(n => cell(n.toLocaleString(), "n")))), 5, "Nothing counted yet.");
+}
+async function refreshTraffic() {
+  const minutes = $("range").value, latest = await get("/api/traffic?minutes=" + minutes);
+  if ($("content").hidden || minutes !== $("range").value) return;
+  traffic = latest; trafficAt = Date.now();
+  showTraffic();
+}
+$("range").onchange = () => refreshTraffic().catch(() => {});
+let resized = 0;
+window.onresize = () => { clearTimeout(resized); resized = setTimeout(() => refreshTraffic().catch(() => {}), 200); };
 async function refresh() {
   if ($("content").hidden) return;
   try {
@@ -508,6 +626,7 @@ async function refresh() {
     if ($("content").hidden) return; // signed out meanwhile
     showStatus(status);
     if (latest) { queries = latest; showQueries(); }
+    if (Date.now() - trafficAt > 10000) await refreshTraffic();
     $("link").textContent = "Live";
     $("link").className = "good";
   } catch {

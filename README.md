@@ -226,7 +226,8 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | --- | --- |
 | `/` | the web page |
 | `/healthz` | `ok` while the server runs |
-| `/metrics` | Prometheus metrics |
+| `/api/traffic?minutes=60` | queries, errors and limited replies over time, for at most a week |
+| `/metrics` | [Prometheus metrics](#monitoring) |
 | `/api/status` | addresses, uptime, totals and the state of each zone |
 | `/api/zone?origin=example.com.` | every record of a zone |
 | `/api/queries` | the last 200 queries |
@@ -286,6 +287,18 @@ The interface speaks plain HTTP, so a password or token sent across a network ca
 
 The query log shows no client address for TCP, because Blood's socket library does not expose it.
 
+### Monitoring
+
+The admin page draws the queries, names not found, errors and rate limited replies of the last hour, six hours, day or week. These counts are kept in memory, so they start again with the server.
+
+For more, [`monitoring/`](monitoring) has files for [Prometheus](https://prometheus.io) and [Grafana](https://grafana.com):
+
+- `prometheus.yml`: an example configuration that reads `/metrics`
+- `bloodns-alerts.yml`: alerts when the server is down, fails to answer, is slow, holds back many replies, has zones that did not load, or has no recent backup
+- `grafana-dashboard.json`: a dashboard, to import under **Dashboards → New → Import**
+
+They expect the Prometheus job to be named `bloodns`.
+
 ## Limits
 
 Anyone can send UDP queries with a forged address, so that the replies flood someone else. The server therefore counts its UDP replies to each client network (a /24 for IPv4, a /56 for IPv6): 20 a second of any one reply, and 200 replies in all. `--rate-limit` changes the 20, and with it the 200. Names count as one reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them. Beyond a limit, half of the replies are dropped and half go out empty and marked as truncated, which makes a real client ask again over TCP. A signature does not lift the limit for queries, since a signed query can be captured and sent again; new updates with a good signature are not limited. The log, the admin page and `bloodns_limited_responses_total` show when this happens. Clients behind one address, such as those that reach a container through a published port, share a limit.
@@ -310,6 +323,7 @@ TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 w
 | `dns/` | names, records, reading and writing messages, and signatures |
 | `zones/` | the zone file parser, answering from a zone, editing, and the set of zones, from files or the database |
 | `server/` | the UDP and TCP servers, dynamic updates, metrics and signals |
+| `monitoring/` | files for Prometheus and Grafana |
 | `admin/` | the admin API and page |
 
 Tests sit beside the code in `*_tests.blood` files. After a change, run:

@@ -69,7 +69,7 @@ pub layer ReplyLimit.PerNetwork(per_second: u32): ReplyLimit needs { Telemetry, 
                 (if drops { Verdict.Drop } else { Verdict.Truncate }, is_news)
             }
         }
-        if !(verdict is .Send) { Telemetry.limited() }
+        if !(verdict is .Send) { Telemetry.limited(std.time.wall_ns() / 1_000_000) }
         if is_news {
             let from = client.text()
             std.Log.warn("limiting replies over UDP", [.Str("client", from), .Str("reply", reply)])
