@@ -4,13 +4,46 @@ At the end of this page you have a server with a zone of your own, which you can
 
 This sets up one server with a database, which the manual calls [Live](README.md#three-ways-to-run-it). You can turn it into the manager of [several servers](fleet.md) later.
 
-There is no download yet, so you build bloodns from its source: [in a container](#in-a-container), where you need nothing else, or [directly on your machine](#directly-on-your-machine).
+There is no download yet, so each way builds bloodns from its source:
+
+- [With one command](#with-one-command), on a Mac: a script does it all.
+- [With your coding agent](#with-your-coding-agent): it reads this page and does it for you.
+- [In a container](#in-a-container), the safe and transparent way: you run each step yourself.
+- [Directly on your machine](#directly-on-your-machine), without a container.
 
 > **Early software.** Blood, the language, says that it is [not ready for production](https://github.com/anomalyco/blood#readme), and bloodns is young too. Use it to learn, at home or in a lab, and not yet for a domain that you depend on.
 
+## With one command
+
+On a Mac with Apple silicon, macOS 26 or newer, and [Homebrew](https://brew.sh):
+
+```sh
+curl -fsSL https://jsjohnst.github.io/bloodns/install.sh | bash
+```
+
+[The script](https://github.com/jsjohnst/bloodns/blob/main/docs/install.sh) takes the same steps as [In a container](#in-a-container). It checks your Mac first, and stops before it changes anything if a port is taken or something else is in the way. The source goes into `~/bloodns`, or where `BLOODNS_SOURCE` says.
+
+Go on with [your first zone](#your-first-zone).
+
+## With your coding agent
+
+Give this to an agent that can run commands on your machine:
+
+```text
+Set up bloodns, an authoritative DNS server, on this computer.
+
+Read https://raw.githubusercontent.com/jsjohnst/bloodns/main/docs/getting-started.md and follow it. Before you install anything, tell me what you are going to run, and ask me which domain to make a zone for (example.com is fine for a try).
+
+Then install and start bloodns, make the zone with a www record, and check with dig that the server answers. Keep it on 127.0.0.1: do not open it to the network or change my firewall.
+
+At the end, tell me the address of the web interface, where the data is, and how to stop and remove everything.
+```
+
+If you are that agent: use [In a container](#in-a-container) on a Mac with Apple silicon, and [Directly on your machine](#directly-on-your-machine) elsewhere. Make the zone and its record with the [HTTP API](https://raw.githubusercontent.com/jsjohnst/bloodns/main/docs/api.md).
+
 ## In a container
 
-This uses [Apple's `container`](https://github.com/apple/container), on a Mac with Apple silicon and [Homebrew](https://brew.sh).
+The safe and transparent way: you see each step, and the server runs apart from the rest of your Mac. This uses [Apple's `container`](https://github.com/apple/container), on a Mac with Apple silicon and [Homebrew](https://brew.sh).
 
 1. Install it, and get the source:
 

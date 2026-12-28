@@ -16,7 +16,7 @@ title: bloodns
   <div>
     <h1>Authoritative DNS, from one server to a fleet</h1>
     <p>bloodns publishes your domains from zone files, from a database with a web interface, or from a group of servers run by one manager. DNSSEC, dynamic updates and zone transfers are built in.</p>
-    <div class="go"><a class="button" href="{{ '/docs/getting-started/' | relative_url }}">Get started</a> <a href="https://github.com/{{ site.repository }}">Source on GitHub</a></div>
+    <div class="go"><a class="button" href="#install">Install</a> <a href="https://github.com/{{ site.repository }}">Source on GitHub</a></div>
   </div>
   <div class="label" role="group" aria-label="Pick a record type to see what bloodns answers">
     <div class="types" id="types">
@@ -32,6 +32,43 @@ example.com.  3600  IN  A  192.0.2.80</pre>
 <div class="wide first-shot">
   {% include shot.html name="overview" alt="The overview of the web interface: totals of queries, zones and records, and charts of queries, names not found, errors and rate limited replies over the last hour" %}
 </div>
+
+<section class="run" id="install"><div class="wide">
+  <div>
+    <h2>Install it</h2>
+    <p>On a Mac with Apple silicon, macOS 26 or newer, and <a href="https://brew.sh">Homebrew</a>. All three ways build bloodns from source and run it in a container that only your Mac can reach. Then <a href="{{ '/docs/getting-started/' | relative_url }}#your-first-zone">make your first zone</a> at <code>http://127.0.0.1:8053</code>.</p>
+  </div>
+  <div class="routes">
+    <h3>With one command</h3>
+    <p>It checks your Mac first and stops if something is in the way. <a href="{{ '/install.sh' | relative_url }}">Read the script</a></p>
+    <pre class="sh">curl -fsSL https://jsjohnst.github.io/bloodns/install.sh | bash</pre>
+    <h3>With your coding agent</h3>
+    <p>Give it this prompt:</p>
+    <pre class="copy prose">Set up bloodns, an authoritative DNS server, on this computer.
+
+Read https://raw.githubusercontent.com/jsjohnst/bloodns/main/docs/getting-started.md and follow it. Before you install anything, tell me what you are going to run, and ask me which domain to make a zone for (example.com is fine for a try).
+
+Then install and start bloodns, make the zone with a www record, and check with dig that the server answers. Keep it on 127.0.0.1: do not open it to the network or change my firewall.
+
+At the end, tell me the address of the web interface, where the data is, and how to stop and remove everything.</pre>
+    <h3>Safe and transparent</h3>
+    <p>Run each step yourself, and see what it does. <a href="{{ '/docs/getting-started/' | relative_url }}#in-a-container">The steps explained</a></p>
+    <pre class="sh">brew install container
+container system start
+git clone https://github.com/jsjohnst/bloodns.git
+cd bloodns
+container build --memory 8g -t bloodns -f Containerfile .
+container volume create bloodns-data
+container run --rm --user root --entrypoint /bin/chown \
+  -v bloodns-data:/var/lib/bloodns bloodns bloodns /var/lib/bloodns
+container run -d --name bloodns \
+  -v bloodns-data:/var/lib/bloodns \
+  -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
+  -p 127.0.0.1:8053:8053/tcp \
+  bloodns --db /var/lib/bloodns/bloodns.db
+open http://127.0.0.1:8053</pre>
+  </div>
+</div></section>
 
 <div class="wide">
 <section class="plain">
@@ -130,25 +167,7 @@ bloodns --join 10.0.0.1:8055</pre>
   </div>
   <figure>{% include shot.html name="queries" alt="The Queries page, with the answer to a lookup and a live list of recent queries" %}</figure>
 </section>
-</div>
 
-<section class="run"><div class="wide">
-  <div>
-    <h2>Try it on a Mac</h2>
-    <p>This builds the container image and serves the example zones. <a href="{{ '/docs/getting-started/' | relative_url }}">Get started</a> continues with a zone of your own, and covers running it without a container.</p>
-  </div>
-<pre>brew install container &amp;&amp; container system start
-git clone https://github.com/{{ site.repository }}.git &amp;&amp; cd bloodns
-container build --memory 8g -t bloodns -f Containerfile .
-container run -d --name bloodns -v "$PWD/examples/zones:/etc/bloodns/zones" \
-  -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
-  -p 127.0.0.1:8053:8053/tcp bloodns
-
-dig @127.0.0.1 -p 5300 www.example.com
-open http://127.0.0.1:8053</pre>
-</div></section>
-
-<div class="wide">
 <section class="plain">
   <h2>Before you depend on it</h2>
   <div class="fit">
@@ -175,6 +194,7 @@ open http://127.0.0.1:8053</pre>
 </div>
 </main>
 {% include foot.html %}
+<script src="{{ '/assets/code.js' | relative_url }}"></script>
 <script>
 "use strict";
 /* What a bloodns with this zone answers, as dig shows it. */

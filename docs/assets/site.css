@@ -65,6 +65,12 @@ img { max-width: 100%; height: auto; }
 .run .wide { display: grid; grid-template-columns: minmax(0, 21rem) minmax(0, 1fr); gap: 1.5rem 4rem; }
 .run h2 { margin-top: 0; font-size: 1.95rem; line-height: 1.12; font-weight: 750; font-stretch: 94%; }
 .run pre { background: var(--page); margin: 0; }
+.routes { min-width: 0; }
+.routes h3 { margin: 2.2rem 0 .3rem; font-size: 1.15rem; }
+.routes h3:first-child { margin-top: 0; }
+.routes p { margin: 0 0 .7rem; }
+.routes .prose { white-space: pre-wrap; overflow-wrap: anywhere; padding-right: 5rem; }
+.routes .pre button { opacity: 1; }
 .spec { width: 100%; border-collapse: collapse; }
 .spec th, .spec td { text-align: left; vertical-align: top; padding: .8rem 0; border-top: 1px solid var(--rule); }
 .spec th { width: 15rem; padding-right: 2rem; font-weight: 650; }
@@ -115,6 +121,9 @@ footer .wide { display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding-top: 1.5
 .page td code { overflow-wrap: break-word; }
 @media (min-width: 56.01rem) { .page td:first-child code { white-space: nowrap; } }
 .pre { position: relative; }
+.command::before, .more::before { color: var(--quiet); user-select: none; -webkit-user-select: none; }
+.command::before { content: "$ "; }
+.more::before { content: "> "; }
 .pre button { position: absolute; top: .45rem; right: .45rem; font: inherit; font-size: .8rem; color: var(--ink); background: var(--page); border: 1px solid var(--rule); border-radius: 4px; padding: .15rem .6rem; cursor: pointer; opacity: 0; }
 .pre:hover button, .pre button:focus-visible { opacity: 1; }
 @media (hover: none) { .pre button { opacity: 1; } }
@@ -135,6 +144,7 @@ footer .wide { display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding-top: 1.5
   .page h1 { font-size: 2.1rem; }
 }
 @media (max-width: 30rem) {
+  .routes .pre pre { padding: 2.7rem 1.1rem .9rem; }
   .top .wide { column-gap: 1.1rem; font-size: .98rem; }
   .spec th, .spec td { display: block; width: auto; }
   .spec td { border-top: 0; padding-top: 0; }
