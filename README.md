@@ -176,7 +176,7 @@ send
 END
 ```
 
-`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. A captured update could be sent again within those 5 minutes; a client that minds can add a `prereq` line. The file holds secrets, so make it readable only by the server. `SIGHUP` reads it again. The `http` update protocols of commercial Dynamic DNS services are not supported.
+`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. Each update is carried out once: a copy of it, sent by a client that missed the reply or by someone who captured it, only gets the first result again. An update signed before the server started, or in the same second, is refused with `BADTIME`, since the server may have carried it out before; send it again. A client whose clock runs ahead is not protected across a restart. The file holds secrets, so make it readable only by the server. `SIGHUP` reads it again. The `http` update protocols of commercial Dynamic DNS services are not supported.
 
 ## Signals
 
@@ -255,7 +255,7 @@ The query log shows no client address for TCP, because Blood's socket library do
 
 ## Limits
 
-Anyone can send UDP queries with a forged address, so that the replies flood someone else. The server therefore counts its UDP replies to each client network (a /24 for IPv4, a /56 for IPv6): 20 a second of any one reply, and 200 replies in all. `--rate-limit` changes the 20, and with it the 200. Names count as one reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them. Beyond a limit, half of the replies are dropped and half go out empty and marked as truncated, which makes a real client ask again over TCP. A signature does not lift the limit for queries, since a signed query can be captured and sent again; updates with a good signature are not limited. The log, the admin page and `bloodns_limited_responses_total` show when this happens. Clients behind one address, such as those that reach a container through a published port, share a limit.
+Anyone can send UDP queries with a forged address, so that the replies flood someone else. The server therefore counts its UDP replies to each client network (a /24 for IPv4, a /56 for IPv6): 20 a second of any one reply, and 200 replies in all. `--rate-limit` changes the 20, and with it the 200. Names count as one reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them. Beyond a limit, half of the replies are dropped and half go out empty and marked as truncated, which makes a real client ask again over TCP. A signature does not lift the limit for queries, since a signed query can be captured and sent again; new updates with a good signature are not limited. The log, the admin page and `bloodns_limited_responses_total` show when this happens. Clients behind one address, such as those that reach a container through a published port, share a limit.
 
 TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. There is no limit per client address over TCP, because the socket library does not report one, so a determined client can still crowd out others there. Put a firewall in front of a public server.
 

@@ -91,19 +91,19 @@ priv fn Zone.update(mut z: Zone, update: Update) {
     }
 }
 
-/// Whether `packet` is an update signed by a key this server knows, which has to wait for others to be
-/// saved. Any other update is refused at once, so that junk cannot fill the queue.
-pub fn needs_turn(packet: [u8]) -> bool needs { UpdateKeys, std.sys.Clock } {
+/// Whether `packet` is a new update signed by a key this server knows, which has to wait for others to be
+/// saved. Any other gets its reply at once, so that neither junk nor copies of one update can fill the queue.
+pub fn needs_turn(packet: [u8]) -> bool needs { UpdateKeys, SeenUpdates, std.sys.Clock } {
     if !is_update(packet) { return false }
     let message = read_update(packet) catch { Rejected.Refuse { .. } | Rejected.Ignore => return false }
     let .Some(tsig) = message.tsig else { return false }
     let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
-    (try tsig.verify(packet, UpdateKeys.find(tsig.key), now)) is .Ok(_)
+    (try tsig.verify(packet, UpdateKeys.find(tsig.key), now)) is .Ok(_) && !SeenUpdates.is_settled(tsig.mac_text(), tsig.signed_at)
 }
 
 /// Carries out one update and writes the signed reply. Unsigned updates are always refused.
 pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, SeenUpdates, std.Log, std.sys.Clock }
 {
     let message = read_update(packet) catch {
         Rejected.Refuse { header, code } => return (write_refusal(header, code), code, ""),
@@ -117,8 +117,22 @@ pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
     let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
     let key = UpdateKeys.find(tsig.key)
     let fault = (try tsig.verify(packet, key, now)).err()
+    let repeat = if fault is .None { SeenUpdates.start(tsig.mac_text(), tsig.signed_at) } else { Repeat.No }
+    if repeat is .TooOld { fault = .Some(.BadTime) }
     let code: ResponseCode = match (fault, key) {
-        (.None, .Some(k)) => carry_out(message, k, client),
+        (.None, .Some(k)) => match repeat {
+            .Done(earlier) => {
+                let signer = k.name.text()
+                std.Log.debug("repeated update not carried out again", [.Str("zone", zone), .Str("client", client), .Str("key", signer)])
+                earlier
+            },
+            .Busy | .TooOld => .ServerFailure,
+            .No => {
+                let code = carry_out(message, k, client)
+                SeenUpdates.finish(tsig.mac_text(), code)
+                code
+            },
+        },
         _ => {
             let (signer, reason) = (tsig.key.text(), if fault is .Some(f) { f.text() } else { "" })
             std.Log.warn("update with a bad signature refused", [

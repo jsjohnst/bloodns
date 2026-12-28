@@ -1,0 +1,89 @@
+/// Remembers the updates carried out lately, so that one captured on its way cannot be used again.
+///
+/// A signature is good for five minutes either side of the time in it. A client that missed the reply
+/// may well send the same message again, so a repeat gets the reply the first one got.
+namespace bloodns
+
+/// Only holders of a key can add to these.
+priv const MAX_SEEN: u64 = 100_000
+/// Kept this many seconds longer than the signature is good, in case the clock is set back a little.
+priv const SPARE_SECONDS: u64 = 60
+
+@derive(Copy, Eq, Show)
+pub enum Repeat {
+    /// Not seen before: carry it out, then call [[SeenUpdates.finish]].
+    No,
+    /// Carried out before, with this result.
+    Done(ResponseCode),
+    /// The first one is still being carried out, or there are too many to keep track of.
+    Busy,
+    /// Signed before this server started, or in the same second, so it cannot tell.
+    TooOld,
+}
+
+pub shareable service SeenUpdates {
+    /// Notes the update whose signature is `mac`, made at `signed_at` in Unix seconds.
+    fn start(mac: str, signed_at: u64) -> Repeat
+    fn finish(mac: str, code: ResponseCode)
+    /// Whether the update was carried out before, or cannot be because it is too old.
+    fn is_settled(mac: str, signed_at: u64) -> bool
+}
+
+@derive(Copy)
+priv struct SeenUpdate {
+    /// None while it is being carried out.
+    code: Option<ResponseCode>,
+    /// When its signature is no longer good, in Unix seconds.
+    expires: u64,
+}
+
+priv struct SeenState {
+    started: u64,
+    updates: Map<str, SeenUpdate>,
+    /// When to look for expired ones again.
+    sweep_at: u64,
+}
+
+pub layer SeenUpdates.Live: SeenUpdates needs { std.sys.Clock } {
+    let state: Mutex<SeenState> = open_seen()
+
+    fn start(mac: str, signed_at: u64) -> Repeat {
+        let now = unix_seconds()
+        state.with { mut s =>
+            if signed_at <= s.started { return .TooOld }
+            if s.updates.get_view(mac) is .Some(seen) {
+                return if seen.code is .Some(code) { .Done(code) } else { .Busy }
+            }
+            if now >= s.sweep_at || s.updates.len() >= MAX_SEEN {
+                s.updates.retain { _, seen => seen.expires >= now }
+                s.sweep_at = now + 60
+            }
+            if s.updates.len() >= MAX_SEEN { return .Busy }
+            s.updates.insert(mac.clone(), SeenUpdate { code: .None, expires: signed_at + MAX_FUDGE + SPARE_SECONDS })
+            .No
+        }
+    }
+
+    fn finish(mac: str, code: ResponseCode) {
+        state.with { mut s =>
+            let seen = s.updates.remove(mac) ?? return
+            // One that failed through no fault of its own may be tried again.
+            if code is .ServerFailure { return }
+            seen.code = .Some(code)
+            s.updates.insert(mac.clone(), move seen)
+        }
+    }
+
+    fn is_settled(mac: str, signed_at: u64) -> bool {
+        state.with { s =>
+            if signed_at <= s.started { return true }
+            if s.updates.get_view(mac) is .Some(seen) { seen.code is .Some(_) } else { false }
+        }
+    }
+}
+
+priv fn open_seen() -> Mutex<SeenState> needs { std.sys.Clock } {
+    Mutex.new(SeenState { started: unix_seconds(), updates: Map.new(), sweep_at: 0 })
+}
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }

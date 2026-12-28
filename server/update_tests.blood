@@ -115,7 +115,7 @@ test "an update changes the zone only when a key that may signs it" {
         prepare_store()?
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
-        let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        let now = unix_seconds() + 1
         provide { UpdateKeys.File(.Some("keys")), Zones.Database } {
             let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
             let (_, unsigned, _) = answer_update(update_packet("home")?, "test")
@@ -136,7 +136,7 @@ test "an update changes the zone only when a key that may signs it" {
         // Zone files are only read.
         provide { UpdateKeys.File(.Some("keys")), Zones.Directory("zones") } {
             let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
-            let (_, code, _) = answer_update(sign_request(update_packet("home")?, key, now)?, "test")
+            let (_, code, _) = answer_update(sign_request(update_packet("home")?, key, now + 1)?, "test")
             assert code == .Refused
         }
     }
@@ -158,6 +158,52 @@ test "damaged updates never trap" (seed: u64) {
         if (try read_update(packet)) is .Ok(message) {
             let _ = try message.request.apply(zone)
             if message.tsig is .Some(tsig) { let _ = try tsig.verify(packet, .Some(keys[0].clone()), 1000) }
+        }
+    }
+}
+
+test "a captured update cannot be used again" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        std.sys.write_text("keys", KEY_FILE)?
+        prepare_store()?
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let _ = seed_store("zones", false)?
+        let now = unix_seconds() + 1
+        provide { UpdateKeys.File(.Some("keys")), Zones.Database } {
+            let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
+            let captured = sign_request(update_packet("home")?, key, now)?
+            assert needs_turn(captured)
+            let (_, first, _) = answer_update(captured, "test")
+            assert !needs_turn(captured)
+            assert first == .NoError && address_of("home.example.com.")? == "192.0.2.50"
+            let home = Name.parse("home", example()?)?
+            let _ = Zones.edit(example()?, .Change { remove: [line("home 60 A 192.0.2.50")?], add: [] }, false, "test")?
+            // The id is not signed, so changing it must not make a new message of it.
+            captured[1] = captured[1] ^ 1
+            let (reply, again, _) = answer_update(captured, "test")
+            assert again == .NoError && reply[11] == 1
+            assert address_of("${home}")? == "NXDOMAIN"
+            // One from before the server started.
+            let (_, old, _) = answer_update(sign_request(update_packet("home")?, key, now - 1)?, "test")
+            assert old == .NotAuthoritative
+            assert address_of("home.example.com.")? == "NXDOMAIN"
+        }
+    }
+}
+
+test "updates are remembered while their signature is good" {
+    provide { std.sys.Clock.Test } {
+        provide { SeenUpdates.Live } {
+            let now = unix_seconds() + 1
+            assert SeenUpdates.start("a", now) is .No
+            assert SeenUpdates.start("a", now) is .Busy
+            SeenUpdates.finish("a", .Refused)
+            assert SeenUpdates.start("a", now) is .Done(.Refused)
+            // A failure to save is worth another try.
+            assert SeenUpdates.start("b", now) is .No
+            SeenUpdates.finish("b", .ServerFailure)
+            assert SeenUpdates.start("b", now) is .No
+            assert SeenUpdates.start("c", now - 1) is .TooOld
         }
     }
 }
