@@ -182,6 +182,28 @@ summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
     </table></div>
     <p><button id="changes-older" hidden>Show older</button></p>
   </section>
+  <section id="keys-section" hidden>
+    <div class="row"><h2>Update keys</h2><span class="grow"></span><button id="key-open">Add key</button></div>
+    <div class="editor" id="key-editor" hidden>
+      <form id="key">
+        <label class="name">Name<input name="name" required autocomplete="off" spellcheck="false" placeholder="laptop"></label>
+        <label class="data">Names it may change, each with all below it<input name="allowed" required autocomplete="off" spellcheck="false" placeholder="laptop.example.com"></label>
+        <label>Algorithm<select name="algorithm"><option>hmac-sha256</option><option>hmac-sha384</option><option>hmac-sha512</option></select></label>
+        <button class="main">Make key</button>
+        <button type="button" id="key-cancel">Cancel</button>
+      </form>
+      <p class="message bad" id="key-message" role="alert"></p>
+    </div>
+    <div class="editor" id="key-made" hidden>
+      <div class="row"><strong id="key-made-title"></strong><span class="grow"></span><button id="key-copy">Copy</button><button id="key-close">Close</button></div>
+      <p>Save this as a file on the client. The secret is shown only now.</p>
+      <pre class="diff" id="key-file"></pre>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Key</th><th>May change</th><th>Algorithm</th><th>Made</th><th>Last used</th><th></th></tr></thead>
+      <tbody id="keys"></tbody>
+    </table></div>
+  </section>
   <section id="backups-section" hidden>
     <div class="row"><h2>Backups</h2><span class="grow"></span><button id="backup-now">Back up now</button></div>
     <dl class="facts setup" id="backups"></dl>
@@ -340,7 +362,7 @@ function showStatus(s) {
     return row(cell(name), cell(z.file), cell(state), cell(z.origin ? z.serial : "", "n"), cell(number(z.records), "n"), cell(time(z.loaded_at_ms)));
   }), 6, s.editable ? "The database holds no zones yet: import one" : "No .zone files in the zone directory");
   editable = s.editable;
-  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = $("zone-changes").hidden = $("changes-section").hidden = !editable;
+  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = $("zone-changes").hidden = $("changes-section").hidden = $("keys-section").hidden = !editable;
   // Look for new changes when a zone came, went or moved on.
   const key = s.zones.map(z => z.origin + z.serial).join(" ") + "!";
   if (editable && key !== changes.key) { changes.key = key; loadChanges(false); }
@@ -432,6 +454,56 @@ async function removeRecord(record) {
   await afterEdit(origin);
 }
 const changes = { zone: "", list: [], more: false, shown: 0, key: "" }; // shown: id of the change opened up
+async function loadKeys() {
+  const keys = await get("/api/update-keys");
+  if ($("content").hidden) return;
+  /* Keep what someone may be about to press. */
+  const latest = JSON.stringify(keys);
+  if (latest === keysShown) return;
+  keysShown = latest;
+  fill($("keys"), keys.map(k => {
+    const at = ms => ms ? new Date(ms).toLocaleString() : "";
+    const tr = row(cell(k.name), cell(k.allowed.join(" ")), cell(k.algorithm), cell(k.is_from_file ? "in the key file" : at(k.created_at_ms)), cell(at(k.used_at_ms) || "not since the start"), cell("", "actions"));
+    if (!k.is_from_file) tr.lastChild.append(action("Change names", "Change the names of key " + k.name, () => limitKey(k)), action("Revoke", "Revoke key " + k.name, () => revokeKey(k)));
+    return tr;
+  }), 6, "No keys, so nobody can send dynamic updates");
+}
+let keysShown = "";
+const splitNames = text => text.split(/[\s,]+/).filter(Boolean);
+async function limitKey(key) {
+  const text = prompt(`Names that ${key.name} may change, each with all below it:`, key.allowed.join(" "));
+  if (text === null) return;
+  try { await post("/api/limit-update-key", { name: key.name, allowed: text.split(/\s+/).filter(Boolean) }); notify(`Changed the names of key ${key.name}`, "good"); }
+  catch (e) { notify("Not changed: " + e.message, "bad"); }
+  loadKeys().catch(() => {});
+}
+async function revokeKey(key) {
+  if (!confirm(`Revoke the key ${key.name}? Clients that use it can no longer send updates, and it cannot be brought back.`)) return;
+  try { await post("/api/revoke-update-key", { name: key.name }); notify(`Revoked the key ${key.name}`, "good"); }
+  catch (e) { notify("Not revoked: " + e.message, "bad"); }
+  loadKeys().catch(() => {});
+}
+function closeKeyFile() { $("key-made").hidden = true; $("key-file").textContent = ""; }
+$("key-open").onclick = () => { closeKeyFile(); $("key-message").textContent = ""; $("key-editor").hidden = false; $("key").elements.name.focus(); };
+$("key-cancel").onclick = () => { $("key").reset(); $("key-editor").hidden = true; };
+$("key-close").onclick = closeKeyFile;
+$("key-copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("key-file").textContent); $("key-copy").textContent = "Copied"; setTimeout(() => $("key-copy").textContent = "Copy", 2000); }
+  catch { getSelection().selectAllChildren($("key-file")); }
+};
+$("key").onsubmit = async event => {
+  event.preventDefault();
+  const f = event.target.elements;
+  try {
+    const made = await post("/api/new-update-key", { name: f.name.value.trim(), algorithm: f.algorithm.value, allowed: splitNames(f.allowed.value) });
+    $("key-made-title").textContent = made.name + ".key";
+    $("key-file").textContent = made.key_file;
+    event.target.reset();
+    $("key-editor").hidden = true;
+    $("key-made").hidden = false;
+  } catch (e) { $("key-message").textContent = e.message; }
+  loadKeys().catch(() => {});
+};
 async function loadChanges(older) {
   const zone = changes.zone, last = changes.list[changes.list.length - 1];
   const query = new URLSearchParams();
@@ -508,11 +580,12 @@ function showQueries() {
 /// Swaps the page for the sign-in form, and forgets what was on show.
 function showSignIn(needed) {
   if (needed && !$("content").hidden) {
-    closeZone(); trafficAt = 0;
+    closeZone(); trafficAt = 0; keysShown = "";
+    closeKeyFile(); $("key").reset(); $("key-editor").hidden = true; $("key-message").textContent = "";
     queries = [];
     Object.assign(changes, { zone: "", list: [], more: false, key: "" });
     notify("");
-    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names", "backups", "traffic", "charts"]) $(id).replaceChildren();
+    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names", "backups", "traffic", "charts", "keys"]) $(id).replaceChildren();
     $("lookup-result").hidden = true;
     $("import").reset();
     $("import-message").textContent = "";
@@ -627,6 +700,7 @@ async function refresh() {
     showStatus(status);
     if (latest) { queries = latest; showQueries(); }
     if (Date.now() - trafficAt > 10000) await refreshTraffic();
+    if (editable) await loadKeys();
     $("link").textContent = "Live";
     $("link").className = "good";
   } catch {

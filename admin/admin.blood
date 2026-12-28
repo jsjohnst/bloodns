@@ -126,6 +126,33 @@ pub struct SignIn {
     pub password: str,
 }
 
+@derive(std.Json, Eq, Show)
+pub struct NewKeyRequest {
+    pub name: str,
+    /// `hmac-sha256`, `hmac-sha384` or `hmac-sha512`.
+    pub algorithm: str,
+    /// Names it may change, each with everything below it.
+    pub allowed: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NewKey {
+    pub name: str,
+    /// A key file for `nsupdate -k`. It has the secret, which is not shown again.
+    pub key_file: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LimitKeyRequest {
+    pub name: str,
+    pub allowed: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RevokeKeyRequest {
+    pub name: str,
+}
+
 /// Who the caller is, for the page.
 @derive(std.Json, Eq, Show)
 pub struct SessionView {
@@ -214,6 +241,22 @@ pub service Admin {
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn delete_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ZoneRequest) -> EditSummary fails { http.Answered }
 
+    /// The keys that may sign dynamic updates, without their secrets.
+    @http.get(path: "/api/update-keys")
+    fn update_keys() -> Vec<KeyView>
+
+    @http.post(path: "/api/new-update-key")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn new_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NewKeyRequest) -> http.Response fails { http.Answered }
+
+    @http.post(path: "/api/limit-update-key")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn limit_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: LimitKeyRequest) -> http.Response fails { http.Answered }
+
+    @http.post(path: "/api/revoke-update-key")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn revoke_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: RevokeKeyRequest) -> http.Response fails { http.Answered }
+
     /// Backs the zones up now: the name of the backup.
     @http.post(path: "/api/backup")
     @http.headers(_requested_by: "X-Requested-By")
@@ -233,7 +276,7 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, AdminAccess, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, AdminAccess, std.Log, std.sys.Clock } {
     fn page() -> http.Response {
         http.Response.text(200, PAGE.clone())
             .with_content_type("text/html; charset=utf-8")
@@ -358,6 +401,36 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         change_zone(read_origin(request.origin)?, .Delete, false, caller_name(authorization, cookie))?
     }
 
+    fn update_keys() -> Vec<KeyView> { UpdateKeys.list() }
+
+    fn new_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NewKeyRequest) -> http.Response fails { http.Answered } {
+        let algorithm = MacAlgorithm.parse(request.algorithm) ?? fail problem(422, "bad_key", "the algorithm must be hmac-sha256, hmac-sha384 or hmac-sha512", [])
+        let key = UpdateKeys.create(request.name, algorithm, request.allowed) catch {
+            Fault { message } => fail problem(422, "bad_key", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_key_change("update key made", request.name, caller_name(authorization, cookie))
+        http.Response.json(200, NewKey { name: request.name.clone(), key_file: key.file_text() }).with_header("Cache-Control", "no-store")
+    }
+
+    fn limit_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: LimitKeyRequest) -> http.Response fails { http.Answered } {
+        try { UpdateKeys.limit(request.name, request.allowed)? } catch {
+            Fault { message } => fail problem(422, "bad_key", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_key_change("update key given other names", request.name, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
+    fn revoke_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: RevokeKeyRequest) -> http.Response fails { http.Answered } {
+        try { UpdateKeys.revoke(request.name)? } catch {
+            Fault { message } => fail problem(422, "bad_key", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_key_change("update key revoked", request.name, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
     fn backup(_requested_by: str) -> BackupMade fails { http.Answered } {
         BackupMade { name: Backups.make() catch { StoreError { message } => fail problem(500, "backup", message, []) } }
     }
@@ -404,6 +477,8 @@ pub layer Admin.Login: http.App needs { http.App, AdminAccess } {
 priv fn is_open_path(path: str) -> bool {
     path == "/" || path == "/healthz" || path == "/api/session" || path == "/api/sign-in" || path == "/api/sign-out"
 }
+
+priv fn log_key_change(what: str, key: str, by: str) needs { std.Log } { std.Log.info(what, [.Str("key", key), .Str("by", by)]) }
 
 /// Who to name in the log for a request that [[Admin.Login]] let through.
 priv fn caller_name(authorization: Option<str>, cookie: Option<str>) -> str needs { AdminAccess } {

@@ -81,6 +81,11 @@ pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
             up: "CREATE TABLE change_records(id INTEGER PRIMARY KEY, change_id INTEGER NOT NULL REFERENCES changes(id) ON DELETE CASCADE, is_added INTEGER NOT NULL, owner TEXT NOT NULL, ttl INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL)",
         },
         sql.Migration { version: 6, name: "change records by change", up: "CREATE INDEX change_records_by_change ON change_records(change_id, id)" },
+        sql.Migration {
+            version: 7,
+            name: "update keys",
+            up: "CREATE TABLE update_keys(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, algorithm TEXT NOT NULL, secret TEXT NOT NULL, allowed TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+        },
     ])?
 }
 

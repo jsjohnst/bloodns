@@ -116,7 +116,7 @@ test "an update changes the zone only when a key that may signs it" {
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
         let now = unix_seconds() + 1
-        provide { UpdateKeys.File(.Some("keys")), Zones.Database(true) } {
+        provide { UpdateTurn.Live, UpdateKeys.Stored(.Some("keys")), Zones.Database(true) } {
             let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
             let (_, unsigned, _) = answer_update(update_packet("home")?, "test")
             assert unsigned == .Refused
@@ -134,7 +134,7 @@ test "an update changes the zone only when a key that may signs it" {
             assert reply[2] & 0x80 != 0 && reply[11] == 1
         }
         // Zone files are only read.
-        provide { UpdateKeys.File(.Some("keys")), Zones.Directory("zones") } {
+        provide { UpdateTurn.Live, UpdateKeys.Stored(.Some("keys")), Zones.Directory("zones") } {
             let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
             let (_, code, _) = answer_update(sign_request(update_packet("home")?, key, now + 1)?, "test")
             assert code == .Refused
@@ -169,7 +169,7 @@ test "a captured update cannot be used again" {
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
         let now = unix_seconds() + 1
-        provide { UpdateKeys.File(.Some("keys")), Zones.Database(true) } {
+        provide { UpdateTurn.Live, UpdateKeys.Stored(.Some("keys")), Zones.Database(true) } {
             let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
             let captured = sign_request(update_packet("home")?, key, now)?
             assert needs_turn(captured)
