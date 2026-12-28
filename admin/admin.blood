@@ -1,6 +1,7 @@
 /// The admin interface: a page, the JSON it reads, and Prometheus metrics.
 ///
-/// There is no login, so bind it to an address only operators can reach.
+/// [[Admin.Login]] checks who is asking. Without a login file it lets everyone in, so bind the
+/// interface to an address only operators can reach.
 namespace bloodns
 
 /// Lets the page's own script and style run and nothing else, wherever they came from.
@@ -81,6 +82,22 @@ pub struct Problem {
     pub lines: Vec<ZoneError>,
 }
 
+@derive(std.Json, Eq, Show)
+pub struct SignIn {
+    pub user: str,
+    pub password: str,
+}
+
+/// Who the caller is, for the page.
+@derive(std.Json, Eq, Show)
+pub struct SessionView {
+    /// Whether callers have to sign in.
+    pub login: bool,
+    /// Empty for someone who has not.
+    pub user: str,
+    pub can_write: bool,
+}
+
 /// What a client asking this question would be told.
 @derive(std.Json, Eq, Show)
 pub struct LookupView {
@@ -98,6 +115,18 @@ pub service Admin {
 
     @http.get(path: "/healthz")
     fn health() -> str
+
+    @http.get(path: "/api/session")
+    @http.headers(authorization: "Authorization", cookie: "Cookie")
+    fn session(authorization: Option<str>, cookie: Option<str>) -> SessionView
+
+    @http.post(path: "/api/sign-in", max_body: 10_000)
+    @http.headers(_requested_by: "X-Requested-By")
+    fn sign_in(_requested_by: str, request: SignIn) -> http.Response fails { http.Answered }
+
+    @http.post(path: "/api/sign-out")
+    @http.headers(_requested_by: "X-Requested-By", cookie: "Cookie")
+    fn sign_out(_requested_by: str, cookie: Option<str>) -> http.Response
 
     @http.get(path: "/metrics")
     fn prometheus() -> http.Response
@@ -120,22 +149,22 @@ pub service Admin {
     fn export(origin: str) -> http.Response fails { std.NotFound }
 
     @http.post(path: "/api/records")
-    @http.headers(_requested_by: "X-Requested-By")
-    fn edit_records(_requested_by: str, edit: RecordsEdit) -> EditSummary fails { http.Answered }
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn edit_records(_requested_by: str, authorization: Option<str>, cookie: Option<str>, edit: RecordsEdit) -> EditSummary fails { http.Answered }
 
     @http.post(path: "/api/import", max_body: 16_000_000)
-    @http.headers(_requested_by: "X-Requested-By")
-    fn import(_requested_by: str, request: ImportRequest) -> EditSummary fails { http.Answered }
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn import(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ImportRequest) -> EditSummary fails { http.Answered }
 
     @http.post(path: "/api/delete-zone")
-    @http.headers(_requested_by: "X-Requested-By")
-    fn delete_zone(_requested_by: str, request: ZoneRequest) -> EditSummary fails { http.Answered }
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn delete_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ZoneRequest) -> EditSummary fails { http.Answered }
 
     /// Another site's page cannot send the header without a CORS preflight, which this server never
     /// grants. [[Admin.HostCheck]] stops a site that passes itself off as this one.
     @http.post(path: "/api/reload")
-    @http.headers(_requested_by: "X-Requested-By")
-    fn reload(_requested_by: str) -> CatalogSummary fails { http.Answered }
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn reload(_requested_by: str, authorization: Option<str>, cookie: Option<str>) -> CatalogSummary fails { http.Answered }
 }
 
 /// What the server was started with, for the status page.
@@ -145,7 +174,7 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, AdminAccess, std.Log, std.sys.Clock } {
     fn page() -> http.Response {
         http.Response.text(200, PAGE.clone())
             .with_content_type("text/html; charset=utf-8")
@@ -155,6 +184,33 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, std.Log,
     }
 
     fn health() -> str { "ok\n" }
+
+    fn session(authorization: Option<str>, cookie: Option<str>) -> SessionView {
+        let caller = AdminAccess.identify(authorization, cookie)
+        SessionView {
+            login: AdminAccess.is_required(),
+            user: if caller is .Some(c) { c.name.clone() } else { "" },
+            can_write: if caller is .Some(c) { c.can_write } else { false },
+        }
+    }
+
+    fn sign_in(_requested_by: str, request: SignIn) -> http.Response fails { http.Answered } {
+        let secret = AdminAccess.sign_in(request.user, request.password) catch {
+            SignInError.WrongPassword => {
+                std.Log.warn("wrong password for the admin interface")
+                fail problem(403, "wrong_password", "wrong password", [])
+            },
+            SignInError.TooManyAttempts => fail problem(429, "too_many_attempts", "too many wrong passwords; wait a minute", []),
+            SignInError.Unavailable => fail problem(500, "unavailable", "cannot start a session now", []),
+        }
+        std.Log.info("signed in to the admin interface")
+        http.Response.no_content().with_header("Set-Cookie", session_cookie(secret))
+    }
+
+    fn sign_out(_requested_by: str, cookie: Option<str>) -> http.Response {
+        AdminAccess.sign_out(cookie)
+        http.Response.no_content().with_header("Set-Cookie", session_cookie(""))
+    }
 
     fn prometheus() -> http.Response {
         http.Response.text(200, Telemetry.prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
@@ -203,27 +259,27 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, std.Log,
         http.Response.text(200, std.text.join(lines, "\n"))
     }
 
-    fn edit_records(_requested_by: str, edit: RecordsEdit) -> EditSummary fails { http.Answered } {
+    fn edit_records(_requested_by: str, authorization: Option<str>, cookie: Option<str>, edit: RecordsEdit) -> EditSummary fails { http.Answered } {
         let origin = read_origin(edit.origin)?
         let change: ZoneEdit = .Change { remove: read_inputs(origin, edit.remove)?, add: read_inputs(origin, edit.add)? }
-        change_zone(origin, change, edit.dry_run)?
+        change_zone(origin, change, edit.dry_run, caller_name(authorization, cookie))?
     }
 
-    fn import(_requested_by: str, request: ImportRequest) -> EditSummary fails { http.Answered } {
+    fn import(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ImportRequest) -> EditSummary fails { http.Answered } {
         let origin = read_origin(request.origin)?
         let records = read_records(request.text, origin) catch {
             BadLines { faults } => fail problem(422, "bad_lines", "Nothing was imported, because some lines are wrong", faults),
         }
         if records.is_empty() { fail problem(422, "empty", "there are no records to import", []) }
-        change_zone(origin, .Import { records, replace: request.replace }, request.dry_run)?
+        change_zone(origin, .Import { records, replace: request.replace }, request.dry_run, caller_name(authorization, cookie))?
     }
 
-    fn delete_zone(_requested_by: str, request: ZoneRequest) -> EditSummary fails { http.Answered } {
-        change_zone(read_origin(request.origin)?, .Delete, false)?
+    fn delete_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ZoneRequest) -> EditSummary fails { http.Answered } {
+        change_zone(read_origin(request.origin)?, .Delete, false, caller_name(authorization, cookie))?
     }
 
-    fn reload(_requested_by: str) -> CatalogSummary fails { http.Answered } {
-        reload_zones("admin") catch {
+    fn reload(_requested_by: str, authorization: Option<str>, cookie: Option<str>) -> CatalogSummary fails { http.Answered } {
+        reload_zones(caller_name(authorization, cookie)) catch {
             StoreError { message } => fail http.Answered { answer: http.Response.error_json(500, "storage", message) },
         }
     }
@@ -240,6 +296,34 @@ pub layer Admin.HostCheck: http.App needs { http.App } {
         }
         http.App.handle(mut req)
     }
+}
+
+/// Refuses callers who have not signed in and carry no token, and changes by a token that may only
+/// read. The page itself and what it needs to sign in hold nothing private.
+pub layer Admin.Login: http.App needs { http.App, AdminAccess } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        if !is_open_path(path) {
+            let .Some(caller) = AdminAccess.identify(req.header("Authorization"), req.header("Cookie")) else {
+                return http.Response.error_json(401, "sign_in", "sign in first, or send a token")
+            }
+            if !caller.can_write && !(req.method() is .Get | .Head) {
+                return http.Response.error_json(403, "read_only", "this token may only read")
+            }
+        }
+        http.App.handle(mut req)
+    }
+}
+
+priv fn is_open_path(path: str) -> bool {
+    path == "/" || path == "/healthz" || path == "/api/session" || path == "/api/sign-in" || path == "/api/sign-out"
+}
+
+/// Who to name in the log for a request that [[Admin.Login]] let through.
+priv fn caller_name(authorization: Option<str>, cookie: Option<str>) -> str needs { AdminAccess } {
+    if AdminAccess.identify(authorization, cookie) is .Some(caller) { caller.name.clone() } else { "unknown" }
 }
 
 /// Whether `host`, with or without a port, is `localhost` or an IP address.
@@ -273,11 +357,11 @@ priv fn read_inputs(origin: Name, inputs: Vec<RecordView>) -> Vec<Record> fails 
     out
 }
 
-priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool) -> EditSummary
+priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool, caller: str) -> EditSummary
     needs { Zones, Telemetry, std.Log }
     fails { http.Answered }
 {
-    edit_zone(origin, edit, dry_run, "admin") catch {
+    edit_zone(origin, edit, dry_run, caller) catch {
         EditError.ReadOnly => fail problem(409, "read_only", "the zones come from zone files; start the server with --db to edit them here", []),
         EditError.NoZone => fail problem(404, "no_zone", "this server has no zone $origin", []),
         EditError.Missing { record } => fail problem(409, "changed", "this record is no longer there: $record", []),

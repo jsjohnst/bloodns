@@ -78,8 +78,20 @@ td.actions button + button { margin-left: .9rem; }
   <span class="grow"></span>
   <a class="quiet" href="/metrics">Prometheus metrics</a>
   <button id="reload" class="main">Reload zones</button>
+  <button id="sign-out" hidden>Sign out</button>
 </header>
-<main>
+<main id="sign-in-section" hidden>
+  <section>
+    <h2>Sign in</h2>
+    <form id="sign-in">
+      <input name="user" aria-label="User name" value="admin" required autocomplete="username" spellcheck="false">
+      <input name="password" type="password" aria-label="Password" placeholder="Password" required autocomplete="current-password">
+      <button class="main">Sign in</button>
+    </form>
+    <p class="message bad" id="sign-in-message" role="alert"></p>
+  </section>
+</main>
+<main id="content">
   <div id="notice" role="alert" hidden></div>
   <section aria-label="Totals"><dl class="facts" id="totals"></dl></section>
   <section>
@@ -221,6 +233,7 @@ async function get(path, options) {
   let body = null;
   try { body = JSON.parse(text); } catch { /* an error page, reported by status below */ }
   if (!reply.ok) {
+    if (reply.status === 401) showSignIn(true);
     const lines = (body && body.lines || []).map(l => `\n${l.at.replace(/^line:/, "Line ")}: ${l.message}`).join("");
     throw new Error(((body && (body.message || body.detail)) || `The server answered ${reply.status}`) + lines);
   }
@@ -371,13 +384,39 @@ function showQueries() {
   )), 8, want ? "No recent query matches the filter" : "No queries yet");
 }
 
+/// Swaps the page for the sign-in form, and forgets what was on show.
+function showSignIn(needed) {
+  if (needed && !$("content").hidden) {
+    closeZone();
+    queries = [];
+    notify("");
+    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "lookup-records", "zone-names"]) $(id).replaceChildren();
+    $("lookup-result").hidden = true;
+    $("import").reset();
+    $("import-message").textContent = "";
+  }
+  $("content").hidden = $("reload").hidden = needed;
+  $("sign-in-section").hidden = !needed;
+  if (needed) $("sign-out").hidden = true;
+}
+async function start() {
+  try {
+    const session = await get("/api/session");
+    showSignIn(session.login && !session.user);
+    $("sign-out").hidden = !session.login || !session.user;
+    $("link").textContent = "";
+  } catch { /* the refresh below says that the server is not responding */ }
+  await refresh();
+}
 async function refresh() {
+  if ($("content").hidden) return;
   try {
     showStatus(await get("/api/status"));
     if (!$("pause").checked) { queries = await get("/api/queries"); showQueries(); }
     $("link").textContent = "Live";
     $("link").className = "good";
   } catch {
+    if ($("content").hidden) { $("link").textContent = ""; return; }
     $("link").textContent = "Not responding";
     $("link").className = "bad";
   }
@@ -391,6 +430,20 @@ $("reload").onclick = async () => {
   $("reload").disabled = false;
   if (open) showZone(open.origin);
   refresh();
+};
+$("sign-in").onsubmit = async event => {
+  event.preventDefault();
+  const f = event.target.elements;
+  $("sign-in-message").textContent = "";
+  try { await post("/api/sign-in", { user: f.user.value.trim(), password: f.password.value }); }
+  catch (e) { $("sign-in-message").textContent = "Not signed in: " + e.message; return; }
+  finally { f.password.value = ""; }
+  await start();
+};
+$("sign-out").onclick = async () => {
+  try { await post("/api/sign-out", {}); }
+  catch (e) { notify("Not signed out: " + e.message, "bad"); return; }
+  showSignIn(true);
 };
 $("records-close").onclick = closeZone;
 $("records-filter").oninput = showRecords;
@@ -452,7 +505,7 @@ $("lookup").onsubmit = async event => {
     notify("");
   } catch (e) { notify(e.message, "bad"); }
 };
-refresh();
+start();
 setInterval(refresh, 2000);
 </script>
 </body>

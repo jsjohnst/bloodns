@@ -1,0 +1,321 @@
+/// Who may use the admin interface: an account with a password for people, and named tokens for
+/// programs.
+///
+/// Both come from a file that holds only hashes:
+///
+///     user admin $argon2id$v=19$m=19456,t=2,p=1$...$...
+///     token backup sha256:...
+///     token prometheus sha256:... read
+///
+/// There is one account for now, but everything here goes by its name, so that there can be more.
+/// `bloodns --hash-password` and `bloodns --new-token NAME` print these lines.
+namespace bloodns
+
+/// The only account there can be for now.
+pub const ADMIN: str = "admin"
+priv const SESSION_COOKIE: str = "bloodns_session"
+priv const SESSION_SECONDS: i64 = 43_200
+/// Sessions kept at once. The one that ends first makes room for another.
+priv const MAX_SESSIONS: u64 = 100
+/// Wrong passwords allowed in [[FAILURE_WINDOW]] seconds, from everyone together: the `http` package
+/// does not say who asks.
+priv const MAX_FAILURES: u64 = 10
+priv const FAILURE_WINDOW: i64 = 60
+priv const MIN_PASSWORD_BYTES: u64 = 12
+priv const SECRET_BYTES: u64 = 32
+
+/// What OWASP recommends for Argon2id. About 20 MB, so only one password is checked at a time.
+priv const ARGON2_MEMORY_KIB: u32 = 19_456
+priv const ARGON2_PASSES: u32 = 2
+
+/// Someone who may use the admin interface.
+@derive(Eq, Show)
+pub struct Caller {
+    /// The name of the account, or `token NAME`.
+    pub name: str,
+    pub can_write: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SignInError {
+    WrongPassword,
+    TooManyAttempts,
+    /// The system gave no random bytes for a session.
+    Unavailable,
+}
+
+pub shareable service AdminAccess {
+    /// Whether callers must identify themselves at all.
+    fn is_required() -> bool
+    /// Who sent these `Authorization` and `Cookie` headers, if they are good. Without a login file,
+    /// everyone is [[ADMIN]].
+    fn identify(authorization: Option<str>, cookie: Option<str>) -> Option<Caller>
+    /// Starts a session: the secret for its cookie.
+    fn sign_in(user: str, password: str) -> str fails { SignInError }
+    fn sign_out(cookie: Option<str>)
+    /// Reads the file again. A bad file changes nothing. A changed password ends its sessions.
+    fn reload() fails { StoreError }
+}
+
+/// Lets everyone in.
+pub layer AdminAccess.Open: AdminAccess {
+    fn is_required() -> bool { false }
+    fn identify(_authorization: Option<str>, _cookie: Option<str>) -> Option<Caller> { .Some(Caller { name: ADMIN.clone(), can_write: true }) }
+    fn sign_in(_user: str, _password: str) -> str fails { SignInError } { "" }
+    fn sign_out(_cookie: Option<str>) {}
+    fn reload() fails { StoreError } {}
+}
+
+pub struct PasswordHash {
+    memory_kib: u32,
+    passes: u32,
+    lanes: u32,
+    salt: Vec<u8>,
+    hash: Vec<u8>,
+}
+
+priv struct Account {
+    name: str,
+    password: PasswordHash,
+}
+
+priv struct ApiToken {
+    name: str,
+    /// SHA-256 is enough for a token, which is as random as a key.
+    hash: Vec<u8>,
+    can_write: bool,
+}
+
+pub struct Logins {
+    accounts: Vec<Account>,
+    tokens: Vec<ApiToken>,
+}
+
+@derive(Eq)
+priv struct Session {
+    user: str,
+    /// In Unix seconds.
+    ends: i64,
+}
+
+priv struct AccessState {
+    logins: Logins,
+    /// By the hash of their secret.
+    sessions: Map<str, Session>,
+    /// When recent wrong passwords came in.
+    failures: Vec<i64>,
+}
+
+/// Lets in those whom the file at `path` lists.
+pub layer AdminAccess.File(path: str): AdminAccess needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let state: Mutex<AccessState> = open_access(path)?
+    /// Held while a password is checked, which takes time and memory.
+    let checking: Mutex<()> = Mutex.new(())
+
+    fn is_required() -> bool { true }
+
+    fn identify(authorization: Option<str>, cookie: Option<str>) -> Option<Caller> {
+        let now = std.time.wall_ns() / 1_000_000_000
+        state.with { s =>
+            if authorization is .Some(header) { return s.logins.token_holder(header) }
+            let key = session_key(session_secret(cookie) ?? return .None)
+            let session = s.sessions.get_cloned(key) ?? return .None
+            if session.ends > now { .Some(Caller { name: session.user, can_write: true }) } else { .None }
+        }
+    }
+
+    fn sign_in(user: str, password: str) -> str fails { SignInError } {
+        checking.with { _ =>
+            let now = std.time.wall_ns() / 1_000_000_000
+            let (is_blocked, found) = state.with { mut s =>
+                s.failures = [at for at in s.failures if at > now - FAILURE_WINDOW]
+                (s.failures.len() >= MAX_FAILURES, s.logins.password_of(user))
+            }
+            if is_blocked { fail .TooManyAttempts }
+            let is_right = if found is .Some(hash) { hash.matches(password) } else { false }
+            if !is_right {
+                state.with { mut s => s.failures.push(now) }
+                fail .WrongPassword
+            }
+            let secret = new_secret() catch { _ => fail .Unavailable }
+            state.with { mut s =>
+                s.failures = []
+                add_session(mut s, session_key(secret), Session { user: user.clone(), ends: now + SESSION_SECONDS }, now)
+            }
+            secret
+        }
+    }
+
+    fn sign_out(cookie: Option<str>) {
+        let secret = session_secret(cookie) ?? return
+        state.with { mut s => { let _ = s.sessions.remove(session_key(secret)) } }
+    }
+
+    fn reload() fails { StoreError } {
+        let next = load_logins(path)?
+        state.with { mut s =>
+            let changed = [a.name.clone() for a in s.logins.accounts if !next.has_same_password(a)]
+            let kept: Map<str, Session> = Map.new()
+            for (key, session) in s.sessions.entries() { if !changed.contains(session.user) { kept.insert(key.clone(), session.clone()) } }
+            s.sessions = move kept
+            s.logins = move next
+        }
+    }
+}
+
+priv fn open_access(path: str) -> Mutex<AccessState> needs { std.sys.Fs } fails { StoreError } {
+    Mutex.new(AccessState { logins: load_logins(path)?, sessions: Map.new(), failures: [] })
+}
+
+priv fn load_logins(path: str) -> Logins needs { std.sys.Fs } fails { StoreError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail StoreError { message: "$path: cannot read: $kind" },
+        std.Malformed { .. } => fail StoreError { message: "$path: not UTF-8 text" },
+    }
+    parse_logins(text) catch { Fault { message } => fail StoreError { message: "$path: $message" } }
+}
+
+priv fn add_session(mut s: AccessState, move key: str, move session: Session, now: i64) {
+    let kept: Map<str, Session> = Map.new()
+    let soonest: Option<(str, i64)> = .None
+    for (k, old) in s.sessions.entries() {
+        if old.ends <= now { continue }
+        kept.insert(k.clone(), old.clone())
+        if !(soonest is .Some((_, first)) && first <= old.ends) { soonest = .Some((k.clone(), old.ends)) }
+    }
+    if kept.len() >= MAX_SESSIONS && soonest is .Some((k, _)) { let _ = kept.remove(k) }
+    kept.insert(move key, move session)
+    s.sessions = move kept
+}
+
+pub fn Logins.password_of(l: Logins, user: str) -> Option<PasswordHash> {
+    for a in l.accounts { if a.name == user { return .Some(a.password.clone()) } }
+    .None
+}
+
+priv fn Logins.has_same_password(l: Logins, account: Account) -> bool {
+    if l.password_of(account.name) is .Some(p) { p.salt == account.password.salt && p.hash == account.password.hash } else { false }
+}
+
+pub fn Logins.token_holder(l: Logins, authorization: str) -> Option<Caller> {
+    let token = std.text.strip_prefix(authorization, "Bearer ") ?? return .None
+    let hash = std.crypto.sha256(std.bytes.of_str(token)).to_vec()
+    for t in l.tokens {
+        if std.crypto.ct_eq(t.hash, hash) { return .Some(Caller { name: "token ${t.name}", can_write: t.can_write }) }
+    }
+    .None
+}
+
+/// The secret in a `Cookie` header.
+priv fn session_secret(cookie: Option<str>) -> Option<str> {
+    let .Some(header) = cookie else { return .None }
+    for part in std.text.split(header, ";") {
+        let secret = std.text.strip_prefix(std.text.trim(part), "$SESSION_COOKIE=") ?? continue
+        return .Some(secret)
+    }
+    .None
+}
+
+priv fn session_key(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret))) }
+
+priv fn new_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(SECRET_BYTES)?)
+}
+
+/// The header that hands a browser its session, or with an empty secret takes it away.
+pub fn session_cookie(secret: str) -> str {
+    let age = if secret.is_empty() { 0 } else { SESSION_SECONDS }
+    "$SESSION_COOKIE=$secret; Path=/; Max-Age=$age; HttpOnly; SameSite=Strict"
+}
+
+/// Hashes a new password, as the line for the file.
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { Fault, std.os.Errno } {
+    if password.len() < MIN_PASSWORD_BYTES { fail Fault { message: "the password needs at least $MIN_PASSWORD_BYTES characters" } }
+    let salt = std.sys.Random.bytes(16)?
+    let p = PasswordHash { memory_kib: ARGON2_MEMORY_KIB, passes: ARGON2_PASSES, lanes: 1, salt, hash: [] }
+    let hash = p.derive(password, 32) ?? fail Fault { message: "the password cannot be hashed" }
+    let head = "$$argon2id$$v=19$$m=${p.memory_kib},t=${p.passes},p=${p.lanes}"
+    "user $ADMIN $head$$${base64_text(p.salt)}$$${base64_text(hash)}"
+}
+
+/// Makes a token: the token itself, and the line for the file.
+pub fn new_token(name: str) -> (str, str) needs { std.sys.Random } fails { Fault, std.os.Errno } {
+    if !is_token_name(name) { fail Fault { message: "a token's name is made of letters, digits, `-` and `_`" } }
+    let token = "bloodns_${new_secret()?}"
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+    (token, "token $name sha256:$hash")
+}
+
+priv fn is_token_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn PasswordHash.derive(p: PasswordHash, password: str, size: u64) -> Option<Vec<u8>> {
+    match (try std.crypto.argon2id(std.bytes.of_str(password), p.salt, p.memory_kib, p.passes, p.lanes, size)) {
+        .Ok(hash) => .Some(hash),
+        .Err(_) => .None,
+    }
+}
+
+pub fn PasswordHash.matches(p: PasswordHash, password: str) -> bool {
+    let .Some(hash) = p.derive(password, p.hash.len()) else { return false }
+    std.crypto.ct_eq(hash, p.hash)
+}
+
+priv fn base64_text(bytes: [u8]) -> str { std.enc.base64_str(bytes, .StandardNoPad) }
+
+/// Reads the login file. Faults name the line, and never quote it.
+pub fn parse_logins(text: str) -> Logins fails { Fault } {
+    let accounts: Vec<Account> = []
+    let tokens: Vec<ApiToken> = []
+    let number: u64 = 0
+    for line in std.text.lines(text) {
+        number += 1
+        let words = [w.clone() for w in std.text.split_whitespace(line)]
+        if words.is_empty() || words[0].starts_with("#") { continue }
+        if words[0] == "user" && words.len() == 3 {
+            if words[1] != ADMIN || !accounts.is_empty() { fail Fault { message: "line $number: only one account, `$ADMIN`, is supported for now" } }
+            let password = parse_password_hash(words[2]) ?? fail Fault { message: "line $number: not a hash from --hash-password" }
+            accounts.push(Account { name: words[1].clone(), password })
+        } else if words[0] == "token" && (words.len() == 3 || words.len() == 4 && words[3] == "read") {
+            let name = words[1].clone()
+            if !is_token_name(name) || tokens.any({ t => t.name == name }) { fail Fault { message: "line $number: bad or repeated token name" } }
+            let hash = parse_token_hash(words[2]) ?? fail Fault { message: "line $number: not a line from --new-token" }
+            tokens.push(ApiToken { name, hash, can_write: words.len() == 3 })
+        } else {
+            fail Fault { message: "line $number: expected `user $ADMIN HASH` or `token NAME HASH`, and `read` after a token that may change nothing" }
+        }
+    }
+    if accounts.is_empty() { fail Fault { message: "there is no `user` line" } }
+    Logins { accounts, tokens }
+}
+
+priv fn parse_token_hash(text: str) -> Option<Vec<u8>> {
+    let hash = std.enc.hex_decode_vec(std.text.strip_prefix(text, "sha256:") ?? return .None) ?? return .None
+    if hash.len() == 32 { .Some(hash) } else { .None }
+}
+
+/// Reads the usual text form of an Argon2id hash. The limits keep a typo from using up the memory.
+priv fn parse_password_hash(text: str) -> Option<PasswordHash> {
+    let parts = [p.clone() for p in std.text.split(text, "$$")]
+    if parts.len() != 6 || !parts[0].is_empty() || parts[1] != "argon2id" || parts[2] != "v=19" { return .None }
+    let costs = [c.clone() for c in std.text.split(parts[3], ",")]
+    if costs.len() != 3 { return .None }
+    let memory = read_cost(costs[0], "m=", 262_144) ?? return .None
+    let passes = read_cost(costs[1], "t=", 10) ?? return .None
+    let lanes = read_cost(costs[2], "p=", 4) ?? return .None
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str(parts[4]), .StandardNoPad) ?? return .None
+    let hash = std.enc.base64_decode_vec(std.bytes.of_str(parts[5]), .StandardNoPad) ?? return .None
+    if salt.len() < 8 || hash.len() < 16 || hash.len() > 64 || memory < 8 * lanes { return .None }
+    .Some(PasswordHash { memory_kib: memory, passes, lanes, salt, hash })
+}
+
+priv fn read_cost(text: str, prefix: str, max: u64) -> Option<u32> {
+    let value = std.num.parse_u64(std.text.strip_prefix(text, prefix) ?? return .None) ?? return .None
+    if value == 0 || value > max { .None } else { .Some(value.to_u32()) }
+}

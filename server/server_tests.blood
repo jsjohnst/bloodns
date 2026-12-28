@@ -3,7 +3,7 @@ namespace bloodns
 priv const GOOD_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\n"
 
 /// Runs `body` over an in-memory zone directory `zones` that holds `example.com.zone`.
-priv bundle TestHost = { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null, UpdateKeys.None }
+priv bundle TestHost = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, UpdateKeys.None, AdminAccess.Open }
 
 priv fn write_zone(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("zones")?

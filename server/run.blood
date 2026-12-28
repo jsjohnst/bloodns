@@ -85,7 +85,7 @@ priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
 /// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
 pub fn run(addresses: Addresses)
     needs {
-        Zones, Telemetry, UpdateKeys, http.App, std.Log, std.tasks.Tasks,
+        Zones, Telemetry, UpdateKeys, AdminAccess, http.App, std.Log, std.tasks.Tasks,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { std.sys.IoError }
@@ -159,10 +159,13 @@ priv fn serve_admin(listener: std.os.Fd) needs { http.App, std.Log, std.sys.Net,
 }
 
 /// Acts on signals until one asks the server to stop.
-priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Signals } fails { std.sys.IoError } {
+priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, UpdateKeys, AdminAccess, std.Log, std.sys.Signals } fails { std.sys.IoError } {
     loop {
         match std.sys.Signals.wait(signals, .None)? {
             .Some(.Hup) => {
+                AdminAccess.reload() catch {
+                    StoreError { message } => std.Log.error("admin login file not reloaded; keeping the old one", [.Str("error", message)]),
+                }
                 let _ = UpdateKeys.reload() catch {
                     StoreError { message } => {
                         std.Log.error("update keys not reloaded; keeping the old ones", [.Str("error", message)])

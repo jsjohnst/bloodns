@@ -8,7 +8,7 @@ priv fn test_info() -> ServerInfo {
 test "the admin interface reports, looks up and reloads" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let api = Admin.Http.Client { base: "http://localhost" }
             let status = api.status()?
             assert status.dns_address == "127.0.0.1:53"
@@ -22,7 +22,7 @@ test "the admin interface reports, looks up and reloads" {
             assert http.call(.Get, "/api/lookup?name=x&record_type=NOPE").status == 400
 
             write_zone("example.com.zone", "broken")?
-            assert api.reload("test")?.broken == 1
+            assert api.reload("test", .None, .None)?.broken == 1
             assert api.status()?.zones[0].state == "stale"
         }
     }
@@ -31,7 +31,7 @@ test "the admin interface reports, looks up and reloads" {
 test "a reload needs the header other sites cannot send" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             assert http.call(.Post, "/api/reload").status == 400
             assert Telemetry.totals().reloads == 0
         }
@@ -41,7 +41,7 @@ test "a reload needs the header other sites cannot send" {
 test "the page is HTML with a content policy" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             let page = http.call(.Get, "/")
             assert page.status == 200 && page.content_type == "text/html; charset=utf-8"
             assert page.header("Content-Security-Policy") is .Some(_)
@@ -56,7 +56,7 @@ test "only an IP address or localhost is accepted as the host" {
     for host in ["", "evil.example", "evil.example:8053", "localhost.evil.example", "127.0.0.1.evil.example"] { assert !is_safe_host(host) }
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
             assert http.call(.Get, "/api/status", "Host: evil.example").status == 421
         }
     }
@@ -73,14 +73,14 @@ test "records are edited, checked and imported through the API" {
         prepare_store()?
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
-        provide { Zones.Database, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Database, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let api = Admin.Http.Client { base: "http://localhost" }
             assert api.status()?.editable
             let edit = RecordsEdit {
                 origin: "example.com", remove: [view("www", 60, "A", "192.0.2.80")], add: [view("www", 120, "A", "192.0.2.81")],
                 dry_run: false,
             }
-            assert api.edit_records("test", edit)?.serial == 2
+            assert api.edit_records("test", .None, .None, edit)?.serial == 2
             assert api.lookup("www.example.com", "A")?.answers == [view("www.example.com.", 120, "A", "192.0.2.81")]
             // The same edit again finds its record gone.
             let body = std.json.encode(edit)
@@ -93,18 +93,18 @@ test "records are edited, checked and imported through the API" {
             }
 
             let text = "$$TTL 60\nm1 A 192.0.2.1\nm2 A 192.0.2.2\n"
-            let planned = api.import("test", ImportRequest { origin: "example.com", text: text.clone(), replace: false, dry_run: true })?
+            let planned = api.import("test", .None, .None, ImportRequest { origin: "example.com", text: text.clone(), replace: false, dry_run: true })?
             assert planned.serial == 3 && api.zone("example.com.")?.records.len() == 4
-            let _ = api.import("test", ImportRequest { origin: "example.com", text, replace: false, dry_run: false })?
+            let _ = api.import("test", .None, .None, ImportRequest { origin: "example.com", text, replace: false, dry_run: false })?
             assert api.zone("example.com.")?.records.len() == 6
             let broken = ImportRequest { origin: "example.com", text: "a A x\nb 60 A y", replace: false, dry_run: false }
             assert http.call(.Post, "/api/import", POST_HEADERS, std.json.encode(broken)).status == 422
 
             let export = http.call(.Get, "/api/export?origin=example.com.")
             assert export.status == 200
-            let _ = api.import("test", ImportRequest { origin: "example.net", text: GOOD_ZONE, replace: true, dry_run: false })?
+            let _ = api.import("test", .None, .None, ImportRequest { origin: "example.net", text: GOOD_ZONE, replace: true, dry_run: false })?
             assert api.status()?.summary.zones == 2
-            assert api.delete_zone("test", ZoneRequest { origin: "example.net" })?.serial == 0
+            assert api.delete_zone("test", .None, .None, ZoneRequest { origin: "example.net" })?.serial == 0
             assert http.call(.Post, "/api/delete-zone", POST_HEADERS, std.json.encode(ZoneRequest { origin: "example.net" })).status == 404
         }
     }
