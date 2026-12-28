@@ -1,7 +1,7 @@
 /// Runs the server: opens its sockets, starts its workers and obeys signals.
 namespace bloodns
 
-/// TCP clients served at once. Each gives way within seconds.
+/// TCP clients served at once. Each gives way within seconds, unless it may copy a zone.
 priv const TCP_WORKERS: u64 = 64
 /// Routers served at once. Each gives way within seconds.
 priv const ROUTER_WORKERS: u64 = 64

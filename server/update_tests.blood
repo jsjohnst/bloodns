@@ -26,9 +26,11 @@ test "a key file that is wrong is refused, and never quotes a secret" {
         ("key a { secret \"MDEyMzQ1Njc4OWFiY2RlZg==\"; allow \".\"; };", "key a has no algorithm"),
         ("key a { algorithm hmac-sha256;", "the last key is not finished"),
         ("options { };", "line 1: expected `key`"),
+        ("key a {\n allow \"b.example\"\n transfer \"c.example\"; };", "line 3: a `;` is missing before `transfer`"),
+        ("key a {\n transfer \"@\"; };", "line 2: `@` is not a name here"),
         ("key a {\n secret \"MDEyMzQ1\" \"Njc4OWFiY2RlZg==\"; };", "line 2: expected `;`"),
         ("key a {\n Njc4OWFiY2RlZg==; };", "line 2: expected `algorithm`, `secret`, `allow`, `transfer` or `}`"),
-        ("key a {\n allow \"b.example\" secret \"${"QUJD".repeat(22)}\"; };", "line 2: bad name: label over 63 bytes"),
+        ("key a {\n allow \"b.example\" secret \"${"QUJD".repeat(22)}\"; };", "line 2: a `;` is missing before `secret`"),
         // A character of several bytes is no reason to stop.
         ("key café { algorithm hmac-sha256; allow é.example; };", "key café needs a secret of at least 16 bytes"),
     ] {

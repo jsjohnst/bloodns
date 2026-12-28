@@ -161,6 +161,7 @@ pub layer UpdateKeys.None: UpdateKeys {
 /// Only the keys in the file at `path`, if there is one, for a server without a database.
 pub layer UpdateKeys.File(path: Option<str>): UpdateKeys needs { std.sys.Fs } fails { StoreError } {
     let keys: Mutex<Vec<UpdateKey>> = open_key_file(path)?
+    let uses: Mutex<Map<str, i64>> = Mutex.new(Map.new())
 
     fn find(name: Name) -> Option<UpdateKey> {
         keys.with { held =>
@@ -169,8 +170,15 @@ pub layer UpdateKeys.File(path: Option<str>): UpdateKeys needs { std.sys.Fs } fa
         }
     }
 
-    fn used(_name: Name, _at_ms: i64) {}
-    fn list() -> Vec<KeyView> { keys.with { held => held.map { k => key_view(HeldKey { key: k.clone(), is_from_file: true, created_at_ms: 0 }) } } }
+    fn used(name: Name, at_ms: i64) { uses.with { mut all => all.insert(name.text(), at_ms) } }
+    fn list() -> Vec<KeyView> {
+        let all = keys.with { held => held.clone() }
+        all.map { k =>
+            let shown = key_view(HeldKey { key: k.clone(), is_from_file: true, created_at_ms: 0 })
+            shown.used_at_ms = uses.with { seen => seen.get_cloned(k.name.text()) ?? 0 }
+            shown
+        }
+    }
     fn create(_name: str, _algorithm: MacAlgorithm, _allowed: Vec<str>, _transfers: Vec<str>) -> UpdateKey fails { Fault, StoreError } { fail no_database() }
     fn limit(_name: str, _allowed: Vec<str>, _transfers: Vec<str>) fails { Fault, StoreError } { fail no_database() }
     fn revoke(_name: str) fails { Fault, StoreError } { fail no_database() }
@@ -223,6 +231,7 @@ priv fn read_allowed(texts: Vec<str>) -> Vec<Name> fails { Fault } {
     if texts.len() > MAX_ALLOWED { fail Fault { message: "a key can have at most $MAX_ALLOWED names; allow a name above them instead" } }
     let names: Vec<Name> = []
     for text in texts {
+        if text == "@" || text.contains(",") { fail Fault { message: "`$text` is not a name" } }
         let name = Name.parse(text, Name.root()) catch { e => fail Fault { message: "bad name `$text`: $e" } }
         if !names.contains(name) { names.push(name) }
     }
@@ -385,6 +394,7 @@ pub fn parse_keys(text: str) -> Vec<UpdateKey> fails { Fault } {
 
 priv struct Word {
     text: str,
+    is_quoted: bool,
     line: u64,
 }
 
@@ -401,11 +411,18 @@ priv fn Words.next(mut w: Words) -> str fails { Fault } {
     w.words[w.at - 1].text.clone()
 }
 
+/// What cannot be a name unless it is in quotes.
+priv const KEY_WORDS: [str; 6] = ["algorithm", "secret", "allow", "transfer", "{", "}"]
+
 /// Reads names up to the `;`.
 priv fn Words.names(mut w: Words, mut into: Vec<Name>) fails { Fault } {
     loop {
         let word = w.next()?
-        if word == ";" { return }
+        if !w.words[w.at - 1].is_quoted {
+            if word == ";" { return }
+            // After a forgotten `;` the next line would add names that nobody meant.
+            for k in KEY_WORDS { if word == k { fail w.fault("a `;` is missing before `$word`") } }
+        }
         into.push(w.name(word)?)
     }
 }
@@ -415,6 +432,8 @@ priv fn Words.fault(w: Words, message: str) -> Fault { Fault { message: "line ${
 
 /// `text`, the word read last, as a name.
 priv fn Words.name(w: Words, text: str) -> Name fails { Fault } {
+    // In a zone file it means "this zone". Here it would mean every zone.
+    if text == "@" { fail w.fault("`@` is not a name here") }
     Name.parse(text, Name.root()) catch { e => fail w.fault("bad name: $e") }
 }
 
@@ -446,16 +465,16 @@ priv fn split_words(text: str) -> Vec<Word> fails { Fault } {
             at += 2
         } else if is_sign(b) {
             at += 1
-            words.push(Word { text: text[start..at].clone(), line })
+            words.push(Word { text: text[start..at].clone(), is_quoted: false, line })
         } else if b == '"' {
             at += 1
             while at < text.len() && text.byte(at) != '"' && text.byte(at) != '\n' { at += 1 }
             if at >= text.len() || text.byte(at) != '"' { fail Fault { message: "line $line: unterminated string" } }
-            words.push(Word { text: text[start + 1..at].clone(), line })
+            words.push(Word { text: text[start + 1..at].clone(), is_quoted: true, line })
             at += 1
         } else {
             while at < text.len() && !std.text.is_ascii_space(text.byte(at)) && !is_sign(text.byte(at)) && text.byte(at) != '"' { at += 1 }
-            words.push(Word { text: text[start..at].clone(), line })
+            words.push(Word { text: text[start..at].clone(), is_quoted: false, line })
         }
     }
     words

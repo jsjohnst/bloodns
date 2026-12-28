@@ -270,7 +270,7 @@ A secondary is another name server with a copy of a zone, so that the zone survi
 
 4. Add the secondary to the zone's `NS` records.
 
-Transfers go over TCP (`AXFR`, RFC 5936) and are always signed. Without a key that may copy the zone, the answer is `REFUSED`. A client that asks for only the changes (`IXFR`) gets the whole zone, or a short answer if it is up to date. A secondary that does not answer a notice is tried again, ever less often, until it does; every zone is also announced when the server starts. The log names the key behind each transfer.
+Transfers go over TCP (`AXFR`, RFC 5936) and are always signed. Without a key that may copy the zone, the answer is `REFUSED`, and with a wrong signature `NOTAUTH`. A client that asks for only the changes (`IXFR`) gets the whole zone, or a short answer if it is up to date. A secondary that does not answer a notice is tried again, ever less often, until it does; every zone is also announced when the server starts. The log names the key behind each transfer.
 
 ## Signals
 
@@ -369,7 +369,7 @@ They expect the Prometheus job to be named `bloodns`.
 
 Anyone can send UDP queries with a forged address, so that the replies flood someone else. The server therefore counts its UDP replies to each client network (a /24 for IPv4, a /56 for IPv6): 20 a second of any one reply, and 200 replies in all. `--rate-limit` changes the 20, and with it the 200. Names count as one reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them. Beyond a limit, half of the replies are dropped and half go out empty and marked as truncated, which makes a real client ask again over TCP. A signature does not lift the limit for queries, since a signed query can be captured and sent again; new updates with a good signature are not limited. The log, the admin page and `bloodns_limited_responses_total` show when this happens. Clients behind one address, such as those that reach a container through a published port, share a limit.
 
-TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. There is no limit per client address over TCP, because the socket library does not report one, so a determined client can still crowd out others there. Put a firewall in front of a public server.
+TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. Only a client that may copy a zone gets longer: 10 minutes, as long as it keeps reading. There is no limit per client address over TCP, because the socket library does not report one, so a determined client can still crowd out others there. Put a firewall in front of a public server.
 
 ## Troubleshooting
 

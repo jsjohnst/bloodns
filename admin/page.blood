@@ -492,7 +492,7 @@ async function loadKeys() {
   }), 7, "No keys, so nobody can send dynamic updates or copy zones");
 }
 let keysShown = "";
-const splitNames = text => text.split(/\s+/).filter(Boolean);
+const splitNames = text => text.split(/[\s,]+/).filter(Boolean);
 /* The key whose permissions the form changes, or null when it makes one. */
 let keyEdited = null;
 function openKey(key) {
@@ -508,7 +508,7 @@ function openKey(key) {
   (key ? f.allowed : f.name).focus();
 }
 async function revokeKey(key) {
-  if (!confirm(`Revoke the key ${key.name}? Clients that use it can no longer send updates, and it cannot be brought back.`)) return;
+  if (!confirm(`Revoke the key ${key.name}? Clients that use it can no longer send updates or copy zones, and it cannot be brought back.`)) return;
   try { await post("/api/revoke-update-key", { name: key.name }); notify(`Revoked the key ${key.name}`, "good"); }
   catch (e) { notify("Not revoked: " + e.message, "bad"); }
   loadKeys().catch(() => {});
