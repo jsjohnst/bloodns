@@ -16,12 +16,17 @@ bloodns listens only on your own machine until you say otherwise. This page is a
 
 ## Forged addresses
 
-Anyone can send UDP queries with a forged address, so that the replies flood someone else. The server therefore counts its UDP replies to each client network (a /24 for IPv4, a /56 for IPv6): 20 a second of any one reply, and 200 replies in all. `--rate-limit` changes the 20, and with it the 200. Names count as one reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them. Beyond a limit, half of the replies are dropped and half go out empty and marked as truncated, which makes a real client ask again over TCP. A signature does not lift the limit for queries, since a signed query can be captured and sent again; new updates with a good signature are not limited. The log, the admin page and `bloodns_limited_responses_total` show when this happens. Clients behind one address, such as those that reach a container through a published port, share a limit.
+Anyone can send UDP queries with a forged address, so that the replies flood someone else. Each client network (a /24 for IPv4, a /56 for IPv6) therefore gets at most 20 of the same UDP reply a second, and 200 replies in all. Beyond that, half of the replies are dropped, and half tell the client to ask again over TCP, which a real one does. `--rate-limit` changes the 20, and with it the 200.
+
+- Names count as the same reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them.
+- Clients behind one address, such as those that reach a container through a published port, share a limit.
+- Signed queries are limited too, since a captured one can be sent again. New updates with a good signature are not.
+
+The log, the admin page and `bloodns_limited_responses_total` show when this happens.
 
 ## TCP
 
-TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. Only a client that may copy a zone gets longer: 10 minutes, as long as it keeps reading. There is no limit per client address over TCP, because the socket library does not report one, so a determined client can still crowd out others there. Put a firewall in front of a public server.
-
+TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. Only a client that may copy a zone gets longer: 10 minutes, as long as it keeps reading. There is no limit per client address over TCP, so a determined client can still crowd out others there. Put a firewall in front of a public server.
 
 ## What other people can learn
 

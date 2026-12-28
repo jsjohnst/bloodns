@@ -7,7 +7,7 @@ Everything that the admin page does goes through this API, so a script can do it
 - Endpoints that change something need `--db`, except for `/api/reload` and `/api/backup`.
 - Times ending in `_ms` are milliseconds since 1970.
 
-Zone names work with or without the dot at the end, except where an example shows it.
+An `origin` works with or without the dot at the end.
 
 ## Zones and records
 
@@ -21,14 +21,14 @@ Zone names work with or without the dot at the end, except where an example show
 | `POST /api/import` | add records in zone file format to a zone, replace the zone or create it |
 | `POST /api/delete-zone` | delete a zone: `{"origin": "example.com"}` |
 
-Make a zone. The addresses are those of the name server, and are left out if its name is in another zone:
+Make a zone. `name_server` is one word for a name in the zone, or a full name such as `ns1.example.net`. The addresses are its own, and are left out if its name is in another zone:
 
 ```sh
 curl http://127.0.0.1:8053/api/new-zone -H 'X-Requested-By: me' -H 'Content-Type: application/json' \
   -d '{"origin": "example.com", "name_server": "ns1", "addresses": ["192.0.2.1"]}'
 ```
 
-Change an address. With `"dry_run": true` the change is only checked:
+Change an address, here in the example zone from `examples/zones`. What is to be removed must be there as you say. With `"dry_run": true` the change is only checked:
 
 ```sh
 curl http://127.0.0.1:8053/api/records -H 'X-Requested-By: me' -H 'Content-Type: application/json' -d '{
@@ -45,7 +45,7 @@ curl http://127.0.0.1:8053/api/import -H 'X-Requested-By: me' -H 'Content-Type: 
   -d '{"origin": "example.com", "text": "$TTL 1h\nftp A 192.0.2.21\n", "replace": false, "dry_run": true}'
 ```
 
-These four answer with what they did, or would do:
+`new-zone`, `records`, `import`, `delete-zone` and `undo` answer with what they did, or would do:
 
 ```json
 {"added": 2, "removed": 2, "serial": 2026122702, "warnings": [], "reverse": []}
@@ -74,7 +74,7 @@ The `SOA` record counts as one out and one in, because its serial moves. `revers
 | Request | What it does |
 | --- | --- |
 | `GET /api/update-keys` | the keys, without their secrets |
-| `POST /api/new-update-key` | make a key: `{"name": "laptop", "algorithm": "hmac-sha256", "allowed": ["laptop.example.com"], "transfers": []}`. With `"secret": "..."` in base64 it takes over a key that another server made |
+| `POST /api/new-update-key` | make a key: `{"name": "laptop", "algorithm": "hmac-sha256", "allowed": ["laptop.example.com"], "transfers": []}`. With `"secret": "..."` in base64 it takes over a key that another server made, and both lists may be empty |
 | `POST /api/limit-update-key` | change what a key may do: `{"name": "laptop", "allowed": [...], "transfers": [...]}` |
 | `POST /api/revoke-update-key` | revoke one: `{"name": "laptop"}` |
 | `GET /api/dynamic-hosts` | the names that routers may set |
@@ -103,9 +103,11 @@ The `SOA` record counts as one out and one in, because its serial moves. `revers
 | `POST /api/reload` | read the zones, the login file and the key file again |
 | `POST /api/backup` | back up the zones now, with `--backup-dir` |
 
+The page itself signs in with `POST /api/sign-in`, which sets a cookie, and `POST /api/sign-out`; `GET /api/session` says whether that is needed. A program is better off with a token.
+
 ## Errors
 
-An error has a status and, in most cases, says what is wrong:
+An error has a status and says what is wrong. A request that is not understood at all has `title` and `detail` instead of `code` and `message`:
 
 ```json
 {"code": "bad_lines", "message": "Nothing was imported, because some lines are wrong",
@@ -114,11 +116,12 @@ An error has a status and, in most cases, says what is wrong:
 
 | Status | Meaning |
 | --- | --- |
-| 400 | the request is malformed, or lacks `X-Requested-By` |
+| 400 | a parameter or `X-Requested-By` is missing |
 | 401 | sign in, or send a token |
-| 403 | the token may only read |
+| 403 | the token may only read, or the password is wrong |
 | 404 | no such zone or change |
-| 409 | the zone is no longer as you thought: a record to remove is gone, or a zone to make exists |
+| 409 | it does not fit what is there: a record to remove is gone, a zone to make exists, the zone is a copy, or the zones come from files |
 | 421 | use the IP address of the server or `localhost` in the URL |
-| 422 | the change would not leave a good zone; the message says why |
-| 500 | the database or a backup failed |
+| 422 | the JSON is wrong or lacks something, or the change would not leave a good zone; the message says which |
+| 429 | too many wrong passwords; wait a minute |
+| 500 | the database, a reload or a backup failed, or there is no `--backup-dir` to back up to |

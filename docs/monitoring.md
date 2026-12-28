@@ -6,7 +6,7 @@
 
 ![The overview, with charts of queries, names not found, errors and rate limited replies](images/overview.webp)
 
-**Queries** shows the last 200 questions with who asked, what they got and how long it took. The client address is missing for TCP, because Blood's socket library does not expose it.
+**Queries** shows the last 200 questions with who asked, what they got and how long it took. For TCP the port is shown as 0, and the address is missing for zone transfers and for clients on IPv6.
 
 ![The Queries page, with a lookup and the latest queries](images/queries.webp)
 
@@ -33,6 +33,7 @@ dig @127.0.0.1 -p 5300 +short example.com SOA
 | `bloodns_ignored_packets_total` | packets that were not queries and got no reply |
 | `bloodns_zones`, `bloodns_records` | zones and records being served |
 | `bloodns_broken_zone_files` | zones that did not load |
+| `bloodns_reloads_total` | reloads, by result |
 | `bloodns_backups_total` | backups, by result |
 | `bloodns_last_backup_timestamp_seconds` | when the zones were last backed up, 0 if never |
 

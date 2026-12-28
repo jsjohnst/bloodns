@@ -28,7 +28,7 @@ New here? [Get started](getting-started.md) takes you from nothing to a running 
 ## Look it up
 
 - [Options and signals](options.md): everything on the command line
-- [HTTP API](api.md): every endpoint of the admin interface
+- [HTTP API](api.md): what the admin page does, for scripts
 - [Development](development.md): how the code is laid out, how to test it, and where to learn Blood
 
 ## Two ways to run it

@@ -25,16 +25,20 @@ It answers only to an IP address or `localhost` in the URL, so that a hostile we
 ./build/bloodns --db bloodns.db --admin-login admin-login
 ```
 
-The file holds only a hash. For now there is one account, `admin`. A session lasts 12 hours, or until the server stops. After 10 wrong passwords in a minute, nobody can sign in until the minute has passed; sessions and tokens go on working.
+The file holds only a hash. For now there is one account, `admin`. A session lasts 12 hours, or until the server stops. What you were typing then is still there after you sign in again. After 10 wrong passwords in a minute, nobody can sign in until the minute has passed; sessions and tokens go on working.
 
-To change the password, make a new line and put it in place of the old one, then reload with `SIGHUP`. That ends all sessions.
+[The same in a container](getting-started.md#more-options-in-a-container).
 
-In a container, make the file on the volume, and name it when you start the server:
+### Change the password
 
-```sh
-container run --rm -it --entrypoint /bin/sh -v bloodns-data:/var/lib/bloodns bloodns \
-  -c 'umask 077; bloodns --hash-password > /var/lib/bloodns/admin-login'
-```
+1. Make a new line in a file of its own. Do not write straight into `admin-login`, which would remove your tokens:
+
+   ```sh
+   (umask 077; ./build/bloodns --hash-password > new-line)
+   ```
+
+2. In `admin-login`, put it in place of the line that starts with `user`, and delete `new-line`.
+3. Choose **Reload** on the **Server** page, or send a `SIGHUP`. That ends all sessions, so sign in with the new password.
 
 ## Tokens for programs
 
@@ -51,7 +55,7 @@ Each command shows the token once, and the file gets only its hash. After a relo
 curl -H 'Authorization: Bearer bloodns_...' http://127.0.0.1:8053/api/status
 ```
 
-To take a token back, delete its line and reload. The history names who made each change, `admin` or `token deploy`.
+To take a token back, delete its line and reload. The history names who made each change, `admin` or `token deploy`. Without a login, that is always `admin`.
 
 Only the page itself, `/healthz` and what signing in needs stay open to everyone.
 

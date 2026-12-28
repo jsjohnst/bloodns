@@ -10,7 +10,7 @@ With `--db`, the zones live in an SQLite database, which is created if need be. 
 
 On the admin page under **Zones**:
 
-- **New zone** makes a zone with the records that every zone needs: an `SOA`, an `NS` for this server, and the address of that name. The serial starts at the current time, so that a zone which you delete and make again is newer than the copies elsewhere.
+- **New zone** makes a zone with the records that every zone needs: an `SOA`, an `NS` for this server, and the address of that name. If the server has its name in another zone, give the full name, such as `ns1.example.net`, and no address. A zone that you delete and make again gets a higher serial than it had, so that secondaries take it.
 - **Import records** takes a zone file, pasted or loaded. It adds to a zone, or with **Replace the whole zone** creates or replaces one. **Check only** says what would happen without doing it. A bad import changes nothing, and names every bad line, up to 50. `$INCLUDE` does not work here.
 
   ![The import form after Check only: it says which records would go in](images/import.webp)
@@ -22,7 +22,13 @@ A change applies as a whole or not at all, and moves the serial of the zone forw
 
 ## History and undo
 
-The admin page lists every change under **Changes**, for all zones on the **Zones** page and for one on its own page: when it was made, by whom (the account, a token, a dynamic update key, a router or a zone file) and which records went in and out. **Undo** takes one back, not only the latest, and leaves later changes alone. If a later change touched the same records or their TTL, the undo is refused and nothing happens. Undoing a deletion brings the whole zone back as it was, unless the zone had not loaded; undoing the creation of a zone deletes it, but only while nothing else in it has changed. An undo is a change of its own, so it can be undone too.
+The admin page lists every change under **Changes**, for all zones on the **Zones** page and for one on its own page: when it was made, by whom, and which records went in and out. "By whom" is the account, a token, a key, a router or a zone file; without a [login](admin.md#login), everyone on the admin page and the API is `admin`.
+
+**Undo** takes one change back, not only the latest, and leaves later ones alone. It shows what it would do first, and is a change of its own, so it can be undone too.
+
+- If a later change touched the same records or their TTL, the undo is refused and nothing happens.
+- Undoing a deletion brings the whole zone back as it was, unless the zone had not loaded.
+- Undoing the creation of a zone deletes it, but only while nothing else in it has changed.
 
 ![The changes to a zone, with one opened to show the records that went in and out](images/changes.webp)
 
@@ -43,7 +49,6 @@ With `--db`, zone files are read only at startup, and only if you ask:
 | `--db --overwrite` | copied in | **replaced by the file**, edits are lost | database |
 
 A broken zone file is logged and skipped. `--seed` is safe to leave on, but it brings back a zone that you deleted if its file is still there. Use `--overwrite` for one start, not permanently. A zone it replaces gets a serial newer than the one in the database.
-
 
 ## Reverse records
 

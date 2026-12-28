@@ -31,7 +31,6 @@
 | --- | --- | --- |
 | `--admin ADDR` | `127.0.0.1:8053` | admin interface address |
 | `--admin-login FILE` | | let only those whom this file lists into the admin interface; see [Login](admin.md#login) |
-| `--verbose` | | also log dropped TCP clients and replies that could not be sent |
 
 ## Backups
 
@@ -40,6 +39,14 @@
 | `--backup-dir DIR` | | [back up](backups.md) every zone to zone files in this directory |
 | `--backup-every TIME` | `1d` | time between backups, such as `12h` |
 | `--backup-keep N` | `14` | how many backups to keep |
+
+`--backup-every` and `--backup-keep` need `--backup-dir`.
+
+## Log
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--verbose` | | also log dropped TCP clients and replies that could not be sent |
 
 ## Do one thing and exit
 

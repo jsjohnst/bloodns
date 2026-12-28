@@ -45,13 +45,15 @@ To put the keys back:
    ./build/bloodns --db bloodns.db --restore-keys backups/2026-12-28T030000Z/dnssec-keys.sealed
    ```
 
+   [The same in a container](getting-started.md#more-options-in-a-container).
+
 3. Start the server with [the zones of the same backup](backups.md#go-back-to-a-backup).
 
-The serial of each zone jumps to the current time, so that secondaries take the zone. If your serials are dates (`2026122701`), they may still be behind: raise the serial above the one that the secondaries have.
+The serial of each zone is raised, to the current time in seconds if that is higher, so that secondaries take the zone. If your serials are dates (`2026122701`), they may still be behind: raise the serial above the one that the secondaries have.
 
 ## Good to know
 
 - Each zone has one key: ECDSA P-256 with SHA-256 (algorithm 13), flags 257, and a SHA-256 DS record. To replace it, stop signing and start again, with the wait in between.
 - Names that do not exist are denied with `NSEC` records, so anyone can list all names of a signed zone. Do not put secrets in names.
 - A zone file that is already signed, with its own `RRSIG` or `DNSKEY` records, cannot be signed here.
-- BIND and Knot can be secondaries of a signed zone. Another bloodns cannot, since it refuses copies of signed zones.
+- BIND can be a secondary of a signed zone. Another bloodns cannot, since it refuses copies of signed zones.

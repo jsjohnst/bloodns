@@ -32,7 +32,7 @@ Good to know:
 - Client and server clocks must agree within 5 minutes.
 - Unsigned updates are always refused, and the log and the history name the key behind each change.
 - Each update is carried out once: a copy of it, sent by a client that missed the reply or by someone who captured it, only gets the first result again.
-- An update signed before the server started, or in the same second, is refused with `BADTIME`, since the server may have carried it out before. Send it again. A client whose clock runs ahead is not protected across a restart.
+- An update signed before the server started, or in the same second, is refused with `BADTIME`, because the server cannot know whether it carried it out before. Send it again.
 - The secrets are in the database. A new database is readable only by the user that runs the server; for one made by an early version, run `chmod 600 bloodns.db*`.
 - The admin interface speaks plain HTTP. Do not carry a secret across a network that way; [use an SSH tunnel](admin.md#from-another-machine).
 
@@ -52,7 +52,7 @@ key "laptop" {
 
 ## Routers
 
-Many routers can report a changed address to a Dynamic DNS service. `--dyndns 0.0.0.0:8054` makes bloodns such a service, on an HTTP port of its own, so that the admin interface can stay closed. In a container, publish that port too. On the admin page under **Access**, choose **Add host** and enter the name whose address the router sets. The page shows a password, this once, and what to put into the router:
+Many routers can report a changed address to a Dynamic DNS service. `--dyndns 0.0.0.0:8054` makes bloodns such a service, on an HTTP port of its own, so that the admin interface can stay closed. In a container, [publish that port too](getting-started.md#more-options-in-a-container). On the admin page under **Access**, choose **Add host** and enter the name whose address the router sets. The page shows a password, this once, and what to put into the router:
 
 | Setting | Value |
 | --- | --- |
@@ -76,6 +76,7 @@ The replies are those of the protocol:
 | Reply | Meaning |
 | --- | --- |
 | `good`, `nochg` | the address is set, or was already |
+| `bad request` (status 400) | the router did not fill in the address, and sent `<ipaddr>` as it stands; look up what it uses instead |
 | `badauth` | wrong password, or no such host |
 | `notfqdn`, `numhost` | the host name is missing or wrong, or there is more than one |
 | `nohost` | no zone here holds the name any more |

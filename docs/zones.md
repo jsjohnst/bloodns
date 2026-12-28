@@ -22,13 +22,15 @@ A zone needs one SOA record and at least one NS record at its top. [`examples/zo
 
 ## Check and reload
 
+Raise the serial in the SOA record with every edit: secondaries copy a zone only when its serial is higher. With `--db`, the server does this for you.
+
 Check your files before you reload:
 
 ```sh
 ./build/bloodns --check --zones DIR
 ```
 
-Then send the server a `SIGHUP`, or choose **Reload zone files** on the admin page. New files are picked up, and zones whose file is gone are dropped.
+[The same in a container](getting-started.md#more-options-in-a-container). Then send the server a `SIGHUP`, or choose **Reload zone files** on the admin page. New files are picked up, and zones whose file is gone are dropped.
 
 If a file is broken when it is reloaded, the version loaded before stays in service, and the log and admin page say what is wrong, with the line number unless the fault is in the zone as a whole. A zone that a reload drops, because its file is gone or its `$ORIGIN` changed, is logged as a warning.
 
@@ -70,6 +72,10 @@ A `CNAME` cannot stand at the top of a zone, beside its SOA and NS records. An `
 @    IN ALIAS  mysite.hosting.example.
 ```
 
-It cannot share a name with `A`, `AAAA` or `CNAME` records. A target in a zone served here is looked up on the spot. For any other target, the server asks a resolver in advance: the first in `/etc/resolv.conf`, or the one that `--resolver` names. It asks again when the TTL ends, but at least every hour and at most every 30 seconds. If the resolver fails, the last known addresses are served for up to a day. Until the first answer comes, clients get `SERVFAIL`. The **Zones** page lists the targets and what was found. Whoever may change records can have the server look up any name this way, also one that only your own resolver knows, and see its addresses.
+It cannot share a name with `A`, `AAAA` or `CNAME` records.
+
+A target in a zone served here is looked up on the spot. The addresses of others are fetched in advance, from the first resolver in `/etc/resolv.conf` or the one that `--resolver` names, and again when their TTL ends: at least every hour, at most every 30 seconds. The **Zones** page lists the targets and what was found.
+
+If the resolver fails, the last known addresses are served for up to a day. Until the first answer comes, clients get `SERVFAIL`.
 
 `ALIAS` is not a standard type. A secondary gets the record itself in a zone transfer, so it must know `ALIAS` too, as bloodns does. BIND, NSD and Knot do not, and would say that the name has no address. PowerDNS uses the same type number, but needs its own resolver setting.

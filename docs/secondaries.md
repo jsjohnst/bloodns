@@ -31,6 +31,8 @@ Any server that can fetch zones should work. BIND and Knot are tested.
 
 4. Add the secondary to the zone's `NS` records.
 
+If you edit zone files, raise the serial in the SOA record each time: a secondary copies a zone only when its serial is higher. With `--db`, the server does this for you.
+
 Transfers go over TCP (`AXFR`, RFC 5936) and are always signed. Without a key that may copy the zone, the answer is `REFUSED`, and with a wrong signature `NOTAUTH`. A client that asks for only the changes (`IXFR`) gets the whole zone, or a short answer if it is up to date. A secondary that does not answer a notice is tried again, ever less often, until it does; every zone is also announced when the server starts. The log names the key behind each transfer.
 
 ## Copy zones from another server
@@ -46,6 +48,6 @@ The first copy is made at once. Under **Copied zones** you see when the server l
 - The server looks at the primary as often as the zone's SOA record says (the refresh time, or the retry time after a failure), and at once when the primary sends a notice. It copies the zone when the serial there is newer.
 - With a key, every reply and notice must carry its signature. Without one, a notice is believed if it comes from the address of the primary (over TCP only if that is an IPv4 address), and anyone on the path could change the copy.
 - A copy cannot be edited here, whether on the admin page, by a dynamic update or by a zone file. It is in the history and in backups like any other zone.
-- If no look at the primary has gone well for longer than the expire time of the SOA record, the copy is dropped, and comes back after the next good one.
-- **Stop**, on the **Zones** page, ends the copying and leaves the zone as one that you can edit, for example when the primary is gone for good.
+- If the primary cannot be reached for longer than the expire time of the SOA record, the copy is dropped. It comes back once the primary answers again.
+- **Stop copying**, on the **Zones** page, ends the copying and leaves the zone as one that you can edit, for example when the primary is gone for good.
 - Zones signed with DNSSEC are refused, because this server could not serve them correctly.
