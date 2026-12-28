@@ -226,7 +226,7 @@ pub fn Zone.delegation(z: Zone, name: Name, record_type: RecordType) -> Option<N
 }
 
 /// The highest name strictly above `name` that holds a `DNAME`.
-priv fn Zone.redirect(z: Zone, name: Name) -> Option<Name> {
+pub fn Zone.redirect(z: Zone, name: Name) -> Option<Name> {
     let found: Option<Name> = .None
     let at = name.clone()
     while at != z.origin {

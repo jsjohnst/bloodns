@@ -155,7 +155,7 @@ When an A or AAAA record comes or goes, whether through the admin interface, an 
 - An address that has one keeps it while the host it names has that address. After that another host with the same address takes its place, or the record goes.
 - PTR records that name any other host are left alone, and so are delegated names and wildcards.
 
-A dry run shows these changes too, and each is in the history of the reverse zone. Copying in zone files at startup changes nothing else. `--no-reverse` turns this off.
+A dry run shows these changes too, and each is in the history of the reverse zone. Undoing a change also takes back what it did to reverse zones, as long as nobody has changed those records since. A reverse zone that does not load is left alone. Copying in zone files at startup changes nothing else. `--no-reverse` turns this off.
 
 A dynamic update key can cause PTR changes this way, but only for addresses that its own hosts gain or lose.
 

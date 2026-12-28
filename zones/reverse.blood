@@ -60,10 +60,14 @@ pub fn reverse_edits(catalog: Catalog, added: Vec<Record>, removed: Vec<Record>)
     }
     // Looking through every zone for another host takes time, so do it once and only if needed.
     let heirs: Option<Map<Name, Record>> = .None
+    let failed = catalog.failed_origins()
     let edits: Vec<(Name, Vec<Record>, Vec<Record>)> = []
     for c in changes {
         let .Some(zone) = catalog.zone_for(c.pointer) else { continue }
         if zone.delegation(c.pointer, .Ptr) is .Some(_) || zone.record_set(c.pointer, .Cname).len() > 0 { continue }
+        if zone.redirect(c.pointer) is .Some(_) { continue }
+        // The record belongs in a closer zone, which would hide it here.
+        if failed.any({ closer => c.pointer.is_within(closer) && closer.is_within(zone.origin) }) { continue }
         let now = zone.record_set(c.pointer, .Ptr)
         let gone = [r.clone() for r in now if c.lost.any({ l => r.data == RecordData.Ptr(l.owner.clone()) })]
         let host: Option<Record> = .None

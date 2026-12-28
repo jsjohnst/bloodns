@@ -122,6 +122,16 @@ priv fn load_store(previous: Catalog) -> Catalog needs { sql.Db, std.sys.Clock }
     catalog
 }
 
+/// The zones in the database that never loaded.
+pub fn Catalog.failed_origins(c: Catalog) -> Vec<Name> {
+    let out: Vec<Name> = []
+    for f in c.files {
+        if f.zone() is .Some(_) { continue }
+        out.push(Name.parse(std.text.strip_prefix(f.file, store_source("")) ?? continue, Name.root()) ?? continue)
+    }
+    out
+}
+
 /// What the admin interface shows as the place a stored zone came from.
 priv fn store_source(zone: str) -> str { "database: $zone" }
 
@@ -354,6 +364,32 @@ priv fn edit_with_reverse(catalog: Catalog, origin: Name, edit: ZoneEdit, revers
     let StoredEdit { summary, added, removed, catalog: next } = edit_stored(catalog, origin, edit, dry_run, by)?
     let .Some(latest) = move next else { return (summary, .None) }
     if reverse {
+        // An undo first takes back what the change did to reverse zones, which brings back PTR records it
+        // replaced. Where that no longer fits, the rules for any edit do.
+        let linked: Vec<ChangeRecords> = if edit is .Undo(undone) {
+            reverse_changes(undone.change) catch {
+                Fault { message } => {
+                    summary.warnings.push("cannot read which PTR records the change replaced: $message")
+                    []
+                },
+                e => {
+                    summary.warnings.push("cannot read which PTR records the change replaced: $e")
+                    []
+                },
+            }
+        } else { [] }
+        for change in move linked {
+            let zone = Name.parse(change.change.zone, Name.root()) ?? continue
+            let done = edit_stored(latest, zone, .Undo(change), dry_run, "$by, for $origin") catch {
+                EditError.Missing { .. } | EditError.Invalid { .. } | EditError.NoZone => continue,
+                e => {
+                    summary.warnings.push("the reverse zone $zone was not changed: ${e.text()}")
+                    continue
+                },
+            }
+            summary.reverse.push(ReverseSummary { zone: zone.text(), added: done.summary.added, removed: done.summary.removed, serial: done.summary.serial })
+            if move done.catalog is .Some(newer) { latest = newer }
+        }
         for (zone, change) in reverse_edits(latest, added, removed) {
             let done = edit_stored(latest, zone, change, dry_run, "$by, for $origin") catch {
                 e => {
@@ -366,6 +402,18 @@ priv fn edit_with_reverse(catalog: Catalog, origin: Name, edit: ZoneEdit, revers
         }
     }
     (summary, .Some(latest))
+}
+
+/// What was done to reverse zones because of `change`: the changes right after it, made while it held the lock.
+priv fn reverse_changes(change: Change) -> Vec<ChangeRecords> needs { sql.Db } fails { sql.Error, Fault } {
+    let out: Vec<ChangeRecords> = []
+    let id = change.id
+    loop {
+        id += 1
+        let .Some(found) = load_change(id, u64.MAX)? else { return out }
+        if found.change.by != "${change.by}, for ${change.zone}" || !(found.change.kind is .Changed) { return out }
+        out.push(found)
+    }
 }
 
 /// An edit as [[edit_stored]] worked it out.
@@ -385,6 +433,14 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     let old: Option<Zone> = if catalog.zone(origin) is .Some(zone) { .Some(zone.to_owned()) } else { .None }
     let source = store_source(origin.text())
     if edit is .Undo(change) && change.change.kind is .Created { check_newest(change.change, origin)? }
+    // The rows of such a zone hold something that is not served, which an edit would wipe out unseen.
+    if !(edit is .Delete | .Import { replace: true, .. }) {
+        for f in catalog.files {
+            if f.holds(origin) && f.error() is .Some(error) {
+                fail .Invalid { message: "the zone in the database does not load, so an older version is served (${error.message}); mend its rows and reload, or import the whole zone" }
+            }
+        }
+    }
     // A stored zone that never loaded can still be dropped.
     let is_broken = old is .None && catalog.files.any({ f => f.file == source })
     let new: Option<Zone> = if edit is .Delete && is_broken { .None } else { edit.apply(origin, old)? }
@@ -397,7 +453,7 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
         reverse: [],
     }
     check_storable(added)?
-    // While a stale copy is served the rows are something else, so write them all.
+    // While an older version is served the rows are something else, so write them all.
     let is_stored = catalog.files.any({ f => f.holds(origin) && f.error() is .None })
     if is_stored && new is .Some(_) && added.is_empty() && removed.is_empty() { return StoredEdit { summary, added, removed, catalog: .None } }
     let now_ms = std.time.wall_ns() / 1_000_000
