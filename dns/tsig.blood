@@ -233,6 +233,70 @@ pub fn sign_request(packet: [u8], key: UpdateKey, now: u64) -> Vec<u8> fails { N
     out.into_vec()
 }
 
+/// The most messages of a reply in a row that may lack a signature (RFC 8945 §5.3.1).
+priv const MAX_UNSIGNED: u64 = 99
+
+/// Checks the signatures on a reply of one or more messages.
+pub struct ReplyCheck {
+    key: UpdateKey,
+    /// The last MAC: at first that of the request.
+    prior: Vec<u8>,
+    is_first: bool,
+    /// Messages since the last signature, which the next one covers.
+    pending: std.bytes.Bytes,
+    unsigned: u64,
+}
+
+/// Starts checking the reply to `request`, which `key` signed.
+pub fn ReplyCheck.new(key: UpdateKey, request: Tsig) -> ReplyCheck {
+    ReplyCheck { key: key.clone(), prior: request.mac.clone(), is_first: true, pending: std.bytes.Bytes.new(), unsigned: 0 }
+}
+
+/// Whether every message so far is covered by a signature.
+pub fn ReplyCheck.is_complete(c: ReplyCheck) -> bool { !c.is_first && c.unsigned == 0 }
+
+/// Checks the next message, whose signature is `tsig`.
+pub fn ReplyCheck.accept(mut c: ReplyCheck, packet: [u8], tsig: Option<Tsig>, now: u64) fails { Fault } {
+    let .Some(t) = tsig else {
+        c.unsigned += 1
+        if c.is_first || c.unsigned > MAX_UNSIGNED { fail Fault { message: "the reply is not signed" } }
+        c.pending.push_bytes(packet)
+        return
+    }
+    match t.error {
+        0 => {},
+        16 => fail Fault { message: "the other server says that the signature is wrong (BADSIG): do the secrets differ?" },
+        17 => fail Fault { message: "the other server does not know the key (BADKEY)" },
+        18 => fail Fault { message: "the clocks of the two servers differ too much (BADTIME)" },
+        other => fail Fault { message: "the other server refuses the signature, with code $other" },
+    }
+    if t.key != c.key.name || MacAlgorithm.parse(t.algorithm.text()) != .Some(c.key.algorithm) { fail Fault { message: "the reply is signed with another key" } }
+    let additional = (packet[10].to_u16() << 8) | packet[11].to_u16()
+    if additional == 0 { fail Fault { message: "the reply has a stray signature" } }
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.pending.len() + packet.len() + 128)
+    data.push_u16_be(c.prior.len().to_u16())
+    data.push_bytes(c.prior)
+    data.push_bytes(c.pending)
+    let start = data.len()
+    data.push_bytes(packet[..t.start])
+    data.put_u16_be(start, t.original_id)
+    data.put_u16_be(start + 10, additional - 1)
+    if c.is_first {
+        let covered = Covered { key: t.key.clone(), algorithm: t.algorithm.clone(), signed_at: t.signed_at, fudge: t.fudge, error: 0, other: t.other.clone() }
+        covered.push_to(mut data)
+    } else {
+        push_time(mut data, t.signed_at)
+        data.push_u16_be(t.fudge)
+    }
+    if !c.key.algorithm.verify(c.key.secret, data, t.mac) { fail Fault { message: "the signature on the reply is wrong" } }
+    let drift = if now > t.signed_at { now - t.signed_at } else { t.signed_at - now }
+    if drift > std.num.min(t.fudge.to_u64(), MAX_FUDGE) { fail Fault { message: "the clocks of the two servers differ too much" } }
+    c.prior = t.mac.clone()
+    c.is_first = false
+    c.pending.clear()
+    c.unsigned = 0
+}
+
 /// Appends the record that carries `mac`.
 priv fn push_signature(mut reply: std.bytes.Bytes, covered: Covered, mac: Vec<u8>) {
     let id = (reply.view_of()[0].to_u16() << 8) | reply.view_of()[1].to_u16()

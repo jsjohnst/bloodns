@@ -164,6 +164,20 @@ pub struct DynamicHostRequest {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct CopyRequest {
+    pub name: str,
+    /// The address of the primary, with port 53 unless it says another.
+    pub primary: str,
+    /// An update key's name, or empty to ask without a signature.
+    pub key: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CopyNameRequest {
+    pub name: str,
+}
+
+@derive(std.Json, Eq, Show)
 pub struct NewHost {
     pub name: str,
     /// Not shown again.
@@ -286,6 +300,24 @@ pub service Admin {
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn remove_dynamic_host(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: DynamicHostRequest) -> http.Response fails { http.Answered }
 
+    /// The zones that come from another server.
+    @http.get(path: "/api/copied-zones")
+    fn copied_zones() -> Vec<CopiedZoneView>
+
+    @http.post(path: "/api/new-copied-zone")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn new_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyRequest) -> http.Response fails { http.Answered }
+
+    /// Looks at the primary now.
+    @http.post(path: "/api/check-copied-zone")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn check_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyNameRequest) -> http.Response fails { http.Answered }
+
+    /// Stops copying. The zone stays, and can be edited from then on.
+    @http.post(path: "/api/remove-copied-zone")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn remove_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyNameRequest) -> http.Response fails { http.Answered }
+
     /// Backs the zones up now: the name of the backup.
     @http.post(path: "/api/backup")
     @http.headers(_requested_by: "X-Requested-By")
@@ -305,7 +337,7 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, AdminAccess, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, AdminAccess, std.Log, std.sys.Clock } {
     fn page() -> http.Response {
         http.Response.text(200, PAGE.clone())
             .with_content_type("text/html; charset=utf-8")
@@ -485,6 +517,42 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         http.Response.no_content()
     }
 
+    fn copied_zones() -> Vec<CopiedZoneView> { CopiedZones.list() }
+
+    fn new_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyRequest) -> http.Response fails { http.Answered } {
+        let origin = read_origin(request.name)?
+        let primary = parse_server(std.text.trim(request.primary)) ?? fail problem(422, "bad_copy", "the primary must be an IP address, with or without a port", [])
+        let key: Option<Name> = .None
+        if !request.key.is_empty() {
+            let name = Name.parse(request.key, Name.root()) catch { e => fail bad_request("bad key name: $e") }
+            if UpdateKeys.find(name) is .None { fail problem(422, "bad_copy", "there is no key named ${request.key}", []) }
+            key = .Some(name)
+        }
+        try { CopiedZones.add(CopiedZone { origin: origin.clone(), primary, key, good_at_ms: std.time.wall_ns() / 1_000_000 })? } catch {
+            Fault { message } => fail problem(422, "bad_copy", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_copy_change("zone to be copied added", origin, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
+    fn check_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyNameRequest) -> http.Response fails { http.Answered } {
+        let origin = read_origin(request.name)?
+        if !CopiedZones.want(origin) { fail problem(422, "bad_copy", "$origin is not copied from another server", []) }
+        log_copy_change("look at the primary asked for", origin, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
+    fn remove_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyNameRequest) -> http.Response fails { http.Answered } {
+        let origin = read_origin(request.name)?
+        try { CopiedZones.remove(origin)? } catch {
+            Fault { message } => fail problem(422, "bad_copy", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        log_copy_change("zone no longer copied", origin, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
     fn backup(_requested_by: str) -> BackupMade fails { http.Answered } {
         BackupMade { name: Backups.make() catch { StoreError { message } => fail problem(500, "backup", message, []) } }
     }
@@ -549,6 +617,8 @@ priv fn read_host_name(text: str) -> Name needs { Zones } fails { http.Answered 
 
 priv fn log_host_change(what: str, host: Name, by: str) needs { std.Log } { std.Log.info(what, [.Str("host", host.text()), .Str("by", by)]) }
 
+priv fn log_copy_change(what: str, zone: Name, by: str) needs { std.Log } { std.Log.info(what, [.Str("zone", zone.text()), .Str("by", by)]) }
+
 priv fn log_key_change(what: str, key: str, by: str) needs { std.Log } { std.Log.info(what, [.Str("key", key), .Str("by", by)]) }
 
 /// Who to name in the log for a request that [[Admin.Login]] let through.
@@ -605,6 +675,7 @@ priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool, caller: str) ->
 {
     edit_zone(origin, edit, dry_run, caller) catch {
         EditError.ReadOnly => fail problem(409, "read_only", "the zones come from zone files; start the server with --db to edit them here", []),
+        EditError.Copied => fail problem(409, "copied", "the zone is copied from another server; change it there, or stop copying it", []),
         EditError.NoZone => fail problem(404, "no_zone", "this server has no zone $origin", []),
         EditError.Missing { record } => fail problem(409, "changed", "this record is no longer there: $record", []),
         EditError.Invalid { message } => fail problem(422, "invalid", message, []),

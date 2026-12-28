@@ -87,7 +87,7 @@ pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, cl
 /// Answers `packet`, a query or a dynamic update, and records it for the admin interface. No reply comes
 /// back if there is none to give, or if the client has had enough of them.
 pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Option<Vec<u8>>
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.sys.Clock }
 {
     let started = std.sys.Clock.now()
     let from: Option<str> = if client is .Some(address) { .Some(address.text()) } else { .None }
@@ -96,6 +96,11 @@ pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport
         if !needs_turn(packet) && !(judge_reply(client, transport, "UPDATE") is .Send) { return .None }
         let (bytes, code, zone) = answer_update(packet, from.clone() ?? "unknown")
         (bytes, code, false, zone, "UPDATE")
+    } else if is_notify(packet) {
+        let (bytes, code, zone) = answer_notify(packet, client, transport)
+        // One that is believed asks for work once, however often it comes.
+        if !(code is .NoError) && !(judge_reply(client, transport, "NOTIFY") is .Send) || bytes.is_empty() { return .None }
+        (bytes, code, false, zone, "NOTIFY")
     } else {
         let catalog = Zones.current()
         defer Shared.release(move catalog)

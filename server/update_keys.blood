@@ -386,7 +386,6 @@ pub fn parse_keys(text: str) -> Vec<UpdateKey> fails { Fault } {
         w.expect(";")?
         let algorithm = algorithm ?? fail Fault { message: "key $title has no algorithm" }
         if secret.len() < MIN_SECRET_BYTES { fail Fault { message: "key $title needs a secret of at least $MIN_SECRET_BYTES bytes" } }
-        if allowed.is_empty() && transfers.is_empty() { fail Fault { message: "key $title has no `allow` or `transfer` line, so it could do nothing" } }
         keys.push(UpdateKey { name, algorithm, secret, allowed, transfers })
     }
     keys

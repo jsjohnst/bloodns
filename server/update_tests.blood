@@ -14,6 +14,8 @@ test "a key file is read as BIND writes it" {
     let keys = parse_keys(KEY_FILE)?
     assert keys.len() == 2
     assert keys[0].name.text() == "laptop." && keys[0].algorithm == .Sha256 && keys[0].secret.len() == 16 && keys[0].allowed.len() == 2
+    // One without permissions can still sign what this server asks others.
+    assert parse_keys("key a { algorithm hmac-sha256; secret \"MDEyMzQ1Njc4OWFiY2RlZg==\"; };")?[0].allowed.is_empty()
     assert keys[1].algorithm == .Sha512 && keys[1].allows(Name.parse("any.where.", Name.root())?)
 }
 
@@ -22,7 +24,6 @@ test "a key file that is wrong is refused, and never quotes a secret" {
         ("key a { algorithm hmac-md5; };", "line 1: the algorithm must be hmac-sha256, hmac-sha384 or hmac-sha512"),
         ("key a { algorithm hmac-sha256; secret \"!!\"; allow \".\"; };", "key a: the secret is not base64"),
         ("key a { algorithm hmac-sha256; secret \"c2hvcnQ=\"; allow \".\"; };", "key a needs a secret of at least 16 bytes"),
-        ("key a { algorithm hmac-sha256; secret \"MDEyMzQ1Njc4OWFiY2RlZg==\"; };", "key a has no `allow` or `transfer` line, so it could do nothing"),
         ("key a { secret \"MDEyMzQ1Njc4OWFiY2RlZg==\"; allow \".\"; };", "key a has no algorithm"),
         ("key a { algorithm hmac-sha256;", "the last key is not finished"),
         ("options { };", "line 1: expected `key`"),

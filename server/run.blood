@@ -5,6 +5,8 @@ namespace bloodns
 priv const TCP_WORKERS: u64 = 64
 /// Routers served at once. Each gives way within seconds.
 priv const ROUTER_WORKERS: u64 = 64
+/// Zones copied from other servers at once.
+priv const COPY_WORKERS: u64 = 4
 /// More readers than this only queue behind each other on the one UDP socket.
 priv const MAX_UDP_WORKERS: u64 = 4
 /// Updates over UDP that may wait their turn. Clients repeat those that find the queue full.
@@ -55,7 +57,7 @@ pub fn edit_zone(origin: Name, edit: ZoneEdit, dry_run: bool, reason: str) -> Ed
     fails { EditError }
 {
     let zone = origin.text()
-    let is_delete = edit is .Delete
+    let is_delete = edit is .Delete | .Expire
     let summary = Zones.edit(origin, edit, dry_run, reason) catch {
         e => {
             if e is .Storage { message } {
@@ -96,7 +98,7 @@ priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
 /// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
 pub fn run(addresses: Addresses)
     needs {
-        Zones, Telemetry, UpdateKeys, UpdateTurn, DynamicHosts, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
+        Zones, Telemetry, UpdateKeys, UpdateTurn, DynamicHosts, CopiedZones, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
         std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
     }
     fails { std.sys.IoError }
@@ -131,6 +133,7 @@ pub fn run(addresses: Addresses)
         let admin_task = fork { serve_admin(admin) }
         let dyndns_task = fork { serve_all_routers(dyndns, stop) }
         let notify_task = fork { notify_all(addresses.secondaries, stop) }
+        let copy_task = fork { keep_all_copies(stop) }
         let backup_task = fork { keep_backups(stop) }
         obey_signals(signals) catch {
             e => {
@@ -144,6 +147,7 @@ pub fn run(addresses: Addresses)
         backup_task.join_ok()
         dyndns_task.join_ok()
         notify_task.join_ok()
+        copy_task.join_ok()
     }
     std.Log.info("stopped")
 }
@@ -151,7 +155,7 @@ pub fn run(addresses: Addresses)
 /// Answers DNS on both sockets until `stop` is cancelled. Updates that came over UDP have a worker of
 /// their own, because each waits for the one before to be saved, and queries must not.
 priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     let updates: std.sync.Channel<WaitingUpdate> = std.sync.Channel.new(MAX_WAITING_UPDATES)
     defer std.sync.Channel.release(move updates)
@@ -167,7 +171,7 @@ priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
 
 /// Several readers of one socket keep up better than one.
 priv fn serve_all_udp(udp: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -177,7 +181,7 @@ priv fn serve_all_udp(udp: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, 
 }
 
 priv fn serve_all_tcp(tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -217,6 +221,16 @@ priv fn notify_all(secondaries: Vec<Secondary>, stop: std.tasks.CancelToken)
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for i in 0..secondaries.len() { workers.push(fork { keep_told(secondaries[i], stop) }) }
+        for worker in move workers { worker.join_ok() }
+    }
+}
+
+priv fn keep_all_copies(stop: std.tasks.CancelToken)
+    needs { CopiedZones, Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..COPY_WORKERS { workers.push(fork { keep_copies(stop) }) }
         for worker in move workers { worker.join_ok() }
     }
 }

@@ -1,0 +1,213 @@
+/// Copies zones from their primaries (RFC 5936), and listens to their notices (RFC 1996).
+namespace bloodns
+
+priv const COPY_CHECK_MS: i64 = 300
+priv const CONNECT_SECONDS: i64 = 5
+/// For the next message of a reply.
+priv const REPLY_SECONDS: i64 = 15
+/// For a whole zone.
+priv const COPY_SECONDS: i64 = 900
+/// As received. A primary that sends more has gone wrong, and would use up the memory.
+priv const MAX_COPY_BYTES: u64 = 256_000_000
+/// Of the records in memory, about. A name takes two bytes on the way and up to 255 here.
+priv const MAX_COPY_MEMORY: u64 = 400_000_000
+/// What a record takes besides its names and data.
+priv const RECORD_MEMORY: u64 = 100
+/// Record types that only a server which knows DNSSEC serves right: RRSIG, NSEC, DNSKEY and NSEC3.
+priv const SIGNED_TYPES: [u16; 4] = [46, 47, 48, 50]
+
+/// Looks at the primaries of zones that are due, until `stop` is cancelled. Several tasks may do this.
+pub fn keep_copies(stop: std.tasks.CancelToken)
+    needs { CopiedZones, Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    while !stop.is_cancelled() {
+        if CopiedZones.take_due() is .Some(zone) {
+            look_at(zone, stop)
+        } else {
+            std.tasks.sleep(std.time.millis(COPY_CHECK_MS)) ?? ()
+        }
+    }
+}
+
+/// Copies `zone` if its primary has a newer version, and drops the copy if the primary has been silent for longer
+/// than the zone allows.
+priv fn look_at(zone: CopiedZone, stop: std.tasks.CancelToken)
+    needs { CopiedZones, Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let name = zone.origin.text()
+    let from = zone.primary.text()
+    let error = try {
+        refresh(zone)?
+        ""
+    } catch { Fault { message } => message }
+    if stop.is_cancelled() { return }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let held = held_soa(zone.origin)
+    let age = (now_ms - zone.good_at_ms) / 1000
+    let regular = if held is .Some(soa) { if error.is_empty() { soa.refresh.to_i64() } else { soa.retry.to_i64() } } else { DEFAULT_RETRY_SECONDS }
+    // The copy is dropped at the end of a look, so there must be one when it expires.
+    let left = if held is .Some(soa) { soa.expire.to_i64() + 1 - if error.is_empty() { 0 } else { age } } else { regular }
+    if CopiedZones.finish(zone, error, std.num.min(regular, left)) && !error.is_empty() {
+        std.Log.warn("zone not copied; trying again", [.Str("zone", name), .Str("primary", from), .Str("error", error)])
+    }
+    if !error.is_empty() && held is .Some(soa) && age > soa.expire.to_i64() {
+        std.Log.error("zone dropped: there was no good look at its primary for too long", [.Str("zone", name), .Str("primary", from)])
+        let _ = edit_zone(zone.origin, .Expire { id: zone.id }, false, "expiry of the copy from $from") catch { e => report_copy_fault(name, e.text()) }
+    }
+}
+
+priv fn report_copy_fault(zone: str, error: str) -> EditSummary needs { std.Log } {
+    std.Log.error("cannot drop a copied zone", [.Str("zone", zone), .Str("error", error)])
+    EditSummary { added: 0, removed: 0, serial: 0, warnings: [], reverse: [] }
+}
+
+priv fn held_soa(origin: Name) -> Option<Soa> needs { Zones } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c => if c.zone(origin) is .Some(zone) { .Some(zone.soa.clone()) } else { .None } }
+}
+
+priv fn refresh(zone: CopiedZone)
+    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Fault }
+{
+    let key: Option<UpdateKey> = if zone.key is .Some(name) {
+        .Some(UpdateKeys.find(name) ?? fail Fault { message: "there is no key named $name" })
+    } else { .None }
+    let answers = ask_primary(zone, key, .Soa)?
+    let there = find_soa(answers, zone.origin) ?? fail Fault { message: "the primary sent no SOA record" }
+    if held_soa(zone.origin) is .Some(here) {
+        if here.serial == there.serial { return }
+        if !is_newer_serial(there.serial, here.serial) { fail Fault { message: "the primary has serial ${there.serial}, which is older than the ${here.serial} here" } }
+    }
+    let records = ask_primary(zone, key, .Axfr)?
+    // Servers behind one address may differ, so the look above says nothing about this one.
+    if held_soa(zone.origin) is .Some(here) && records[0].data is .Soa(sent) && !is_newer_serial(sent.serial, here.serial) {
+        fail Fault { message: "the primary sent a zone with serial ${sent.serial}, which is not newer than the ${here.serial} here" }
+    }
+    // The SOA record comes again at the end.
+    records.truncate(records.len() - 1)
+    for r in records {
+        let code = r.data.record_type().code()
+        for signed in SIGNED_TYPES { if code == signed { fail Fault { message: "the zone is signed with DNSSEC, which this server cannot serve" } } }
+    }
+    let count = records.len()
+    let summary = edit_zone(zone.origin, .Copy { records, id: zone.id }, false, "copy from ${zone.primary.text()}") catch { e => fail Fault { message: e.text() } }
+    std.Log.info("zone copied", [.Str("zone", zone.origin.text()), .Str("primary", zone.primary.text()), .Uint("serial", summary.serial.to_u64()), .Uint("records", count)])
+}
+
+priv fn find_soa(answers: Vec<Record>, origin: Name) -> Option<Soa> {
+    for r in answers { if r.owner == origin && r.data is .Soa(soa) { return .Some(soa.clone()) } }
+    .None
+}
+
+/// Asks the primary for the zone's SOA record, or for all of it: the records of the answer.
+priv fn ask_primary(zone: CopiedZone, key: Option<UpdateKey>, record_type: RecordType) -> Vec<Record>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Fault }
+{
+    try {
+        let random = std.sys.Random.bytes(2)?
+        let id = (random[0].to_u16() << 8) | random[1].to_u16()
+        let plain = write_question(id, zone.origin, record_type)
+        let request = if key is .Some(k) { sign_request(plain, k, unix_seconds())? } else { plain.clone() }
+        let check: Option<ReplyCheck> = if key is .Some(k) && signature_of(request) is .Some(t) { .Some(ReplyCheck.new(k, t)) } else { .None }
+        let socket = std.sys.Net.connect(zone.primary, .Some(std.os.Timespec { sec: CONNECT_SECONDS, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move socket)
+        send_framed(socket, std.bytes.Bytes.from_vec(request.clone()))?
+        with_timeout(std.time.seconds(COPY_SECONDS)) { read_answer(socket, id, zone.origin, record_type, check)? }
+    } catch {
+        Fault { message } => fail Fault { message },
+        Hangup.Closed | Hangup.Ignored => fail Fault { message: "the primary hung up" },
+        std.tasks.Timeout { .. } => fail Fault { message: "the primary takes too long" },
+        std.sys.IoError { kind, .. } => fail Fault { message: "the primary cannot be reached: $kind" },
+        std.os.Errno { .. } => fail Fault { message: "the system gives no random bytes" },
+        NameError.EmptyLabel | NameError.LabelTooLong | NameError.NameTooLong | NameError.BadEscape | NameError.Truncated => fail Fault { message: "the primary sent a damaged reply" },
+    }
+}
+
+priv fn signature_of(packet: [u8]) -> Option<Tsig> {
+    let query: Option<Query> = try read_query(packet)
+    if query is .Some(q) { q.tsig.clone() } else { .None }
+}
+
+/// Reads messages until the answer is whole: for a zone, until its SOA record comes a second time.
+priv fn read_answer(socket: std.os.Fd, id: u16, origin: Name, record_type: RecordType, check: Option<ReplyCheck>) -> Vec<Record>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { Fault, Hangup, NameError, std.sys.IoError, std.tasks.Timeout }
+{
+    let checker = check.clone()
+    let records: Vec<Record> = []
+    let total: u64 = 0
+    let memory: u64 = 0
+    loop {
+        let message = read_in_time(socket)?
+        total += message.len()
+        if total > MAX_COPY_BYTES { fail Fault { message: "the zone is too big" } }
+        let reply = read_reply(message)?
+        if reply.id != id { fail Fault { message: "the primary sent a reply to something else" } }
+        if checker is .Some(so_far) {
+            let next = so_far.clone()
+            next.accept(message, reply.tsig, unix_seconds())?
+            checker = .Some(next)
+        }
+        if reply.code != 0 { fail Fault { message: "the primary refuses, with ${code_name(reply.code)}" } }
+        for r in reply.answers {
+            memory += RECORD_MEMORY + r.owner.as_wire().len() + r.data.held_bytes()
+            records.push(r.clone())
+        }
+        if memory > MAX_COPY_MEMORY { fail Fault { message: "the zone is too big" } }
+        if record_type is .Soa {
+            if !reply.authoritative { fail Fault { message: "the primary does not hold the zone itself" } }
+            return records
+        }
+        if records.is_empty() || !(records[0].data is .Soa(_)) || records[0].owner != origin { fail Fault { message: "the primary sent something other than the zone" } }
+        let last = records.len() - 1
+        if last == 0 || !(records[last].data is .Soa(_)) { continue }
+        if records[last] != records[0] { fail Fault { message: "the zone changed while it was sent" } }
+        if checker is .Some(c) && !c.is_complete() { fail Fault { message: "the end of the reply is not signed" } }
+        return records
+    }
+}
+
+priv fn code_name(code: u16) -> str {
+    for c in RESPONSE_CODES { if c.code() == code { return c.text() } }
+    "code $code"
+}
+
+priv fn read_in_time(socket: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.tasks.Tasks } fails { Hangup, std.sys.IoError, std.tasks.Timeout } {
+    with_timeout(std.time.seconds(REPLY_SECONDS)) { read_framed(socket)? }
+}
+
+/// Answers a notice that a zone has changed. Only the zone's primary is believed: by its signature if the zone has a
+/// key, and else by its address.
+pub fn answer_notify(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> (Vec<u8>, ResponseCode, str)
+    needs { CopiedZones, UpdateKeys, std.Log, std.sys.Clock }
+{
+    let query = read_notify(packet) catch {
+        Rejected.Ignore => return ([], .FormatError, ""),
+        Rejected.Refuse { header, code } => return (write_refusal(header, code), code, ""),
+    }
+    let origin = query.question.name
+    let zone = origin.text()
+    let now = unix_seconds()
+    let key: Option<UpdateKey> = if query.tsig is .Some(t) { UpdateKeys.find(t.key) } else { .None }
+    let fault: Option<TsigFault> = if query.tsig is .Some(t) { (try t.verify(packet, key, now)).err() } else { .None }
+    let code: ResponseCode = if fault is .Some(_) { .NotAuthoritative } else if CopiedZones.find(origin) is .Some(copy) {
+        let is_primary = match copy.key {
+            .Some(name) => if query.tsig is .Some(t) { t.key == name } else { false },
+            .None => if client is .Some(c) { plain_address(c.ip()) == plain_address(copy.primary.ip()) } else { false },
+        }
+        if is_primary { .NoError } else { .Refused }
+    } else { .NotAuthoritative }
+    if code is .NoError {
+        if CopiedZones.notice(origin) { std.Log.info("the primary says that a zone has changed", [.Str("zone", zone)]) }
+    }
+    let reply: std.bytes.Bytes = std.bytes.Bytes.from_vec(write_reply(query, Answer { code, authoritative: code is .NoError }, transport).bytes.clone())
+    if query.tsig is .Some(t) {
+        // Names this long leave no room for a signature.
+        if reply.len() + t.reply_bytes() > MAX_UDP_BYTES { return (write_refusal(query.header, .FormatError), .FormatError, zone) }
+        let _ = sign_reply(mut reply, t, key, fault, now)
+    }
+    (reply.into_vec(), code, zone)
+}

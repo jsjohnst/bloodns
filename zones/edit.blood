@@ -11,6 +11,10 @@ pub enum ZoneEdit {
     Update(UpdateRequest),
     /// Drops the zone.
     Delete,
+    /// The whole zone, as the server it is copied from has it. Only for the copied zone with this id, as is `Expire`.
+    Copy { records: Vec<Record>, id: i64 },
+    /// Drops the copy, because the server it came from has been silent for too long.
+    Expire { id: i64 },
     /// Takes back an earlier change.
     Undo(ChangeRecords),
 }
@@ -27,11 +31,14 @@ pub enum EditError {
     /// A dynamic update asked for something that does not hold.
     Unmet(ResponseCode),
     Storage { message: str },
+    /// The zone is a copy, and changes only where it comes from.
+    Copied,
 }
 
 pub fn EditError.text(e: EditError) -> str {
     match e {
         .ReadOnly => "the zones are only read",
+        .Copied => "the zone is copied from another server; change it there",
         .NoZone => "there is no such zone",
         .Missing { record } => "this record is no longer there: $record",
         .Unmet(code) => code.text(),
@@ -54,7 +61,7 @@ pub struct EditSummary {
 /// Works out the zone that `edit` leaves, or `None` if it drops the zone. `old` is the zone now.
 pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option<Zone> fails { EditError } {
     let next: Zone = match edit {
-        .Delete => {
+        .Delete | .Expire { .. } => {
             if old is .None { fail .NoZone }
             return .None
         },
@@ -81,6 +88,8 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
                 build(origin, move all)?
             },
         },
+        // Under the serial it came with: the next look at the primary compares that.
+        .Copy { records, .. } => return .Some(build(origin, records.clone())?),
         .Change { remove, add } => {
             let .Some(zone) = old else { fail .NoZone }
             let next = zone.clone()

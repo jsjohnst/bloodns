@@ -74,12 +74,6 @@ priv fn answer_router(client: std.os.Fd) needs { Zones, Telemetry, DynamicHosts,
     std.sys.Net.shutdown_write(client)?
 }
 
-/// The address of the client, if it connected over IPv4. The library does not give others.
-priv fn peer_of(client: std.os.Fd) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
-    let bits: Option<u32> = try std.os.peer_addr(client)
-    if bits is .Some(b) { .Some(.V4(std.sys.Ipv4Addr.from_bits(b))) } else { .None }
-}
-
 priv fn HostReply.http_text(r: HostReply) -> str {
     let reason = match r.status {
         200 => "OK",
@@ -200,15 +194,6 @@ priv fn HostRequest.find_addresses(r: HostRequest, peer: Option<std.sys.IpAddr>)
         if !is_host_address(ip) { fail Fault { message: "${ip.text()} is not the address of a host" } }
     }
     found
-}
-
-/// An IPv4 address that was written as an IPv6 one, as IPv4.
-priv fn plain_address(ip: std.sys.IpAddr) -> std.sys.IpAddr {
-    if ip is .V6(a) {
-        let b = a.octets()
-        if b[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]) { return .V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]])) }
-    }
-    ip
 }
 
 /// Whether other hosts could reach something there. Private networks count, for use at home.

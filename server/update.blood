@@ -179,7 +179,7 @@ priv fn update_as(message: UpdateMessage, key: UpdateKey, client: str) -> Respon
             std.Log.warn("update refused: it would break the zone", [.Str("zone", zone), .Str("key", signer), .Str("error", why)])
             return .Refused
         },
-        EditError.ReadOnly | EditError.Missing { .. } => return .Refused,
+        EditError.ReadOnly | EditError.Copied | EditError.Missing { .. } => return .Refused,
     }
     .NoError
 }
