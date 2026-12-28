@@ -28,7 +28,7 @@ priv struct RecordSet {
 }
 
 /// The record sets at one name. A name that only has names below it holds none.
-priv struct Node {
+pub struct Node {
     sets: Vec<RecordSet>,
 }
 
@@ -39,9 +39,11 @@ pub struct Zone {
     /// How long resolvers may remember that something does not exist (RFC 2308).
     priv negative_ttl: u32,
     priv nodes: Map<Name, Node>,
+    /// Set while the server signs the zone. An edit makes a zone without it.
+    pub signing: Option<ZoneSigning> = .None,
 }
 
-priv fn Node.set(n: Node, record_type: RecordType) -> Option<view RecordSet> from { n } {
+pub fn Node.set(n: Node, record_type: RecordType) -> Option<view RecordSet> from { n } {
     let i = n.sets.find_index({ set => set.record_type == record_type }) ?? return .None
     n.sets.get_view(i)
 }
@@ -296,9 +298,9 @@ pub fn Zone.answer(z: Zone, name: Name, record_type: RecordType) -> Answer {
         }
         let .Some(node) = z.node_for(owner) else {
             sections.authority.push(z.negative_soa())
-            return Answer { code: .NameError, authoritative: true, sections }
+            return Answer { code: .NameError, authoritative: true, sections, missing: .Some(owner) }
         }
-        if record_type is .Any && !node.sets.is_empty() {
+        if (record_type is .Any || record_type is .Rrsig && z.signing is .Some(_)) && !node.sets.is_empty() {
             // RFC 8482: a small fixed answer, so `ANY` cannot be used to amplify traffic.
             let bytes = std.slice.to_vec(b"\x07RFC8482\x00")
             sections.answers.push(Record { owner, ttl: ANY_TTL, data: .Raw { record_type: .Hinfo, bytes } })
@@ -314,7 +316,7 @@ pub fn Zone.answer(z: Zone, name: Name, record_type: RecordType) -> Answer {
         }
         let .Some(alias) = node.set(.Cname) else {
             sections.authority.push(z.negative_soa())
-            return Answer { code: .NoError, authoritative: true, sections }
+            return Answer { code: .NoError, authoritative: true, sections, missing: .Some(owner) }
         }
         push_set(mut sections.answers, owner, alias)
         let .Cname(target) = alias.data[0] else { break }

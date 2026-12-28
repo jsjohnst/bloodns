@@ -8,13 +8,14 @@ A small authoritative DNS server written in the [Blood](https://blood-lang.org) 
 - Reloads its zones on `SIGHUP` without dropping queries. A broken file keeps its last good version in service.
 - Has a web page for zone status, recent queries and test lookups, and for editing and importing records, with JSON and Prometheus endpoints.
 - Runs in an [Apple container](https://github.com/apple/container) or directly on your machine.
+- Signs zones with [DNSSEC](#dnssec), and renews the signatures by itself.
 
-It does not resolve other people's names (no recursion), and does not sign zones with DNSSEC.
+It does not resolve other people's names (no recursion).
 
 > [!WARNING]
 > This is a basic server, and Blood itself is [early pre-alpha](https://github.com/anomalyco/blood#readme) and says not to use it in production. Use this to learn and experiment, and read [Limits](#limits) before exposing it to a network.
 
-**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Backups](#backups) · [Dynamic DNS](#dynamic-dns) · [Secondaries](#secondaries) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
+**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Backups](#backups) · [Dynamic DNS](#dynamic-dns) · [Secondaries](#secondaries) · [DNSSEC](#dnssec) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
 
 ## Quick start
 
@@ -95,6 +96,7 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--hash-password` | | read a password from standard input, print its line for that file and exit |
 | `--new-token NAME` | | print a new API token and its line for that file, and exit |
 | `--resolver ADDR` | from `/etc/resolv.conf` | ask this resolver about the targets of [ALIAS records](#alias-records) |
+| `--restore-keys FILE` | | read the admin password from standard input, put the [DNSSEC](#dnssec) keys in this file from a backup into `--db`, and exit |
 | `--check` | | check the zone files, report problems and exit (status 1 if any is broken) |
 | `--verbose` | | also log dropped TCP clients and replies that could not be sent |
 
@@ -192,6 +194,8 @@ If nothing changed since the last backup, no new one is made, so old states are 
 ```
 
 A backup holds the zones, and not their history, the login file, the update keys or the router hosts. Keep the directory on another disk, or copy it elsewhere. A zone that does not load cannot be backed up: the admin page says so, and the newest backup that has it is kept for as long as that lasts. A backup that fails is logged, shown on the admin page and counted in `bloodns_backups_total`, and tried again after five minutes.
+
+The keys of [signed zones](#dnssec) are in the backup too, encrypted for the admin password.
 
 ## Dynamic DNS
 
@@ -302,6 +306,38 @@ key "ns2" {
 - If no look at the primary has gone well for longer than the expire time of the SOA record, the copy is dropped, and comes back after the next good one.
 - **Stop** ends the copying and leaves the zone as one that you can edit, for example when the primary is gone for good.
 - Zones signed with DNSSEC are refused, because this server could not serve them correctly.
+
+## DNSSEC
+
+With DNSSEC, resolvers can check that answers come from you and were not changed on the way. It needs `--db`.
+
+1. On the admin page, under **Signed zones**, choose **Sign a zone**. The server makes a key, and from then on signs what it sends to anyone who asks for signatures. For everyone else nothing changes.
+2. If the zone has [secondaries](#secondaries), wait until all of them have the signed version.
+3. Give the DS record that the page shows to the registrar of your domain. Some ask for the DNSKEY record instead. For a zone below another one of yours, add the DS record to that one, beside the NS records for it that must be there.
+4. Check the result at [dnsviz.net](https://dnsviz.net).
+
+**To stop, go the other way round.** First have the registrar remove the DS record, wait a day or two until resolvers have forgotten it, and only then choose **Stop**. While the registrar still has a DS record that does not match, much of the internet cannot reach the domain at all. For the same reason the key of a deleted zone is kept, and signs the zone again if it comes back.
+
+Signatures hold for up to three weeks. The server makes new ones every week and raises the serial, so secondaries fetch them. They then have at least two weeks left, so keep the zone's expire time at 1209600 (two weeks) or less. A wrong clock makes signatures invalid.
+
+The keys are in the database. A [backup](#backups) has them in `dnssec-keys.sealed`, encrypted for the password of the [admin login](#login):
+
+- The server knows the password only at the moment you sign in, so backups leave the keys out until you have signed in once with `--admin-login` on. The log and the admin page say when they do.
+- After you change the password, sign in once. Until then, backups are still sealed for the old one.
+- Whoever has a backup can try passwords on it, so choose one that cannot be guessed. Without the password nobody can get the keys back.
+
+To put the keys back, stop the server and run this. Then start it with the zones of the same backup. The serial jumps to the current time, so that secondaries take the zone. If your serials are dates (`2026122701`), they may still be behind: raise the serial above the one that the secondaries have.
+
+```sh
+./build/bloodns --db bloodns.db --restore-keys backups/2026-12-28T030000Z/dnssec-keys.sealed   # type the password, Enter, Ctrl-D
+```
+
+Good to know:
+
+- Each zone has one key: ECDSA P-256 with SHA-256 (algorithm 13), flags 257, and a SHA-256 DS record. To replace it, stop signing and start again, with the wait in between.
+- Names that do not exist are denied with `NSEC` records, so anyone can list all names of a signed zone. Do not put secrets in names.
+- A zone file that is already signed, with its own `RRSIG` or `DNSKEY` records, cannot be signed here.
+- BIND and Knot can be secondaries of a signed zone. Another bloodns cannot, since it refuses copies of signed zones.
 
 ## Signals
 

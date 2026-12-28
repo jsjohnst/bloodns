@@ -250,6 +250,22 @@ summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
       <tbody id="copies"></tbody>
     </table></div>
   </section>
+  <section id="signed-section" hidden>
+    <div class="row"><h2>Signed zones</h2><span class="grow"></span><button id="sign-open">Sign a zone</button></div>
+    <div class="editor" id="sign-editor" hidden>
+      <form id="sign">
+        <label class="data">Zone<select name="name"></select></label>
+        <button class="main">Sign</button>
+        <button type="button" id="sign-cancel">Cancel</button>
+      </form>
+      <p>Signing changes nothing for resolvers until you give the DS record to the registrar of the domain.</p>
+      <p class="message bad" id="sign-message" role="alert"></p>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Zone</th><th>Signed since</th><th>DS record</th><th>DNSKEY record</th><th></th></tr></thead>
+      <tbody id="signed"></tbody>
+    </table></div>
+  </section>
   <section id="backups-section" hidden>
     <div class="row"><h2>Backups</h2><span class="grow"></span><button id="backup-now">Back up now</button></div>
     <dl class="facts setup" id="backups"></dl>
@@ -387,7 +403,7 @@ function showStatus(s) {
   $("backups-section").hidden = !b.dir;
   facts($("backups"), [
     ["Directory", b.dir], ["Every", duration(b.every_seconds * 1000)], ["Copies", `${b.copies.length}, at most ${b.keep}`], ["Latest", b.copies[0] || "none yet"],
-    ["Last checked", b.checked_at_ms ? new Date(b.checked_at_ms).toLocaleString() : "not since the start"], ...(b.error ? [["Latest try failed", b.error, "bad"]] : []), ...(b.missing.length ? [["Lacks, did not load", b.missing.join(", "), "bad"]] : []),
+    ["Last checked", b.checked_at_ms ? new Date(b.checked_at_ms).toLocaleString() : "not since the start"], ...(b.error ? [["Latest try failed", b.error, "bad"]] : []), ...(b.missing.length ? [["Lacks, did not load", b.missing.join(", "), "bad"]] : []), ...(b.lacks_keys ? [["DNSSEC keys", "not in the backup until you sign in with the password again", "bad"]] : []),
   ]);
   fill($("zones"), s.zones.map(z => {
     let name = "not loaded";
@@ -409,7 +425,7 @@ function showStatus(s) {
   }), 6, s.editable ? "The database holds no zones yet: import one" : "No .zone files in the zone directory");
   editable = s.editable;
   dyndnsAddress = s.dyndns_address;
-  $("import-open").hidden = $("zone-changes").hidden = $("copies-section").hidden = $("changes-section").hidden = $("keys-section").hidden = $("hosts-section").hidden = !editable;
+  $("import-open").hidden = $("zone-changes").hidden = $("copies-section").hidden = $("signed-section").hidden = $("changes-section").hidden = $("keys-section").hidden = $("hosts-section").hidden = !editable;
   showEditing();
   // Look for new changes when a zone came, went or moved on.
   const key = s.zones.map(z => z.origin + z.serial).join(" ") + "!";
@@ -664,6 +680,46 @@ $("copy").onsubmit = async event => {
   } catch (e) { $("copy-message").textContent = e.message; }
   loadCopies().catch(() => {});
 };
+let signed = [], signedShown = "";
+async function loadSigned() {
+  const found = await get("/api/signed-zones");
+  if ($("content").hidden) return;
+  const latest = JSON.stringify(found);
+  if (latest === signedShown) return;
+  signedShown = latest;
+  signed = found;
+  fill($("signed"), signed.map(z => {
+    const tr = row(cell(z.zone), cell(new Date(z.created_at_ms).toLocaleString()), cell(z.error || z.ds, z.error ? "bad" : "data"), cell(z.dnskey, "data"), cell("", "actions"));
+    tr.lastChild.append(action("Stop", "Stop signing " + z.zone, () => stopSigning(z)));
+    return tr;
+  }), 5, "No zone is signed");
+}
+async function stopSigning(z) {
+  if (!confirm(`Stop signing ${z.zone}? Its key is lost. If the registrar still has the DS record, the domain stops working for many people: remove it there first, and wait a day or two.`)) return;
+  try { await post("/api/stop-signing", { name: z.zone }); notify(`${z.zone} is no longer signed`, "good"); }
+  catch (e) { notify("Not done: " + e.message, "bad"); }
+  loadSigned().catch(() => {});
+}
+$("sign-open").onclick = async () => {
+  $("sign-message").textContent = "";
+  $("sign-editor").hidden = false;
+  $("sign").elements.name.focus();
+  try {
+    const taken = new Set([...signed.map(z => z.zone), ...copies.map(c => c.name)]);
+    $("sign").elements.name.replaceChildren(...(await get("/api/status")).zones.filter(z => z.origin && !taken.has(z.origin)).map(z => new Option(z.origin)));
+  } catch (e) { $("sign-message").textContent = e.message; }
+};
+$("sign-cancel").onclick = () => { $("sign-editor").hidden = true; };
+$("sign").onsubmit = async event => {
+  event.preventDefault();
+  const name = $("sign").elements.name.value;
+  try {
+    await post("/api/sign-zone", { name });
+    notify(`${name} is signed; now give its DS record to the registrar`, "good");
+    $("sign-editor").hidden = true;
+  } catch (e) { $("sign-message").textContent = e.message; }
+  loadSigned().catch(() => {});
+};
 async function loadChanges(older) {
   const zone = changes.zone, last = changes.list[changes.list.length - 1];
   const query = new URLSearchParams();
@@ -862,7 +918,7 @@ async function refresh() {
     if (latest) { queries = latest; showQueries(); }
     if (Date.now() - trafficAt > 10000) await refreshTraffic();
     await loadAliases();
-    if (editable) { await loadKeys(); await loadHosts(); await loadCopies(); }
+    if (editable) { await loadKeys(); await loadHosts(); await loadCopies(); await loadSigned(); }
     $("link").textContent = "Live";
     $("link").className = "good";
   } catch {

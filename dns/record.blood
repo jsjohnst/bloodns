@@ -18,6 +18,9 @@ pub enum RecordType {
     Dname,
     Ds,
     Sshfp,
+    Rrsig,
+    Nsec,
+    Dnskey,
     Tlsa,
     Svcb,
     Https,
@@ -38,7 +41,7 @@ priv struct TypeRow {
 }
 
 /// Every named type once: its number and its mnemonic.
-priv const TYPES: [TypeRow; 23] = [
+priv const TYPES: [TypeRow; 26] = [
     TypeRow { record_type: .A, code: 1, name: "A" },
     TypeRow { record_type: .Ns, code: 2, name: "NS" },
     TypeRow { record_type: .Cname, code: 5, name: "CNAME" },
@@ -54,6 +57,9 @@ priv const TYPES: [TypeRow; 23] = [
     TypeRow { record_type: .Opt, code: 41, name: "OPT" },
     TypeRow { record_type: .Ds, code: 43, name: "DS" },
     TypeRow { record_type: .Sshfp, code: 44, name: "SSHFP" },
+    TypeRow { record_type: .Rrsig, code: 46, name: "RRSIG" },
+    TypeRow { record_type: .Nsec, code: 47, name: "NSEC" },
+    TypeRow { record_type: .Dnskey, code: 48, name: "DNSKEY" },
     TypeRow { record_type: .Tlsa, code: 52, name: "TLSA" },
     TypeRow { record_type: .Svcb, code: 64, name: "SVCB" },
     TypeRow { record_type: .Https, code: 65, name: "HTTPS" },

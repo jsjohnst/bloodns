@@ -246,6 +246,7 @@ pub fn fill_alias(catalog: Catalog, answer: Answer, alias: AliasUse, record_type
         let soa = zone.negative_soa()
         soa.ttl = std.num.min(soa.ttl, std.num.min(alias.ttl, r.ttl))
         out.sections.authority.push(move soa)
+        out.missing = .Some(alias.owner.clone())
     }
     out
 }

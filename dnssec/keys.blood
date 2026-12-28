@@ -1,0 +1,121 @@
+/// The keys that sign zones, with ECDSA on the curve P-256 (RFC 6605).
+namespace bloodns
+
+/// ECDSAP256SHA256.
+priv const KEY_ALGORITHM: u8 = 13
+/// Signatures hold for a whole number of these, so all servers of a zone give out the same ones.
+pub const PERIOD_SECONDS: i64 = 604_800
+
+/// The week of a key that came from a backup and has not signed since.
+pub const RESTORED_PERIOD: i64 = -1
+
+/// One key that signs both the zone and the key set itself.
+pub struct SigningKey {
+    priv secret: [u8; 32],
+    /// The curve point, X and then Y.
+    pub public: Vec<u8>,
+}
+
+/// A key and the week it last made new signatures for.
+pub struct KeyInUse {
+    pub key: SigningKey,
+    /// In [[PERIOD_SECONDS]] since 1970.
+    pub period: i64,
+}
+
+/// The key with this secret, or none if it is no secret of a key.
+pub fn SigningKey.from_secret(secret: [u8]) -> Option<SigningKey> {
+    if secret.len() != 32 { return .None }
+    let scalar = to_array32(secret)
+    if !tls.p256_scalar_valid(scalar) { return .None }
+    let point: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65)
+    tls.p256_public(scalar, mut point)
+    .Some(SigningKey { secret: scalar, public: point.into_vec().slice(1, 65) })
+}
+
+/// A new random key.
+pub fn new_signing_key() -> SigningKey needs { std.sys.Random } fails { std.os.Errno } {
+    // Fewer than one draw in four thousand million is no key.
+    loop { if SigningKey.from_secret(std.sys.Random.bytes(32)?) is .Some(key) { return key } }
+}
+
+/// The secret as text, to be stored.
+pub fn SigningKey.secret_text(k: SigningKey) -> str { std.enc.base64_str(k.secret, .Standard) }
+
+pub fn SigningKey.parse(text: str) -> Option<SigningKey> { SigningKey.from_secret(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? return .None) }
+
+pub fn SigningKey.is_same(a: SigningKey, b: SigningKey) -> bool { a.public == b.public }
+
+/// The data of the `DNSKEY` record: a key signing key for zones, protocol 3.
+pub fn SigningKey.dnskey(k: SigningKey) -> Vec<u8> {
+    let out: Vec<u8> = [1, 1, 3, KEY_ALGORITHM]
+    for b in k.public { out.push(b) }
+    out
+}
+
+/// A short number to find the key by (RFC 4034 appendix B).
+pub fn SigningKey.tag(k: SigningKey) -> u16 {
+    let sum: u32 = 0
+    let data = k.dnskey()
+    for i in 0..data.len() { sum += if i % 2 == 0 { data[i].to_u32() << 8 } else { data[i].to_u32() } }
+    ((sum + (sum >> 16)) & 0xffff).to_u16()
+}
+
+/// The `DS` record that the parent zone needs, as text.
+pub fn SigningKey.ds_text(k: SigningKey, origin: Name) -> str {
+    let data = origin.as_wire().to_vec()
+    for b in k.dnskey() { data.push(b) }
+    "${k.tag()} $KEY_ALGORITHM 2 ${std.text.ascii_upper_str(std.enc.hex_str(std.crypto.sha256(data)))}"
+}
+
+/// Signs a SHA-256 digest: `r` and `s`, 32 bytes each. The same digest always gets the same signature.
+pub fn SigningKey.sign(k: SigningKey, digest: [u8]) -> Vec<u8> {
+    let der = tls.ecdsa_p256_sign(k.secret, digest)
+    let out: Vec<u8> = []
+    // SEQUENCE { INTEGER r, INTEGER s }, all short enough for one length byte.
+    let at: u64 = 2
+    for _ in 0..2 {
+        let end = at + 2 + der[at + 1].to_u64()
+        at += 2
+        while end - at > 32 { at += 1 }
+        for _ in end - at..32 { out.push(0) }
+        while at < end {
+            out.push(der[at])
+            at += 1
+        }
+    }
+    out
+}
+
+pub fn to_array32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+/// The week it is now, by the system's clock.
+pub fn current_period() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 / PERIOD_SECONDS }
+
+/// Makes signatures, and remembers them: there are only so many in a zone, whatever is asked.
+pub shareable service Signatures {
+    fn sign(key: SigningKey, digest: [u8; 32]) -> Vec<u8>
+}
+
+priv const MAX_SIGNATURES: u64 = 200_000
+
+pub layer Signatures.Cached: Signatures {
+    let known: Mutex<Map<Vec<u8>, Vec<u8>>> = Mutex.new(Map.new())
+
+    fn sign(key: SigningKey, digest: [u8; 32]) -> Vec<u8> {
+        let place = digest.to_vec()
+        for b in key.public { place.push(b) }
+        if known.with({ all => all.get_cloned(place) }) is .Some(signature) { return signature }
+        let signature = key.sign(digest)
+        known.with { mut all =>
+            // Weekly, the old ones are of no more use.
+            if all.len() >= MAX_SIGNATURES { all = Map.new() }
+            let _ = all.insert(place.clone(), signature.clone())
+        }
+        signature
+    }
+}

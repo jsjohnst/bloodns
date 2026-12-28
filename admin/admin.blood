@@ -172,6 +172,12 @@ pub struct CopyRequest {
     pub key: str,
 }
 
+/// Names a zone to sign, or to stop signing.
+@derive(std.Json)
+pub struct SignZoneRequest {
+    pub name: str,
+}
+
 @derive(std.Json, Eq, Show)
 pub struct CopyNameRequest {
     pub name: str,
@@ -322,6 +328,20 @@ pub service Admin {
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn remove_copied_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: CopyNameRequest) -> http.Response fails { http.Answered }
 
+    /// The zones that this server signs, with what their parents need to know.
+    @http.get(path: "/api/signed-zones")
+    fn signed_zones() -> Vec<SignedZoneView> fails { http.Answered }
+
+    /// Signs a zone with a new key.
+    @http.post(path: "/api/sign-zone")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn sign_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: SignZoneRequest) -> http.Response fails { http.Answered }
+
+    /// Stops signing a zone, and forgets its key.
+    @http.post(path: "/api/stop-signing")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn stop_signing(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: SignZoneRequest) -> http.Response fails { http.Answered }
+
     /// Backs the zones up now: the name of the backup.
     @http.post(path: "/api/backup")
     @http.headers(_requested_by: "X-Requested-By")
@@ -341,7 +361,7 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, Aliases, AdminAccess, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, ZoneKeys, Aliases, AdminAccess, std.Log, std.sys.Clock } {
     fn page() -> http.Response {
         http.Response.text(200, PAGE.clone())
             .with_content_type("text/html; charset=utf-8")
@@ -371,6 +391,12 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             SignInError.Unavailable => fail problem(500, "unavailable", "cannot start a session now", []),
         }
         std.Log.info("signed in to the admin interface")
+        // Without a login file any password is right, so none may be used.
+        if AdminAccess.is_required() {
+            ZoneKeys.seal_for(request.password) catch {
+                StoreError { message } => std.Log.error("cannot set the password that backups seal the DNSSEC keys for", [.Str("error", message)]),
+            }
+        }
         http.Response.no_content().with_header("Set-Cookie", session_cookie(secret))
     }
 
@@ -556,6 +582,35 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             StoreError { message } => fail problem(500, "storage", message, []),
         }
         log_copy_change("zone no longer copied", origin, caller_name(authorization, cookie))
+        http.Response.no_content()
+    }
+
+    fn signed_zones() -> Vec<SignedZoneView> fails { http.Answered } {
+        ZoneKeys.list() catch { StoreError { message } => fail problem(500, "storage", message, []) }
+    }
+
+    fn sign_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: SignZoneRequest) -> http.Response fails { http.Answered } {
+        let origin = read_origin(request.name)?
+        let key = ZoneKeys.create() catch { Fault { message } => fail problem(422, "bad_signing", message, []) }
+        let _ = change_zone(origin, .Sign(key), false, "${caller_name(authorization, cookie)}, signing with DNSSEC")?
+        http.Response.no_content()
+    }
+
+    fn stop_signing(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: SignZoneRequest) -> http.Response fails { http.Answered } {
+        let origin = read_origin(request.name)?
+        let catalog = Zones.current()
+        let is_here = catalog.with { c => c.zone(origin) is .Some(_) }
+        Shared.release(move catalog)
+        if is_here {
+            let _ = change_zone(origin, .StopSigning, false, "${caller_name(authorization, cookie)}, no longer signing with DNSSEC")?
+            return http.Response.no_content()
+        }
+        try { ZoneKeys.forget(origin)? } catch {
+            Fault { message } => fail problem(422, "bad_signing", message, []),
+            StoreError { message } => fail problem(500, "storage", message, []),
+        }
+        // A zone that did not load because of its key does now.
+        let _ = reload_zones(caller_name(authorization, cookie)) catch { StoreError { message } => fail problem(500, "storage", message, []) }
         http.Response.no_content()
     }
 
