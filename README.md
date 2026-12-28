@@ -81,6 +81,7 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--db FILE` | | keep the zones in this SQLite database instead; see [Database](#database) |
 | `--seed` | | at startup, copy in zone files for zones the database lacks |
 | `--overwrite` | | at startup, copy in every zone file, replacing zones the database has |
+| `--no-reverse` | | leave [reverse records](#reverse-records) alone when addresses change |
 | `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns) signed with these keys; needs `--db` |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
 | `--rate-limit N` | `20` | send each client network at most this many of the same UDP reply a second, `0` for no limit; see [Limits](#limits) |
@@ -129,7 +130,7 @@ Zone files are read only at startup, and only if you ask:
 
 A broken zone file is logged and skipped. `--seed` is safe to leave on, but it brings back a zone that you deleted if its file is still there. Use `--overwrite` for one start, not permanently. A zone it replaces gets a serial newer than the one in the database.
 
-Each change moves the zone's serial forward, unless you set a newer one yourself. The [history](#history) keeps what every change did, so that you can undo it. To back up, export zones from the admin page, or stop the server and copy the database.
+Each change moves the zone's serial forward, unless you set a newer one yourself. The [history](#history) keeps what every change did, so that you can undo it. If this server also holds the reverse zone of an address, such as `2.0.192.in-addr.arpa`, [reverse records](#reverse-records) follow by themselves. To back up, export zones from the admin page, or stop the server and copy the database.
 
 In a container, keep the database on a volume. A new volume belongs to root, so give it to the server's user once:
 
@@ -145,6 +146,18 @@ container run -d --name bloodns \
   bloodns --db /var/lib/bloodns/bloodns.db --seed --zones /etc/bloodns/zones \
     --listen 0.0.0.0:5300 --admin 0.0.0.0:8053
 ```
+
+### Reverse records
+
+When an A or AAAA record comes or goes, whether through the admin interface, an import, a dynamic update or an undo, the PTR record for its address changes with it, if the database holds the reverse zone.
+
+- An address without a PTR record gets one that names the new host.
+- An address that has one keeps it while the host it names has that address. After that another host with the same address takes its place, or the record goes.
+- PTR records that name any other host are left alone, and so are delegated names and wildcards.
+
+A dry run shows these changes too, and each is in the history of the reverse zone. Undoing a change also takes back what it did to reverse zones, as long as nobody has changed those records since. A reverse zone that does not load is left alone. Copying in zone files at startup changes nothing else. `--no-reverse` turns this off.
+
+A dynamic update key can cause PTR changes this way, but only for addresses that its own hosts gain or lose.
 
 ## Dynamic DNS
 

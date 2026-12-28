@@ -73,7 +73,7 @@ test "records are edited, checked and imported through the API" {
         prepare_store()?
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
-        provide { Zones.Database, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+        provide { Zones.Database(true), Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
             let api = Admin.Http.Client { base: "http://localhost" }
             assert api.status()?.editable
             let edit = RecordsEdit {

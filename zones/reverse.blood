@@ -1,0 +1,117 @@
+/// Keeps reverse zones in step: when an address record comes or goes, so does the PTR record for the
+/// address, if this server holds the zone it belongs in.
+///
+/// An address keeps the PTR record it has for as long as that names a host with the address. PTR records
+/// that name other hosts are someone else's work, and stay.
+namespace bloodns
+
+/// What a change to one zone did to a reverse zone.
+@derive(std.Json, Eq, Show)
+pub struct ReverseSummary {
+    pub zone: str,
+    pub added: u64,
+    pub removed: u64,
+    pub serial: u32,
+}
+
+/// The name that holds the PTR records of the address in `data`, if there is one.
+pub fn pointer_name(data: RecordData) -> Option<Name> {
+    let text = ""
+    match data {
+        .A(ip) => {
+            let octets = ip.octets()
+            text = "${octets[3]}.${octets[2]}.${octets[1]}.${octets[0]}.in-addr.arpa."
+        },
+        .Aaaa(ip) => {
+            let hex = std.enc.hex_str(ip.octets())
+            for i in 0..hex.len() { text.push("${hex[hex.len() - 1 - i..hex.len() - i]}.") }
+            text.push("ip6.arpa.")
+        },
+        _ => return .None,
+    }
+    let name: Option<Name> = try Name.parse(text, Name.root())
+    name
+}
+
+/// What happened to one address.
+priv struct AddressChange {
+    pointer: Name,
+    address: RecordData,
+    /// Records that gave a host this address, and those that no longer do.
+    gained: Vec<Record>,
+    lost: Vec<Record>,
+}
+
+/// The edits that reverse zones need once `added` and `removed` have led to `catalog`.
+pub fn reverse_edits(catalog: Catalog, added: Vec<Record>, removed: Vec<Record>) -> Vec<(Name, ZoneEdit)> {
+    let changes: Vec<AddressChange> = []
+    let places: Map<Name, u64> = Map.new()
+    for (records, is_gain) in [(added.clone(), true), (removed.clone(), false)] {
+        for r in records {
+            let pointer = pointer_name(r.data) ?? continue
+            if catalog.zone_for(pointer) is .None || r.owner.is_wildcard() { continue }
+            let place = places.get_cloned(pointer) ?? changes.len()
+            if place == changes.len() {
+                places.insert(pointer.clone(), place)
+                changes.push(AddressChange { pointer, address: r.data.clone(), gained: [], lost: [] })
+            }
+            if is_gain { changes[place].gained.push(r.clone()) } else if !holds_record(catalog, r) { changes[place].lost.push(r.clone()) }
+        }
+    }
+    // Looking through every zone for another host takes time, so do it once and only if needed.
+    let heirs: Option<Map<Name, Record>> = .None
+    let failed = catalog.failed_origins()
+    let edits: Vec<(Name, Vec<Record>, Vec<Record>)> = []
+    for c in changes {
+        let .Some(zone) = catalog.zone_for(c.pointer) else { continue }
+        if zone.delegation(c.pointer, .Ptr) is .Some(_) || zone.record_set(c.pointer, .Cname).len() > 0 { continue }
+        if zone.redirect(c.pointer) is .Some(_) { continue }
+        // The record belongs in a closer zone, which would hide it here.
+        if failed.any({ closer => c.pointer.is_within(closer) && closer.is_within(zone.origin) }) { continue }
+        let now = zone.record_set(c.pointer, .Ptr)
+        let gone = [r.clone() for r in now if c.lost.any({ l => r.data == RecordData.Ptr(l.owner.clone()) })]
+        let host: Option<Record> = .None
+        if gone.len() == now.len() {
+            if gone.is_empty() {
+                host = first_by_name(c.gained)
+            } else {
+                if heirs is .None { heirs = .Some(hosts_by_pointer(catalog)) }
+                if heirs is .Some(all) { host = all.get_cloned(c.pointer) }
+            }
+        }
+        if gone.is_empty() && host is .None { continue }
+        let i = edits.find_index({ e => e.0 == zone.origin }) ?? edits.len()
+        if i == edits.len() { edits.push((zone.origin.clone(), [], [])) }
+        for r in gone { edits[i].1.push(r.clone()) }
+        if host is .Some(h) { edits[i].2.push(Record { owner: c.pointer.clone(), ttl: h.ttl, data: .Ptr(h.owner.clone()) }) }
+    }
+    let out: Vec<(Name, ZoneEdit)> = []
+    for (origin, remove, add) in move edits { out.push((origin, .Change { remove, add })) }
+    out
+}
+
+/// Whether the record is still served, whatever its TTL.
+priv fn holds_record(catalog: Catalog, r: Record) -> bool {
+    if catalog.zone_for(r.owner) is .Some(zone) { zone.record_set(r.owner, r.data.record_type()).any({ held => held.data == r.data }) } else { false }
+}
+
+/// The first host, in the order of the alphabet, for every address in every zone.
+priv fn hosts_by_pointer(catalog: Catalog) -> Map<Name, Record> {
+    let out: Map<Name, Record> = Map.new()
+    for f in catalog.files {
+        let .Some(zone) = f.zone() else { continue }
+        for r in zone.records() {
+            if r.owner.is_wildcard() { continue }
+            let pointer = pointer_name(r.data) ?? continue
+            if out.get_view(pointer) is .Some(held) && held.owner.text() <= r.owner.text() { continue }
+            out.insert(pointer, r.clone())
+        }
+    }
+    out
+}
+
+priv fn first_by_name(records: Vec<Record>) -> Option<Record> {
+    let out: Option<Record> = .None
+    for r in records { if !(out is .Some(best) && best.owner.text() <= r.owner.text()) { out = .Some(r.clone()) } }
+    out
+}

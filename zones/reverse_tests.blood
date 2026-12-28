@@ -1,0 +1,119 @@
+namespace bloodns
+
+priv const REVERSE_ZONE: str = "$$ORIGIN 2.0.192.in-addr.arpa.\n$$TTL 60\n@ SOA ns.example.com. . 1 2 3 4 5\n@ NS ns.example.com.\n9 PTR other.example.net.\n64/26 NS ns.example.net.\n65 CNAME 65.64/26\n"
+
+/// The PTR records there are, as `LAST-OCTET HOST`.
+priv fn pointers() -> Vec<str> needs { Zones } fails { NameError } {
+    let origin = Name.parse("2.0.192.in-addr.arpa.", Name.root())?
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let out = catalog.with { c =>
+        if c.zone(origin) is .Some(zone) { [r.text() for r in zone.records() if r.data is .Ptr(_)] } else { [] }
+    }
+    out.sort()
+    [std.text.replace(t, ".2.0.192.in-addr.arpa. 60 PTR", "") for t in out]
+}
+
+priv fn add_and_remove(added: str, removed: str) -> EditSummary needs { Zones } fails { EditError, BadLines, NameError } {
+    Zones.edit(example()?, .Change { remove: parse(removed)?, add: parse(added)? }, false, "test")?
+}
+
+test "addresses give the names of their PTR records" {
+    assert (pointer_name(line("x 60 A 192.0.2.80")?.data) ?? Name.root()).text() == "80.2.0.192.in-addr.arpa."
+    assert (pointer_name(line("x 60 AAAA 2001:db8::567:89ab")?.data) ?? Name.root()).text() == "b.a.9.8.7.6.5.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa."
+    assert pointer_name(line("x 60 NS ns")?.data) is .None
+}
+
+test "PTR records follow the addresses, and other people's stay" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database(true) } {
+            let reverse = Name.parse("2.0.192.in-addr.arpa.", Name.root())?
+            let _ = Zones.edit(reverse, .Import { records: read_records(REVERSE_ZONE, reverse)?, replace: true }, false, "test")?
+            let made = import_zone("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n", true)?
+            assert made.reverse == [ReverseSummary { zone: "2.0.192.in-addr.arpa.", added: 2, removed: 1, serial: 2 }]
+            assert pointers()? == ["1 ns.example.com.", "9 other.example.net."]
+
+            // A dry run says so too, and does nothing.
+            let edit: ZoneEdit = .Change { remove: [], add: [line("b 60 A 192.0.2.7")?] }
+            assert Zones.edit(example()?, edit, true, "test")?.reverse.len() == 1
+            assert pointers()?.len() == 2
+
+            // The first host keeps the address until it goes; then the next one gets it.
+            let _ = add_and_remove("b 60 A 192.0.2.7\nc 60 A 192.0.2.7\n", "")?
+            assert add_and_remove("a 60 A 192.0.2.7\n", "")?.reverse.is_empty()
+            assert pointers()?.contains("7 b.example.com.")
+            let _ = add_and_remove("", "b 60 A 192.0.2.7\n")?
+            assert pointers()?.contains("7 a.example.com.")
+            assert add_and_remove("", "c 60 A 192.0.2.7\n")?.reverse.is_empty()
+            // A move frees the old address.
+            let _ = add_and_remove("a 60 A 192.0.2.8\n", "a 60 A 192.0.2.7\n")?
+            assert pointers()? == ["1 ns.example.com.", "8 a.example.com.", "9 other.example.net."]
+            // A new TTL is no reason to touch anything.
+            assert add_and_remove("a 90 A 192.0.2.8\n", "a 60 A 192.0.2.8\n")?.reverse.is_empty()
+            // Taken, an alias, delegated, a wildcard, and nowhere.
+            let _ = add_and_remove("d 60 A 192.0.2.9\ne 60 A 192.0.2.65\n*.w 60 A 192.0.2.10\nf 60 A 198.51.100.1\n", "")?
+            assert pointers()?.len() == 3
+            let _ = Zones.edit(example()?, .Delete, false, "test")?
+            assert pointers()? == ["9 other.example.net."]
+            assert Zones.changes(.Some(reverse), i64.MAX)?[0].by == "test, for example.com."
+        }
+        provide { Zones.Database(false) } {
+            assert import_zone("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n", true)?.reverse.is_empty()
+            assert pointers()?.len() == 1
+        }
+    }
+}
+
+priv const SMALL_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 198.51.100.1\n"
+
+test "an undo brings back the PTR record that the change replaced" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database(true) } {
+            let reverse = Name.parse("2.0.192.in-addr.arpa.", Name.root())?
+            let _ = Zones.edit(reverse, .Import { records: read_records("${REVERSE_ZONE}25 PTR mail.example.com.\n", reverse)?, replace: true }, false, "test")?
+            let _ = import_zone("${SMALL_ZONE}mail A 192.0.2.25\nalias A 192.0.2.25\n", true)?
+            let _ = add_and_remove("", "mail 60 A 192.0.2.25\n")?
+            assert pointers()?.contains("25 alias.example.com.")
+            let id = Zones.changes(.Some(example()?), i64.MAX)?[0].id
+            assert undo_change(id)?.reverse.len() == 1
+            assert pointers()?.contains("25 mail.example.com.") && !pointers()?.contains("25 alias.example.com.")
+            // Someone has seen to the PTR record since, so it stays.
+            let _ = add_and_remove("x 60 A 192.0.2.30\n", "")?
+            let added = Zones.changes(.Some(example()?), i64.MAX)?[0].id
+            let _ = Zones.edit(reverse, .Change { remove: [r.clone() for r in read_records("30 60 PTR x.example.com.\n", reverse)?], add: read_records("30 60 PTR y.example.net.\n", reverse)? }, false, "admin")?
+            let _ = undo_change(added)?
+            assert pointers()?.contains("30 y.example.net.")
+        }
+    }
+}
+
+test "a reverse zone that does not load is left alone" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database(true) } {
+            let reverse = Name.parse("2.0.192.in-addr.arpa.", Name.root())?
+            let _ = Zones.edit(reverse, .Import { records: read_records(REVERSE_ZONE, reverse)?, replace: true }, false, "test")?
+            let _ = import_zone(SMALL_ZONE, true)?
+            // By hand: a good record and a bad one, so an older version is served.
+            for (owner, data) in [("10", "hand.example.com."), ("11", "typo..example.com.")] {
+                let _ = sql"INSERT INTO records(zone_id, owner, ttl, type, data) SELECT id, ${"$owner.2.0.192.in-addr.arpa."}, 60, 'PTR', $data FROM zones WHERE name = '2.0.192.in-addr.arpa.'".exec()?
+            }
+            let _ = Zones.reload()?
+            let done = add_and_remove("q 60 A 192.0.2.77\n", "")?
+            assert done.reverse.is_empty() && done.warnings.len() == 1
+            assert sql"SELECT count(*) FROM records WHERE type = 'PTR'".scalar<i64>()? == 3
+            assert (try Zones.edit(reverse, .Change { remove: [], add: read_records("12 60 PTR a.example.\n", reverse)? }, false, "admin")) is .Err(_)
+        }
+        // Never loaded, with a zone above it that did.
+        provide { Zones.Database(true) } {
+            let above = Name.parse("0.192.in-addr.arpa.", Name.root())?
+            let _ = Zones.edit(above, .Import { records: read_records("$$TTL 60\n@ SOA ns.example.com. . 1 2 3 4 5\n@ NS ns.example.com.\n9 DNAME x.example.\n", above)?, replace: true }, false, "test")?
+            assert add_and_remove("r 60 A 192.0.2.78\n", "")?.reverse.is_empty()
+            // One name behind a DNAME is no reason to leave out the others.
+            let done = add_and_remove("s 60 A 192.0.9.5\nt 60 A 192.0.8.5\n", "")?
+            assert done.warnings.is_empty() && done.reverse == [ReverseSummary { zone: "0.192.in-addr.arpa.", added: 2, removed: 1, serial: 2 }]
+        }
+    }
+}

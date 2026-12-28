@@ -144,6 +144,9 @@ pub fn Name.as_wire(n: Name) -> [u8] from { n } { n.wire.view_of() }
 
 pub fn Name.is_root(n: Name) -> bool { n.wire.len() == 1 }
 
+/// Whether the first label is `*`.
+pub fn Name.is_wildcard(n: Name) -> bool { n.wire[0] == 1 && n.wire[1] == '*' }
+
 /// `n` without its first label, or `None` for the root.
 pub fn Name.parent(n: Name) -> Option<Name> {
     if n.is_root() { return .None }
