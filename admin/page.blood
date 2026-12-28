@@ -119,7 +119,7 @@ form input { flex: 1 1 16rem; font-family: var(--mono); }
 const $ = id => document.getElementById(id);
 const number = n => n.toLocaleString();
 const time = ms => new Date(ms).toLocaleTimeString();
-const TYPES = ["A", "AAAA", "NS", "CNAME", "SOA", "MX", "TXT", "SRV", "CAA", "PTR", "DS", "ANY"];
+const TYPES = ["A", "AAAA", "NS", "CNAME", "DNAME", "SOA", "MX", "TXT", "SRV", "CAA", "PTR", "DS", "ANY"];
 const CODE_CLASS = { NOERROR: "good", NXDOMAIN: "warn", REFUSED: "warn" };
 let queries = [];
 

@@ -178,9 +178,39 @@ test "a CNAME loop is answered once round" {
     assert zone.answer(Name.parse("a.example.com.", Name.root())?, .A).sections.answers.len() == 2
 }
 
-test "quoted text is never RFC 3597 syntax, and DNAME is refused" {
-    let head = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\n"
-    let zone = load("${head}t TXT \"\\#\" \"x\"\n")?
+test "quoted text is never RFC 3597 syntax" {
+    let zone = load("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nt TXT \"\\#\" \"x\"\n")?
     assert zone.answer(Name.parse("t.example.com.", Name.root())?, .Txt).sections.answers[0].data == .Txt([[35], [120]])
-    assert load_error("${head}d TYPE39 \\# 3 016100\n")?.message == "DNAME records are not supported"
+}
+
+priv const DNAME_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nold DNAME new\nold TXT x\nwww.new A 192.0.2.1\nout DNAME example.net.\nspin DNAME x.spin\n"
+
+test "a DNAME redirects the names below it" {
+    let zone = load(DNAME_ZONE)?
+    let below = zone.answer(name("www.old.example.com.")?, .A)
+    assert texts(below.sections.answers) == [
+        "old.example.com. 60 DNAME new.example.com.",
+        "www.old.example.com. 60 CNAME www.new.example.com.",
+        "www.new.example.com. 60 A 192.0.2.1",
+    ]
+    assert zone.answer(name("nope.old.example.com.")?, .A).code == .NameError
+    assert texts(zone.answer(name("a.b.out.example.com.")?, .A).sections.answers)[1] == "a.b.out.example.com. 60 CNAME a.b.example.net."
+    // The owner itself is not redirected.
+    assert zone.answer(name("old.example.com.")?, .Txt).sections.answers.len() == 1
+    assert zone.answer(name("old.example.com.")?, .A).sections.answers.is_empty()
+    assert zone.answer(name("old.example.com.")?, .Dname).sections.answers.len() == 1
+}
+
+test "a DNAME that makes a name too long, or leads to itself, ends" {
+    let zone = load("${DNAME_ZONE}grow DNAME ${"y".repeat(60)}.new\n")?
+    let label = "z".repeat(60)
+    assert zone.answer(name("$label.$label.$label.grow.example.com.")?, .A).code == .NameExists
+    assert zone.answer(name("a.spin.example.com.")?, .A).sections.answers.len() <= 1 + MAX_CNAME_CHAIN
+}
+
+test "a DNAME allows nothing below it, and only one" {
+    assert load_error("${DNAME_ZONE}a.old A 192.0.2.1\n")?.message == "a.old.example.com. lies below the DNAME at old.example.com."
+    assert load_error("${DNAME_ZONE}old DNAME other\n")?.message == "old.example.com. has more than one DNAME"
+    assert load_error("${DNAME_ZONE}old CNAME other\n")?.message == "old.example.com. has a CNAME beside other records"
+    assert load_error("${DNAME_ZONE}old NS other\n")?.message == "old.example.com. has a DNAME beside NS records"
 }

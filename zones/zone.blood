@@ -102,6 +102,18 @@ priv fn Zone.check(z: Zone, file: str) fails { ZoneError } {
                 fail ZoneError { at: file.clone(), message: "${names[i]} has more than one CNAME" }
             }
         }
+        if nodes[i].set(.Dname) is .Some(redirect) {
+            if redirect.data.len() > 1 {
+                fail ZoneError { at: file.clone(), message: "${names[i]} has more than one DNAME" }
+            }
+            if nodes[i].set(.Ns) is .Some(_) && names[i] != z.origin {
+                fail ZoneError { at: file.clone(), message: "${names[i]} has a DNAME beside NS records" }
+            }
+        }
+        // The DNAME answers for every name below it, so records there could never be served.
+        if !nodes[i].sets.is_empty() && names[i] != z.origin && z.redirect(names[i]) is .Some(above) {
+            fail ZoneError { at: file.clone(), message: "${names[i]} lies below the DNAME at $above" }
+        }
     }
 }
 
@@ -116,6 +128,17 @@ priv fn Zone.delegation(z: Zone, name: Name, record_type: RecordType) -> Option<
         at = at.parent() ?? break
     }
     cut
+}
+
+/// The highest name strictly above `name` that holds a `DNAME`.
+priv fn Zone.redirect(z: Zone, name: Name) -> Option<Name> {
+    let found: Option<Name> = .None
+    let at = name.clone()
+    while at != z.origin {
+        at = at.parent() ?? break
+        if z.nodes.get_view(at) is .Some(node) && node.set(.Dname) is .Some(_) { found = .Some(at.clone()) }
+    }
+    found
 }
 
 /// The node that answers for `name`: its own, or the wildcard at its closest existing ancestor.
@@ -139,6 +162,20 @@ pub fn Zone.answer(z: Zone, name: Name, record_type: RecordType) -> Answer {
                 z.push_addresses(mut sections, servers)
             }
             return Answer { code: .NoError, authoritative, sections }
+        }
+        if z.redirect(owner) is .Some(above) && z.nodes.get_view(above) is .Some(node) && node.set(.Dname) is .Some(set) {
+            let .Dname(target) = set.data[0] else { break }
+            if !sections.answers.any({ record => record.owner == above && record.data is .Dname(_) }) {
+                push_set(mut sections.answers, above, set)
+            }
+            let .Some(next) = owner.rebase(above, target) else {
+                return Answer { code: .NameExists, authoritative: true, sections }
+            }
+            // Resolvers that do not know DNAME follow this instead.
+            sections.answers.push(Record { owner: owner.clone(), ttl: set.ttl, data: .Cname(next.clone()) })
+            if record_type is .Cname | .Any || !next.is_within(z.origin) || sections.answers.any({ record => record.owner == next }) { break }
+            owner = move next
+            continue
         }
         let .Some(node) = z.node_for(owner) else {
             sections.authority.push(z.negative_soa())
