@@ -226,6 +226,23 @@ summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
       <tbody id="hosts"></tbody>
     </table></div>
   </section>
+  <section id="copies-section" hidden>
+    <div class="row"><h2>Copied zones</h2><span class="grow"></span><button id="copy-open">Copy a zone</button></div>
+    <div class="editor" id="copy-editor" hidden>
+      <form id="copy">
+        <label class="data">Zone<input name="name" required autocomplete="off" spellcheck="false" placeholder="example.net"></label>
+        <label class="data">Address of its primary server<input name="primary" required autocomplete="off" spellcheck="false" placeholder="192.0.2.1"></label>
+        <label>Key<select name="key"></select></label>
+        <button class="main">Copy</button>
+        <button type="button" id="copy-cancel">Cancel</button>
+      </form>
+      <p class="message bad" id="copy-message" role="alert"></p>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Zone</th><th>Primary</th><th>Key</th><th>Last check</th><th>State</th><th></th></tr></thead>
+      <tbody id="copies"></tbody>
+    </table></div>
+  </section>
   <section id="backups-section" hidden>
     <div class="row"><h2>Backups</h2><span class="grow"></span><button id="backup-now">Back up now</button></div>
     <dl class="facts setup" id="backups"></dl>
@@ -385,7 +402,8 @@ function showStatus(s) {
   }), 6, s.editable ? "The database holds no zones yet: import one" : "No .zone files in the zone directory");
   editable = s.editable;
   dyndnsAddress = s.dyndns_address;
-  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = $("zone-changes").hidden = $("changes-section").hidden = $("keys-section").hidden = $("hosts-section").hidden = !editable;
+  $("import-open").hidden = $("zone-changes").hidden = $("copies-section").hidden = $("changes-section").hidden = $("keys-section").hidden = $("hosts-section").hidden = !editable;
+  showEditing();
   // Look for new changes when a zone came, went or moved on.
   const key = s.zones.map(z => z.origin + z.serial).join(" ") + "!";
   if (editable && key !== changes.key) { changes.key = key; loadChanges(false); }
@@ -436,12 +454,16 @@ function action(text, label, run) {
   button.onclick = run;
   return button;
 }
+// A copied zone changes only at its primary.
+const canEdit = () => editable && !!open && !copies.some(c => c.name === open.origin);
+function showEditing() { $("record-add").hidden = $("zone-delete").hidden = !canEdit(); }
 function showRecords() {
+  showEditing();
   const want = $("records-filter").value.toLowerCase();
   const found = open.records.filter(r => !want || [r.name, r.record_type, r.data].join(" ").toLowerCase().includes(want));
   fill($("records"), found.slice(0, MOST_ROWS).map(r => {
     const cells = [cell(r.name), cell(r.ttl, "n"), cell(r.record_type), cell(r.data), cell("", "actions")];
-    if (editable) {
+    if (canEdit()) {
       const what = `${r.name} ${r.record_type}`;
       cells[4].append(action("Edit", "Edit " + what, () => openEditor(r)));
       if (r.record_type !== "SOA") cells[4].append(action("Delete", "Delete " + what, () => removeRecord(r)));
@@ -580,6 +602,49 @@ $("host").onsubmit = async event => {
     $("host-made").hidden = false;
   } catch (e) { $("host-message").textContent = e.message; }
   loadHosts().catch(() => {});
+};
+let copies = [], copiesShown = "";
+async function loadCopies() {
+  const found = await get("/api/copied-zones");
+  if ($("content").hidden) return;
+  const latest = JSON.stringify(found);
+  if (latest === copiesShown) return;
+  copiesShown = latest;
+  copies = found;
+  if (open) showRecords();
+  fill($("copies"), copies.map(c => {
+    const state = document.createElement("span");
+    state.className = c.error ? "bad" : c.checked_at_ms ? "good" : "";
+    state.textContent = c.error || (c.checked_at_ms ? "up to date" : "waiting");
+    const tr = row(cell(c.name), cell(c.primary), cell(c.key || "none"), cell(c.checked_at_ms ? new Date(c.checked_at_ms).toLocaleString() : ""), cell(state), cell("", "actions"));
+    tr.lastChild.append(action("Check now", "Check the primary of " + c.name, () => changeCopy(c, "check")), action("Stop", "Stop copying " + c.name, () => changeCopy(c, "remove")));
+    return tr;
+  }), 6, "No zone is copied from another server");
+}
+async function changeCopy(copy, what) {
+  if (what === "remove" && !confirm(`Stop copying ${copy.name}? The records here stay, and you can edit them from then on.`)) return;
+  try { await post(`/api/${what}-copied-zone`, { name: copy.name }); notify(what === "check" ? `Checking ${copy.name}` : `Stopped copying ${copy.name}`, "good"); }
+  catch (e) { notify("Not done: " + e.message, "bad"); }
+  loadCopies().catch(() => {});
+}
+$("copy-open").onclick = async () => {
+  $("copy-message").textContent = "";
+  $("copy-editor").hidden = false;
+  $("copy").elements.name.focus();
+  try { $("copy").elements.key.replaceChildren(new Option("none", ""), ...(await get("/api/update-keys")).map(k => new Option(k.name))); }
+  catch (e) { $("copy-message").textContent = e.message; }
+};
+$("copy-cancel").onclick = () => { $("copy").reset(); $("copy-editor").hidden = true; };
+$("copy").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.target, text = name => form.elements[name].value.trim();
+  try {
+    await post("/api/new-copied-zone", { name: text("name"), primary: text("primary"), key: text("key") });
+    notify(`Copying ${text("name")} from ${text("primary")}`, "good");
+    form.reset();
+    $("copy-editor").hidden = true;
+  } catch (e) { $("copy-message").textContent = e.message; }
+  loadCopies().catch(() => {});
 };
 async function loadChanges(older) {
   const zone = changes.zone, last = changes.list[changes.list.length - 1];
@@ -778,7 +843,7 @@ async function refresh() {
     showStatus(status);
     if (latest) { queries = latest; showQueries(); }
     if (Date.now() - trafficAt > 10000) await refreshTraffic();
-    if (editable) { await loadKeys(); await loadHosts(); }
+    if (editable) { await loadKeys(); await loadHosts(); await loadCopies(); }
     $("link").textContent = "Live";
     $("link").className = "good";
   } catch {

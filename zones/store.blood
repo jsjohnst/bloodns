@@ -92,6 +92,11 @@ pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
             up: "CREATE TABLE dynamic_hosts(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
         },
         sql.Migration { version: 9, name: "keys for transfers", up: "ALTER TABLE update_keys ADD COLUMN transfers TEXT NOT NULL DEFAULT ''" },
+        sql.Migration {
+            version: 10,
+            name: "copied zones",
+            up: "CREATE TABLE copied_zones(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, primary_address TEXT NOT NULL, key_name TEXT NOT NULL, good_at_ms INTEGER NOT NULL)",
+        },
     ])?
 }
 
@@ -141,6 +146,11 @@ pub fn Catalog.failed_origins(c: Catalog) -> Vec<Name> {
         out.push(Name.parse(std.text.strip_prefix(f.file, store_source("")) ?? continue, Name.root()) ?? continue)
     }
     out
+}
+
+/// Whether the zone is a copy of one on another server.
+priv fn is_copied(origin: Name) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM copied_zones WHERE name = ${origin.text()}".scalar<i64>()? > 0
 }
 
 /// What the admin interface shows as the place a stored zone came from.
@@ -259,7 +269,7 @@ pub fn seed_store(dir: str, overwrite: bool) -> SeedSummary
         let .Some(zone) = f.zone() else { continue }
         let origin = zone.origin.text()
         let exists = stored.contains(origin)
-        if exists && !overwrite {
+        if exists && !overwrite || is_copied(zone.origin)? {
             out.kept += 1
             continue
         }
@@ -374,7 +384,8 @@ priv fn edit_with_reverse(catalog: Catalog, origin: Name, edit: ZoneEdit, revers
 {
     let StoredEdit { summary, added, removed, catalog: next } = edit_stored(catalog, origin, edit, dry_run, by)?
     let .Some(latest) = move next else { return (summary, .None) }
-    if reverse {
+    // A copy has no say in the zones made here.
+    if reverse && !(edit is .Copy { .. } | .Expire) {
         // An undo first takes back what the change did to reverse zones, which brings back PTR records it
         // replaced. Where that no longer fits, the rules for any edit do.
         let linked: Vec<ChangeRecords> = if edit is .Undo(undone) {
@@ -443,9 +454,12 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
 {
     let old: Option<Zone> = if catalog.zone(origin) is .Some(zone) { .Some(zone.to_owned()) } else { .None }
     let source = store_source(origin.text())
+    let copied = is_copied(origin) catch { e => fail .Storage { message: "cannot read which zones are copies: $e" } }
+    // The copying may have been called off while the zone was on its way.
+    if copied != (edit is .Copy { .. } | .Expire) { fail if copied { EditError.Copied } else { EditError.NoZone } }
     if edit is .Undo(change) && change.change.kind is .Created { check_newest(change.change, origin)? }
     // The rows of such a zone hold something that is not served, which an edit would wipe out unseen.
-    if !(edit is .Delete | .Import { replace: true, .. }) {
+    if !(edit is .Delete | .Expire | .Copy { .. } | .Import { replace: true, .. }) {
         for f in catalog.files {
             if f.holds(origin) && f.error() is .Some(error) {
                 fail .Invalid { message: "the zone in the database does not load, so an older version is served (${error.message}); mend its rows and reload, or import the whole zone" }
@@ -454,7 +468,7 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     }
     // A stored zone that never loaded can still be dropped.
     let is_broken = old is .None && catalog.files.any({ f => f.file == source })
-    let new: Option<Zone> = if edit is .Delete && is_broken { .None } else { edit.apply(origin, old)? }
+    let new: Option<Zone> = if edit is .Delete | .Expire && is_broken { .None } else { edit.apply(origin, old)? }
     let (added, removed) = difference(records_of(new), records_of(old))
     let summary = EditSummary {
         added: added.len(),

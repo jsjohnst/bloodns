@@ -13,7 +13,7 @@ priv const TRANSFER_SECONDS: i64 = 600
 /// Accepts connections on `listener`, one at a time, until `stop` is cancelled. The number of tasks
 /// running this is the number of clients served at once.
 pub fn serve_tcp(listener: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     while !stop.is_cancelled() {
         try {
@@ -32,7 +32,7 @@ priv enum Hangup { Closed, Ignored }
 
 /// Answers `client` until it hangs up, goes quiet, sends something that is not a query or has had its
 /// time.
-priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let reason: str = try {
         send_in_time(client, converse_in_time(client)?)?
         return
@@ -46,7 +46,7 @@ priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, Up
 }
 
 priv fn converse_in_time(client: std.os.Fd) -> Vec<u8>
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
     fails { Hangup, std.tasks.Timeout, std.sys.IoError }
 {
     with_timeout(std.time.seconds(CONNECTION_SECONDS)) { converse(client)? }
@@ -61,7 +61,7 @@ priv fn send_in_time(client: std.os.Fd, request: Vec<u8>)
 
 /// Answers query after query, up to one that asks for a whole zone, which is given back.
 priv fn converse(client: std.os.Fd) -> Vec<u8>
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
     fails { Hangup, std.tasks.Timeout, std.sys.IoError }
 {
     loop {
@@ -71,16 +71,22 @@ priv fn converse(client: std.os.Fd) -> Vec<u8>
 }
 
 /// Reads one query and writes its reply, unless it asks for a whole zone: then gives it back.
-pub fn exchange(client: std.os.Fd) -> Vec<u8> needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock } fails { Hangup, std.sys.IoError } {
+pub fn exchange(client: std.os.Fd) -> Vec<u8> needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock } fails { Hangup, std.sys.IoError } {
+    let message = read_framed(client)?
+    if is_transfer(message) { return message.into_vec() }
+    let reply = handle_packet(message, .None, .Tcp) ?? fail Hangup.Ignored
+    send_framed(client, std.bytes.Bytes.from_vec(move reply))?
+    []
+}
+
+/// Reads a message after its length.
+pub fn read_framed(client: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { Hangup, std.sys.IoError } {
     let message: std.bytes.Bytes = std.bytes.Bytes.new()
     read_exactly(client, mut message, 2)?
     let length = (message.view_of()[0].to_u64() << 8) | message.view_of()[1].to_u64()
     message.clear()
     read_exactly(client, mut message, length)?
-    if is_transfer(message) { return message.into_vec() }
-    let reply = handle_packet(message, .None, .Tcp) ?? fail Hangup.Ignored
-    send_framed(client, std.bytes.Bytes.from_vec(move reply))?
-    []
+    message
 }
 
 priv fn read_exactly(client: std.os.Fd, mut into: std.bytes.Bytes, count: u64) needs { std.sys.Net } fails { Hangup, std.sys.IoError } {

@@ -1,0 +1,58 @@
+/// Replies that this server gets when it asks another one, such as for a copy of a zone.
+namespace bloodns
+
+pub struct ReplyMessage {
+    pub id: u16,
+    /// Not an extended one.
+    pub code: u16,
+    pub truncated: bool,
+    pub answers: Vec<Record>,
+    pub tsig: Option<Tsig>,
+}
+
+pub fn read_reply(packet: [u8]) -> ReplyMessage fails { NameError } {
+    let at: u64 = 0
+    let id = read_u16(packet, mut at)?
+    let flags = read_u16(packet, mut at)?
+    if flags & 0x8000 == 0 { fail .Truncated }
+    let questions = read_u16(packet, mut at)?
+    let answer_count = read_u16(packet, mut at)?.to_u64()
+    let count = answer_count + read_u16(packet, mut at)?.to_u64() + read_u16(packet, mut at)?.to_u64()
+    for _ in 0..questions {
+        let _ = Name.read(packet, mut at)?
+        let _ = read_u32(packet, mut at)?
+    }
+    let answers: Vec<Record> = []
+    let tsig: Option<Tsig> = .None
+    for i in 0..count {
+        // A signature must come last.
+        if tsig is .Some(_) { fail .Truncated }
+        let start = at
+        let owner = Name.read(packet, mut at)?
+        let code = read_u16(packet, mut at)?
+        let class = read_u16(packet, mut at)?
+        let ttl = read_u32(packet, mut at)?
+        let length = read_u16(packet, mut at)?.to_u64()
+        if length > packet.len() - at { fail .Truncated }
+        if code == TSIG {
+            tsig = .Some(read_tsig(packet, start, owner, at, length)?)
+        } else if i < answer_count {
+            if class != CLASS_IN { fail .Truncated }
+            // RFC 2181 §8 on TTLs that are too big.
+            let kept = if ttl > 0x7fff_ffff { 0u32 } else { ttl }
+            answers.push(Record { owner, ttl: kept, data: RecordData.read(RecordType.from_code(code), packet, at, length)? })
+        }
+        at += length
+    }
+    ReplyMessage { id, code: flags & 15, truncated: flags & 0x0200 != 0, answers, tsig }
+}
+
+/// Asks for records of one kind at `name`, without recursion.
+pub fn write_question(id: u16, name: Name, record_type: RecordType) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for field in [id, 0, 1, 0, 0, 0] { out.push_u16_be(field) }
+    for b in name.as_wire() { out.push(b) }
+    out.push_u16_be(record_type.code())
+    out.push_u16_be(CLASS_IN)
+    out
+}

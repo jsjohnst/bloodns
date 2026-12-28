@@ -1,0 +1,187 @@
+/// Zones that this server copies from another one, their primary: which they are, and when each is due for a
+/// look at the primary.
+namespace bloodns
+
+/// While nothing is known about a zone, and after a failure if the zone does not say.
+priv const DEFAULT_RETRY_SECONDS: i64 = 60
+priv const LEAST_WAIT_SECONDS: i64 = 30
+priv const LONGEST_WAIT_SECONDS: i64 = 86_400
+
+/// What a copy needs to know.
+pub struct CopiedZone {
+    pub origin: Name,
+    pub primary: std.sys.SocketAddr,
+    /// Signs what is asked. Then the replies must be signed too.
+    pub key: Option<Name>,
+    /// When the primary last answered well, in Unix milliseconds: at first when the zone was added.
+    pub good_at_ms: i64,
+}
+
+/// What the admin interface shows of one.
+@derive(std.Json, Eq, Show)
+pub struct CopiedZoneView {
+    pub name: str,
+    pub primary: str,
+    /// Empty without one.
+    pub key: str,
+    /// Of the last look at the primary, 0 if there was none since the server started.
+    pub checked_at_ms: i64,
+    /// What is wrong, empty if nothing is.
+    pub error: str,
+}
+
+priv struct CopyState {
+    zone: CopiedZone,
+    due_ms: i64,
+    is_busy: bool,
+    /// Asked for again while busy.
+    is_wanted: bool,
+    checked_at_ms: i64,
+    error: str,
+}
+
+pub service CopiedZones {
+    fn list() -> Vec<CopiedZoneView>
+    fn find(origin: Name) -> Option<CopiedZone>
+    fn add(zone: CopiedZone) fails { Fault, StoreError }
+    /// Stops copying. What was copied stays, as a zone like any other.
+    fn remove(origin: Name) fails { Fault, StoreError }
+    /// Has the zone looked at soon: whether it is one of these.
+    fn want(origin: Name) -> bool
+    /// The next zone to look at. It is the caller's until [[CopiedZones.finish]].
+    fn take_due(now_ms: i64) -> Option<CopiedZone>
+    /// Notes how the look went, with an empty `error` if well: whether that differs from the last time.
+    fn finish(origin: Name, now_ms: i64, error: str, wait_seconds: i64) -> bool
+}
+
+pub layer CopiedZones.Stored: CopiedZones needs { sql.Db, std.Log } fails { StoreError } {
+    let states: Mutex<Vec<CopyState>> = open_copies()?
+
+    fn list() -> Vec<CopiedZoneView> {
+        states.with { all => all.map { s =>
+            CopiedZoneView {
+                name: s.zone.origin.text(), primary: s.zone.primary.text(), key: if s.zone.key is .Some(k) { k.text() } else { "" },
+                checked_at_ms: s.checked_at_ms, error: s.error.clone(),
+            }
+        } }
+    }
+
+    fn find(origin: Name) -> Option<CopiedZone> {
+        states.with { all =>
+            for s in all { if s.zone.origin == origin { return .Some(s.zone.clone()) } }
+            .None
+        }
+    }
+
+    fn add(zone: CopiedZone) fails { Fault, StoreError } {
+        states.with { mut all =>
+            store_copy(zone)?
+            all.push(CopyState { zone: zone.clone(), due_ms: 0, is_busy: false, is_wanted: false, checked_at_ms: 0, error: "" })
+        }
+    }
+
+    fn remove(origin: Name) fails { Fault, StoreError } {
+        states.with { mut all =>
+            if !all.any({ s => s.zone.origin == origin }) { fail Fault { message: "$origin is not copied from another server" } }
+            try { let _ = sql"DELETE FROM copied_zones WHERE name = ${origin.text()}".exec()? } catch { e => fail StoreError { message: "$e" } }
+            all.retain({ s => s.zone.origin != origin })
+        }
+    }
+
+    fn want(origin: Name) -> bool {
+        states.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].zone.origin != origin { continue }
+                if all[i].is_busy { all[i].is_wanted = true } else { all[i].due_ms = 0 }
+                return true
+            }
+            false
+        }
+    }
+
+    fn take_due(now_ms: i64) -> Option<CopiedZone> {
+        states.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].is_busy || all[i].due_ms > now_ms { continue }
+                all[i].is_busy = true
+                return .Some(all[i].zone.clone())
+            }
+            .None
+        }
+    }
+
+    fn finish(origin: Name, now_ms: i64, error: str, wait_seconds: i64) -> bool {
+        let is_news = states.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].zone.origin != origin { continue }
+                let is_news = all[i].error != error || all[i].checked_at_ms == 0
+                all[i].is_busy = false
+                all[i].checked_at_ms = now_ms
+                all[i].error = error.clone()
+                all[i].due_ms = if all[i].is_wanted { 0 } else { now_ms + std.num.clamp(wait_seconds, LEAST_WAIT_SECONDS, LONGEST_WAIT_SECONDS) * 1000 }
+                all[i].is_wanted = false
+                if error.is_empty() { all[i].zone.good_at_ms = now_ms }
+                return is_news
+            }
+            false
+        }
+        if error.is_empty() {
+            // Without it the copy would only be dropped earlier after a restart.
+            try { let _ = sql"UPDATE copied_zones SET good_at_ms = $now_ms WHERE name = ${origin.text()}".exec()? } catch {
+                e => {
+                    let message = "$e"
+                    std.Log.error("cannot store when a zone was last checked", [.Str("zone", origin.text()), .Str("error", message)])
+                },
+            }
+        }
+        is_news
+    }
+}
+
+/// No copies: the zones come from files.
+pub layer CopiedZones.None: CopiedZones {
+    fn list() -> Vec<CopiedZoneView> { [] }
+    fn find(_origin: Name) -> Option<CopiedZone> { .None }
+    fn add(_zone: CopiedZone) fails { Fault, StoreError } { fail Fault { message: "copying zones needs a database; start the server with --db" } }
+    fn remove(_origin: Name) fails { Fault, StoreError } { fail Fault { message: "no zone is copied without --db" } }
+    fn want(_origin: Name) -> bool { false }
+    fn take_due(_now_ms: i64) -> Option<CopiedZone> { .None }
+    fn finish(_origin: Name, _now_ms: i64, _error: str, _wait_seconds: i64) -> bool { false }
+}
+
+@derive(sql.Row)
+priv struct StoredCopy {
+    name: str,
+    primary_address: str,
+    key_name: str,
+    good_at_ms: i64,
+}
+
+priv fn open_copies() -> Mutex<Vec<CopyState>> needs { sql.Db } fails { StoreError } {
+    let rows = sql"SELECT name, primary_address, key_name, good_at_ms FROM copied_zones ORDER BY name".query_as<StoredCopy>() catch { e => fail StoreError { message: "the copied zones cannot be read: $e" } }
+    let all: Vec<CopyState> = []
+    for row in rows {
+        let zone = row.parse() ?? fail StoreError { message: "the copied zone ${row.name} in the database is damaged" }
+        all.push(CopyState { zone, due_ms: 0, is_busy: false, is_wanted: false, checked_at_ms: 0, error: "" })
+    }
+    Mutex.new(move all)
+}
+
+priv fn StoredCopy.parse(row: StoredCopy) -> CopiedZone fails { NameError, std.Malformed } {
+    CopiedZone {
+        origin: Name.parse(row.name, Name.root())?,
+        primary: std.sys.SocketAddr.parse(row.primary_address)?,
+        key: if row.key_name.is_empty() { .None } else { .Some(Name.parse(row.key_name, Name.root())?) },
+        good_at_ms: row.good_at_ms,
+    }
+}
+
+priv fn store_copy(zone: CopiedZone) needs { sql.Db } fails { Fault, StoreError } {
+    let name = zone.origin.text()
+    let key = if zone.key is .Some(k) { k.text() } else { "" }
+    // A zone made here must not be replaced by a slip.
+    let stored = try { sql"INSERT INTO copied_zones(name, primary_address, key_name, good_at_ms) SELECT $name, ${zone.primary.text()}, $key, ${zone.good_at_ms} WHERE NOT EXISTS (SELECT 1 FROM zones WHERE name = $name) AND NOT EXISTS (SELECT 1 FROM copied_zones WHERE name = $name)".exec()? } catch {
+        e => fail StoreError { message: "$e" },
+    }
+    if stored == 0 { fail Fault { message: "this server has a zone $name already; delete it first" } }
+}

@@ -26,6 +26,7 @@ container system start          # the first time, accept the Linux kernel it off
 
 git clone https://github.com/jsjohnst/bloodns.git
 cd bloodns
+container builder start --memory 4g      # compiling needs more than the usual 2 GB
 container build -t bloodns -f Containerfile .
 container run -d --name bloodns \
   -v "$PWD/examples/zones:/etc/bloodns/zones" \
@@ -272,6 +273,24 @@ A secondary is another name server with a copy of a zone, so that the zone survi
 
 Transfers go over TCP (`AXFR`, RFC 5936) and are always signed. Without a key that may copy the zone, the answer is `REFUSED`, and with a wrong signature `NOTAUTH`. A client that asks for only the changes (`IXFR`) gets the whole zone, or a short answer if it is up to date. A secondary that does not answer a notice is tried again, ever less often, until it does; every zone is also announced when the server starts. The log names the key behind each transfer.
 
+## Copying zones from another server
+
+bloodns can also be the secondary, and serve copies of zones that another server, their primary, holds. This needs `--db`. On the admin page, under **Copied zones**, choose **Copy a zone** and give its name, the IP address of the primary, and the key that the primary wants, if any. Put the key into the `--update-keys` file, with the secret from the primary and no names that it may change:
+
+```
+key "ns2" {
+    algorithm hmac-sha256;
+    secret "the secret from the primary";
+};
+```
+
+- The server looks at the primary as often as the zone's SOA record says (the refresh time, or the retry time after a failure), and at once when the primary sends a notice. It copies the zone when the serial there is newer.
+- With a key, every reply and notice must carry its signature. Without one, a notice is believed if it comes from the address of the primary, and anyone on the path could change the copy.
+- A copy cannot be edited here, whether on the admin page, by a dynamic update or by a zone file. It is in the history and in backups like any other zone.
+- If the primary stays silent for longer than the expire time of the SOA record, the copy is dropped, and comes back when the primary does.
+- **Stop** ends the copying and leaves the zone as one that you can edit, for example when the primary is gone for good.
+- Zones signed with DNSSEC are refused, because this server could not serve them correctly.
+
 ## Signals
 
 | Signal | Effect |
@@ -298,6 +317,7 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `/api/changes` | the last 50 changes; `?origin=example.com` for one zone, `?before=ID` for older ones |
 | `/api/change?id=ID` | the records a change put in and took out, up to 1000 |
 | `POST /api/reload` | reload the zones |
+| `/api/copied-zones` | the zones copied from another server, and how the last look at it went |
 | `/api/update-keys` | the update keys, without their secrets |
 | `POST /api/new-update-key`, `/api/limit-update-key`, `/api/revoke-update-key` | make, limit or revoke one, with `--db` |
 | `/api/dynamic-hosts` | the names that routers may set |
@@ -374,6 +394,7 @@ TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 w
 ## Troubleshooting
 
 - **The published ports reset or time out, but the container's own address works.** macOS is probably blocking Apple's port forwarder, and `container system logs` shows `No route to host`. Look for `container` under System Settings > Privacy & Security > Local Network. Meanwhile, use the address in the IP column of `container list`, for example `dig @192.168.64.4 -p 5300 www.example.com`.
+- **The image build ends with `Killed` or `cannot allocate memory`.** The builder has too little memory: run `container builder stop`, then `container builder start --memory 4g`, and build again.
 - **Queries get `REFUSED`.** No loaded zone holds that name. The admin page lists the zones and any file that did not load.
 - **The admin page answers `wrong_host`.** Open it by IP address or as `localhost`.
 - **The admin API answers `sign_in`.** The server runs with `--admin-login`: sign in on the page, or send a token.

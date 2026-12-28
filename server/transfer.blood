@@ -221,3 +221,11 @@ priv fn await_answer(socket: std.os.Fd, id: u16) -> u8 needs { std.sys.Net } fai
         if is_answer { return r[3] & 15 }
     }
 }
+
+/// Reads the address of another name server. Without a port it is 53.
+pub fn parse_server(text: str) -> Option<std.sys.SocketAddr> {
+    let whole: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(text)
+    if whole is .Some(_) { return whole }
+    let bare: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(text, 53)
+    bare
+}

@@ -1,0 +1,148 @@
+namespace bloodns
+
+priv fn primary_key() -> UpdateKey fails { NameError } {
+    UpdateKey { name: Name.parse("ns2.", Name.root())?, algorithm: .Sha256, secret: b"0123456789abcdef".to_vec(), allowed: [], transfers: [Name.root()] }
+}
+
+priv const SENT_AT: u64 = 1_800_000_000
+
+/// Messages that answer `request`, the way a primary signs them: `signed` says which ones carry a signature.
+priv fn signed_messages(request: [u8], signed: Vec<bool>) -> Vec<Vec<u8>> fails { NameError, Rejected, std.NotFound } {
+    let query = read_query(request)?
+    let tsig = query.tsig ?? fail std.NotFound {}
+    let key = primary_key()?
+    let out: Vec<Vec<u8>> = []
+    let prior = tsig.mac.clone()
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..signed.len() {
+        let next: u64 = 0
+        let records: Vec<Record> = [Record { owner: query.question.name.clone(), ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(i.to_u32())) }]
+        let message: std.bytes.Bytes = std.bytes.Bytes.from_vec(write_transfer(query, records, mut next) ?? fail std.NotFound {})
+        if i == 0 && signed[0] {
+            prior = sign_reply(mut message, tsig, .Some(key.clone()), .None, SENT_AT)
+        } else if !signed[i] {
+            pending.push_bytes(message)
+        } else {
+            let data: std.bytes.Bytes = std.bytes.Bytes.new()
+            data.push_u16_be(prior.len().to_u16())
+            data.push_bytes(prior)
+            data.push_bytes(pending)
+            data.push_bytes(message)
+            push_time(mut data, SENT_AT)
+            data.push_u16_be(300)
+            prior = key.algorithm.mac(key.secret, data)
+            push_signature(mut message, Covered { key: tsig.key.clone(), algorithm: tsig.algorithm.clone(), signed_at: SENT_AT, fudge: 300, error: 0, other: [] }, prior)
+            pending.clear()
+        }
+        out.push(message.into_vec())
+    }
+    out
+}
+
+/// Checks `messages` in order, as the reply to `request`: whether all are covered by signatures.
+priv fn check_messages(request: [u8], messages: Vec<Vec<u8>>, now: u64) -> bool fails { Fault, NameError, Rejected, std.NotFound } {
+    let check = ReplyCheck.new(primary_key()?, read_query(request)?.tsig ?? fail std.NotFound {})
+    for m in messages { check.accept(m, read_reply(m)?.tsig, now)? }
+    check.is_complete()
+}
+
+priv fn is_refused(request: [u8], messages: Vec<Vec<u8>>, now: u64) -> bool {
+    let whole: Option<bool> = try check_messages(request, messages, now)
+    whole != .Some(true)
+}
+
+priv fn is_addable(copy: CopiedZone) -> bool needs { CopiedZones } {
+    let added: Option<()> = try CopiedZones.add(copy)
+    added is .Some(_)
+}
+
+test "a copied zone is taken only with good signatures on every message" {
+    let request = sign_request(write_question(7, Name.parse("example.com.", Name.root())?, .Axfr), primary_key()?, SENT_AT)?
+    let whole = signed_messages(request, [true, true, false, false, true])?
+    assert check_messages(request, whole, SENT_AT + 5)?
+    assert is_refused(request, whole, SENT_AT + 1000)
+    // Cut short, one left out, two swapped, one repeated.
+    for order in [[0u64, 1, 2].to_vec(), [0u64, 2, 3, 4].to_vec(), [0u64, 1, 3, 2, 4].to_vec(), [0u64, 1, 1, 2, 3, 4].to_vec(), [1u64].to_vec(), [2u64].to_vec()] {
+        let some: Vec<Vec<u8>> = order.map { i => whole[i].clone() }
+        assert is_refused(request, some, SENT_AT)
+    }
+    // One byte changed, in each message: the last byte of its address.
+    for i in 0..whole.len() {
+        let changed = whole.clone()
+        let at = read_reply(changed[i])?.tsig
+        let end = if at is .Some(t) { t.start - 1 } else { changed[i].len() - 1 }
+        changed[i][end] = changed[i][end] ^ 1
+        assert is_refused(request, changed, SENT_AT)
+    }
+    let other = sign_request(write_question(7, Name.parse("example.com.", Name.root())?, .Axfr), primary_key()?, SENT_AT + 1)?
+    assert is_refused(other, whole, SENT_AT)
+}
+
+test "replies are read, and damaged ones refused" {
+    let query = read_query(test_query("example.com.", .Axfr)?)?
+    let records: Vec<Record> = [Record { owner: query.question.name.clone(), ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(1)) }]
+    let next: u64 = 0
+    let message = write_transfer(query, records, mut next) ?? fail std.NotFound {}
+    let reply = read_reply(message)?
+    assert reply.answers == records && reply.code == 0 && reply.tsig is .None
+    for length in 0..message.len() { assert (try read_reply(message[..length])) is .Err(_) }
+    // A question is no reply.
+    assert (try read_reply(test_query("example.com.", .Axfr)?)) is .Err(_)
+}
+
+test "a copy changes only from its primary, and is dropped when that is gone" {
+    provide { TestHost, sql.sqlite.Memory } {
+        prepare_store()?
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let origin = Name.parse("example.com.", Name.root())?
+        let key = primary_key()?
+        let records = Catalog.load("zones", Catalog.empty())?.zone(origin) ?? fail std.NotFound {}
+        let all = records.records()
+        provide { UpdateTurn.Live, UpdateKeys.None, Zones.Database(true), CopiedZones.Stored } {
+            let copy = CopiedZone { origin: origin.clone(), primary: std.sys.SocketAddr.parse("192.0.2.1:53")?, key: .Some(key.name.clone()), good_at_ms: 0 }
+            // A copy of a zone that nobody asked for.
+            assert (try Zones.edit(origin, .Copy { records: all.clone() }, false, "test")) == .Err(EditError.NoZone)
+            CopiedZones.add(copy)?
+            assert !is_addable(copy)
+            assert Zones.edit(origin, .Copy { records: all.clone() }, false, "test")?.added == all.len()
+            assert (try Zones.edit(origin, .Delete, false, "test")) == .Err(EditError.Copied)
+            assert (try Zones.edit(origin, .Change { remove: [], add: [all[1].clone()] }, false, "test")) == .Err(EditError.Copied)
+            // Nor does a zone file replace it.
+            assert seed_store("zones", true)?.kept == 1
+            assert Zones.edit(origin, .Expire, false, "test")?.removed == all.len()
+            let _ = Zones.edit(origin, .Copy { records: all.clone() }, false, "test")?
+            CopiedZones.remove(origin)?
+            assert (try Zones.edit(origin, .Copy { records: all.clone() }, false, "test")) == .Err(EditError.NoZone)
+            // Now it is a zone of our own, which a copy must not replace.
+            assert !is_addable(copy)
+            assert Zones.edit(origin, .Delete, false, "test")?.removed == all.len()
+        }
+    }
+}
+
+test "a zone is looked at when due, by one task at a time, and again after a notice" {
+    provide { TestHost, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { UpdateKeys.None, CopiedZones.Stored } {
+            let origin = Name.parse("example.com.", Name.root())?
+            CopiedZones.add(CopiedZone { origin: origin.clone(), primary: std.sys.SocketAddr.parse("192.0.2.1:53")?, key: .None, good_at_ms: 0 })?
+            assert CopiedZones.take_due(1000) is .Some(_) && CopiedZones.take_due(1000) is .None
+            assert CopiedZones.finish(origin, 1000, "", 3600)
+            assert CopiedZones.take_due(3_600_999) is .None
+            let from = std.sys.SocketAddr.parse("192.0.2.1:9999")?
+            let stranger = std.sys.SocketAddr.parse("192.0.2.9:53")?
+            let notice = write_notify(5, origin)
+            assert answer_notify(notice, .Some(stranger), .Udp).1 == .Refused && CopiedZones.take_due(2000) is .None
+            assert answer_notify(notice, .None, .Tcp).1 == .Refused
+            assert answer_notify(notice, .Some(from), .Udp).1 == .NoError
+            assert CopiedZones.take_due(2000) is .Some(_)
+            // One that comes during the look is not lost.
+            assert answer_notify(notice, .Some(from), .Udp).1 == .NoError
+            assert !CopiedZones.finish(origin, 2000, "", 3600)
+            assert CopiedZones.take_due(2000) is .Some(_)
+            assert CopiedZones.finish(origin, 3000, "silent", 1) && !CopiedZones.finish(origin, 3000, "silent", 1)
+            // Never more often than twice a minute.
+            assert CopiedZones.take_due(32_999) is .None && CopiedZones.take_due(33_000) is .Some(_)
+        }
+    }
+}

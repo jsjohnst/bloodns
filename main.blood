@@ -67,9 +67,7 @@ priv fn read_secondaries(text: Option<str>) -> Vec<Secondary> fails { Stop } {
         if item.is_empty() { continue }
         let split: Option<std.text.Pair> = try std.text.split_once(item, "@")
         let place = if split is .Some(p) { p.after.clone() } else { item.clone() }
-        let whole: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(place)
-        let bare: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(place, 53)
-        let address = whole ?? bare ?? fail Stop { message: "--notify needs addresses such as 192.0.2.53 or KEY@192.0.2.53:5300, not `$item`" }
+        let address = parse_server(place) ?? fail Stop { message: "--notify needs addresses such as 192.0.2.53 or KEY@192.0.2.53:5300, not `$item`" }
         let key: Option<Name> = if split is .Some(p) { .Some(Name.parse(p.before, Name.root()) ?? fail Stop { message: "--notify: bad key name `${p.before}`" }) } else { .None }
         found.push(Secondary { address, key })
     }
@@ -120,7 +118,7 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
     }
 }
 
@@ -131,7 +129,7 @@ priv fn serve(options: Options, info: ServerInfo)
 {
     let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, CopiedZones.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
         return
     }
     try { serve_database(path, options, plan, info)? } catch {
