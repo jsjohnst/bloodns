@@ -56,6 +56,7 @@ It writes the TypeScript types to `web/src/props.ts` and the built files to `adm
 `fleet/` is small enough to read in one go:
 
 - `noise.blood` is the encryption, tested with published vectors, and `link.blood` cuts messages into encrypted frames.
+- `gate.blood` holds callers until they have said the first words of the handshake, so that strangers do not take the places of nodes.
 - `sync.blood` says what is sent: whole zones at first, and then the records that went in and out. The node puts all changes of one round in force at once. Each zone comes with a digest of the result; if a node ends up with something else, it hangs up, calls again and gets that zone whole.
 - `manager.blood` waits for the next set of zones, sends each node what is new to it, and waits for it to say that it serves them. If a node is slow, several changes become one round.
 - `node.blood` calls the manager, serves the zones it got, and drops those that have expired.

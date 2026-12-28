@@ -7,9 +7,11 @@ In Fleet mode, the servers that answer DNS are separate from the one where you m
 
 ![You edit zones at the manager. It sends each change to three nodes, which answer resolvers from memory](images/fleet.svg)
 
-The manager sends each change to all connected nodes as soon as it is saved. It takes milliseconds to get there, but there is no moment at which all nodes switch together: for that time, two of them can give different answers. If the manager is down, the nodes go on answering with the zones they have, and catch up when it is back.
+The manager sends each change to all connected nodes as soon as it is saved. It usually takes milliseconds to get there. The nodes do not wait for each other, so for that time two of them can give different answers (eventual consistency). On each node, a change to several zones takes effect at once. If the manager is down, the nodes go on answering with the zones they have, and catch up when it is back.
 
 This page sets up a manager and three nodes for real traffic. [Compare the modes](README.md#three-ways-to-run-it) first if you are not sure that you need them: one server in Live mode does everything else that a fleet does.
+
+> **Early software.** Neither Blood nor bloodns has been tried by many people yet. Read [Going public](security.md) before you put a real domain on a fleet.
 
 ## Try it on a Mac
 
@@ -31,7 +33,7 @@ Change a record under **Zones** and ask again. Then stop the manager with `conta
 
 ## Set up four machines
 
-You need the `bloodns` program on each. The manager can be small and does not have to be reachable from the internet, except by the nodes. Put the nodes in different places: they are your name servers.
+You need the `bloodns` program on each, [built from source](getting-started.md#directly-on-your-machine) for that kind of machine, or the container image. The manager can be small and does not have to be reachable from the internet, except by the nodes. Put the nodes in different places: they are your name servers.
 
 | Machine | Runs | Open to |
 | --- | --- | --- |

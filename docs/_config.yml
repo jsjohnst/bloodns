@@ -1,7 +1,7 @@
 # The website: https://jsjohnst.github.io/bloodns/
 # GitHub Pages builds it from the Markdown in this directory. _data/nav.yml has the order of the pages.
 title: bloodns
-description: An authoritative DNS server that you can see into, edit in the browser and undo.
+description: An authoritative DNS server for one machine or a fleet. Zone files or a web interface, with DNSSEC, dynamic updates and zone transfers built in.
 url: https://jsjohnst.github.io
 baseurl: /bloodns
 repository: jsjohnst/bloodns

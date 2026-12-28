@@ -72,6 +72,13 @@ img { max-width: 100%; height: auto; }
 .fit h3 { margin: 0 0 .5rem; font-size: 1.15rem; }
 .fit ul { margin: 0; padding-left: 1.2rem; }
 .fit li { margin-bottom: .45rem; }
+.plain > p { max-width: 44rem; margin: 0 0 1.6rem; }
+.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem 2.5rem; margin-bottom: 1.4rem; }
+.modes > div { display: grid; grid-template-rows: subgrid; grid-row: span 3; gap: .8rem; border-top: 3px solid var(--arterial); padding-top: .9rem; }
+.modes h3 { margin: 0; font-size: 1.4rem; line-height: 1.2; font-weight: 750; }
+.modes p, .modes pre { margin: 0; }
+.modes pre { white-space: pre-wrap; font-size: .8125rem; padding: .7rem .85rem; }
+.fit p { margin: 0; }
 footer { margin-top: 6rem; border-top: 1px solid var(--rule); color: var(--quiet); }
 footer .wide { display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding-top: 1.5rem; padding-bottom: 2.5rem; }
 
@@ -117,9 +124,11 @@ footer .wide { display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding-top: 1.5
 
 @media (max-width: 72rem) { .manual { grid-template-columns: 14.5rem minmax(0, 1fr); } .here { display: none; } }
 @media (max-width: 56rem) {
-  .hero .wide, .job, .run .wide, .fit { grid-template-columns: minmax(0, 1fr); }
+  .hero .wide, .job, .run .wide, .fit, .modes { grid-template-columns: minmax(0, 1fr); }
   .label { max-width: 27rem; }
   .job { padding-top: 4rem; }
+  .modes > div { display: block; grid-row: auto; }
+  .modes pre, .modes h3 { margin-bottom: .8rem; }
   .manual { grid-template-columns: minmax(0, 1fr); padding-top: 1.25rem; }
   .side details { border: 1px solid var(--rule); border-radius: 4px; padding: .6rem .9rem; margin-bottom: 1.75rem; }
   .side summary { display: block; cursor: pointer; font-weight: 600; }

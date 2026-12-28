@@ -6,16 +6,16 @@ title: bloodns
 <!doctype html>
 <html lang="en">
 <head>
-<title>bloodns: an authoritative DNS server with an undo button</title>
-{% include head.html title="bloodns: an authoritative DNS server with an undo button" about=site.description %}
+<title>bloodns: authoritative DNS server</title>
+{% include head.html title="bloodns: authoritative DNS server" about=site.description %}
 </head>
 <body>
 {% include top.html %}
 <main id="main">
 <section class="hero"><div class="wide">
   <div>
-    <h1>Your own name server, with an undo button</h1>
-    <p>bloodns answers for your domains. Edit records in the browser, take back mistakes, sign zones with DNSSEC, and see every question that comes in. It is one program with one database file.</p>
+    <h1>Authoritative DNS, from one server to a fleet</h1>
+    <p>bloodns publishes your domains from zone files, from a database with a web interface, or from a group of servers run by one manager. DNSSEC, dynamic updates and zone transfers are built in.</p>
     <div class="go"><a class="button" href="{{ '/docs/getting-started/' | relative_url }}">Get started</a> <a href="https://github.com/{{ site.repository }}">Source on GitHub</a></div>
   </div>
   <div class="label" role="group" aria-label="Pick a record type to see what bloodns answers">
@@ -30,39 +30,82 @@ example.com.  3600  IN  A  192.0.2.80</pre>
 </div></section>
 
 <div class="wide first-shot">
-  {% include shot.html name="overview" alt="The overview of the admin page: totals of queries, zones and records, and charts of queries, names not found, errors and rate limited replies over the last hour" %}
-  <p class="caption">The admin page comes with the server. Nothing to install beside it.</p>
+  {% include shot.html name="overview" alt="The overview of the web interface: totals of queries, zones and records, and charts of queries, names not found, errors and rate limited replies over the last hour" %}
 </div>
 
 <div class="wide">
-<section class="job">
-  <div>
-    <h2>Change a record without holding your breath</h2>
-    <p>Every change is checked as a whole before it is served. If a zone would break, nothing happens and you are told why.</p>
-    <p>And if it was good but wrong, choose <strong>Undo</strong>. The history says what changed and whether a person, a script or a router did it. Undo takes back a single change and leaves later ones alone, or tells you if they overlap.</p>
-    <p><a href="{{ '/docs/database/' | relative_url }}">Editing and history</a></p>
+<section class="plain">
+  <h2>Three ways to run it</h2>
+  <p>Each is the same program, started with different options. You can start with one and move to the next without setting up your zones again.</p>
+  <div class="modes">
+    <div>
+      <h3>Static</h3>
+      <pre>bloodns --zones /etc/zones</pre>
+      <p>Serves a directory of zone files and needs nothing else. Keep the files in Git, and reload when they change. The web interface shows zones, queries and traffic, but does not edit the files.</p>
+    </div>
+    <div>
+      <h3>Live</h3>
+      <pre>bloodns --db dns.db</pre>
+      <p>Keeps zones in an SQLite file and lets you edit them in the browser, through an API or with dynamic updates. Adds history, undo and DNSSEC. Runs as a single container.</p>
+    </div>
+    <div>
+      <h3>Fleet</h3>
+      <pre>bloodns --db dns.db --fleet 10.0.0.1:8055
+bloodns --join 10.0.0.1:8055</pre>
+      <p>Separates management from serving. One manager has everything that Live has. Up to 32 nodes answer DNS from memory, and write nothing to disk.</p>
+    </div>
   </div>
-  <figure>
-    {% include shot.html name="zone" alt="The page of the zone example.com, with its records and buttons to add, edit, delete, import and export them" %}
-    {% include shot.html name="changes" alt="The list of changes to example.com, with one opened to show the records that went in and out, and an Undo button on each" %}
-  </figure>
+  <p><a href="{{ '/docs/' | relative_url }}#three-ways-to-run-it">Compare them in detail</a></p>
 </section>
 
 <section class="job">
   <div>
-    <h2>DNSSEC in one click, and the careful part spelled out</h2>
-    <p>Choose <strong>Sign this zone</strong> and give the DS record to your registrar. bloodns makes the key, signs, and renews the signatures every week.</p>
-    <p>With a login set up, backups include the keys, encrypted for your password. The manual covers how to stop signing without taking your domain down.</p>
-    <p><a href="{{ '/docs/dnssec/' | relative_url }}">How signing works</a></p>
+    <h2>Run several DNS servers from one place</h2>
+    <p>The manager sends each change to every node as soon as it is saved. New zones and signing keys go the same way, so there is nothing to set up per zone on a node.</p>
+    <p>The nodes do not wait for each other, so for a moment two of them can give different answers (eventual consistency). While the manager is down, they go on answering, and catch up when it returns.</p>
+    <p>The Fleet page shows each node as it is now: whether it has the latest zones, how much it answers and how fast, and any faults.</p>
+    <p><a href="{{ '/docs/fleet/' | relative_url }}">How to set up a manager and three nodes</a></p>
+  </div>
+  <figure>{% include shot.html name="fleet" alt="The Fleet page: three nodes, all in sync, each with its queries per second, a chart of the last hour, the delay of the last change and its uptime" %}</figure>
+</section>
+
+<section class="plain">
+  <h2>Fleet measurements</h2>
+  <p>One manager and three nodes on an Apple M5 Max, without a network in between. <a href="{{ '/docs/fleet/' | relative_url }}#how-much-it-can-take">What was measured, and how</a></p>
+  <table class="spec">
+    <tr><th>A change</th><td>saved in 3 ms, and served by all three nodes 3 ms later. With a million records in 901 zones, saved in 0.12 s and served 53 ms later</td></tr>
+    <tr><th>A restarted node is ready</th><td>about 1 second after its start, with that million records loaded</td></tr>
+    <tr><th>One node answers</th><td>1.3 million queries a second, or 1 million in a zone signed with DNSSEC</td></tr>
+    <tr><th>Memory for a million records</th><td>0.6 to 0.8 GB on each node</td></tr>
+  </table>
+</section>
+
+<section class="job">
+  <div>
+    <h2>Edit zones while they are being served</h2>
+    <p>A change is checked against the whole zone before it is served. One that would break the zone is refused, with the reason.</p>
+    <p>The history lists every change with who made it and which records went in and out. Any of them can be undone on its own, as long as no later change touched the same records.</p>
+    <p><a href="{{ '/docs/database/' | relative_url }}">Editing and history</a></p>
+  </div>
+  <figure>{% include shot.html name="zone" alt="The page of the zone example.com, with its records and buttons to add, edit, delete, import and export them" %}
+    {% include shot.html name="changes" alt="The list of changes to example.com, with one opened to show the records that went in and out, and an Undo button on each" %}</figure>
+</section>
+
+<section class="job">
+  <div>
+    <h2>DNSSEC</h2>
+    <p>Sign a zone with one button and give its DS record to your registrar. Signatures are made when they are needed, with ECDSA P-256, and are renewed every week.</p>
+    <p>Backups include the keys, encrypted with the password of the web interface.</p>
+    <p><a href="{{ '/docs/dnssec/' | relative_url }}">Signing a zone</a></p>
   </div>
   <figure>{% include shot.html name="dnssec" alt="The DNSSEC part of a zone's page, with the DS and DNSKEY records for the registrar" %}</figure>
 </section>
 
 <section class="job">
   <div>
-    <h2>Machines can keep their own addresses up to date</h2>
-    <p>Give a laptop or a script a key that may change one name and nothing else. Give your router a password for its Dynamic DNS page. Each works for its own names only, and you can take it back at any time.</p>
-    <p>Reverse records follow by themselves.</p>
+    <h2>Dynamic updates</h2>
+    <p>Hosts and scripts can change their own records with <code>nsupdate</code> and a TSIG key (RFC 2136). Routers can use the Dynamic DNS protocol that most of them support.</p>
+    <p>Each key or password is limited to the names you choose, and can be revoked at any time. Reverse records follow the addresses.</p>
     <p><a href="{{ '/docs/dynamic-dns/' | relative_url }}">Dynamic DNS</a></p>
   </div>
   <figure>{% include shot.html name="access" alt="The Access page, with keys that may change or copy certain names, and a router host with the address it last sent" %}</figure>
@@ -70,9 +113,9 @@ example.com.  3600  IN  A  192.0.2.80</pre>
 
 <section class="job">
   <div>
-    <h2>Works with the servers you have</h2>
-    <p>Other name servers can copy zones from bloodns and are told when one changes. bloodns can also copy zones from them, and take over for good if the old server is gone. Both ways are tested with BIND and Knot.</p>
-    <p>Zone files go in, and zone files come out. You can leave whenever you like.</p>
+    <h2>Zone transfers in both directions</h2>
+    <p>BIND, Knot and other servers can copy zones from bloodns, and are notified when one changes. bloodns can copy zones from them too. Transfers from bloodns are always signed with TSIG.</p>
+    <p>Zones are imported from standard zone files, and backups and exports are zone files again.</p>
     <p><a href="{{ '/docs/secondaries/' | relative_url }}">Secondaries</a></p>
   </div>
   <figure>{% include shot.html name="zones" alt="The Zones page, listing zones in the database, one signed and one copied from another server, with the state of each" %}</figure>
@@ -80,9 +123,9 @@ example.com.  3600  IN  A  192.0.2.80</pre>
 
 <section class="job">
   <div>
-    <h2>See what is being asked</h2>
-    <p>Watch the last 200 questions as they come in, with the answer and the time it took. Look up a name to see what a client would be told.</p>
-    <p>For the long run there are Prometheus metrics, ready-made alerts and a Grafana dashboard.</p>
+    <h2>Monitoring</h2>
+    <p>The web interface lists the latest queries with their replies, and charts up to a week of traffic. A lookup shows what a client would be told about any name.</p>
+    <p>There are metrics for Prometheus, with alert rules and a Grafana dashboard to start from.</p>
     <p><a href="{{ '/docs/monitoring/' | relative_url }}">Monitoring</a></p>
   </div>
   <figure>{% include shot.html name="queries" alt="The Queries page, with the answer to a lookup and a live list of recent queries" %}</figure>
@@ -91,8 +134,8 @@ example.com.  3600  IN  A  192.0.2.80</pre>
 
 <section class="run"><div class="wide">
   <div>
-    <h2>Try it on your Mac</h2>
-    <p>This builds bloodns in a container and serves the example zones. The <a href="{{ '/docs/getting-started/' | relative_url }}">guide</a> goes on to a zone of your own.</p>
+    <h2>Try it on a Mac</h2>
+    <p>This builds the container image and serves the example zones. <a href="{{ '/docs/getting-started/' | relative_url }}">Get started</a> continues with a zone of your own, and covers running it without a container.</p>
   </div>
 <pre>brew install container &amp;&amp; container system start
 git clone https://github.com/{{ site.repository }}.git &amp;&amp; cd bloodns
@@ -107,32 +150,25 @@ open http://127.0.0.1:8053</pre>
 
 <div class="wide">
 <section class="plain">
-  <h2>Is it for you?</h2>
+  <h2>Before you depend on it</h2>
   <div class="fit">
-    <div><h3>A good fit</h3><ul>
-      <li>A home network or a lab with names of its own</li>
-      <li>Learning how DNS works, with a server that shows you</li>
-      <li>Reading a complete program in the <a href="https://blood-lang.org">Blood language</a></li>
-    </ul></div>
-    <div><h3>Not yet, or not at all</h3><ul>
-      <li>A domain that you cannot do without. Both Blood and bloodns are young, and Blood says that it is not ready for production</li>
-      <li>Looking up other people's names. It only answers for your own zones</li>
-      <li>Different answers for different clients</li>
-    </ul></div>
+    <div><h3>It is early software</h3><p>bloodns is written in <a href="https://blood-lang.org">Blood</a>, a new language whose authors say that it is not ready for production. Use bloodns at home, in a lab or to learn, and not yet for a domain that has to work.</p></div>
+    <div><h3>What it does not do</h3><p>It answers for your own zones only, and is not a resolver for looking up other names. It gives every client the same answer: there are no views, and no answers by location.</p></div>
   </div>
 </section>
 
 <section class="plain">
-  <h2>Everything it does</h2>
+  <h2>Specifications</h2>
   <table class="spec">
-    <tr><th>Zones</th><td>Standard zone files, or an SQLite database that you edit while it runs. Reload without dropping a query. <a href="{{ '/docs/zones/' | relative_url }}">Zones</a></td></tr>
+    <tr><th>Zones</th><td>Standard zone files, or an SQLite database that is edited while the server runs. Reloads drop no queries. <a href="{{ '/docs/zones/' | relative_url }}">Zones</a></td></tr>
     <tr><th>Record types</th><td>A, AAAA, ALIAS, CAA, CNAME, DNAME, DS, HTTPS, MX, NAPTR, NS, PTR, SOA, SRV, SSHFP, SVCB, TLSA and TXT, wildcards, and any other type as bytes. <a href="{{ '/docs/zones/' | relative_url }}#record-types">Record types</a></td></tr>
-    <tr><th>Editing</th><td>In the browser, over an HTTP API, or by importing zone files, which you can try first with a dry run. History and undo. <a href="{{ '/docs/api/' | relative_url }}">API</a></td></tr>
-    <tr><th>Dynamic DNS</th><td>Signed updates (RFC 2136, RFC 8945) and the protocol that routers speak. <a href="{{ '/docs/dynamic-dns/' | relative_url }}">Dynamic DNS</a></td></tr>
-    <tr><th>Other servers</th><td>Zone transfers and notices in both directions, always signed when others copy from here. <a href="{{ '/docs/secondaries/' | relative_url }}">Secondaries</a></td></tr>
-    <tr><th>DNSSEC</th><td>ECDSA P-256 with NSEC, signed as needed and renewed weekly. <a href="{{ '/docs/dnssec/' | relative_url }}">DNSSEC</a></td></tr>
-    <tr><th>Backups</th><td>On a schedule, as zone files that any DNS server can read. <a href="{{ '/docs/backups/' | relative_url }}">Backups</a></td></tr>
-    <tr><th>Protection</th><td>Rate limited UDP replies, a login for people, tokens for programs, and no address open to others by default. <a href="{{ '/docs/security/' | relative_url }}">Going public</a></td></tr>
+    <tr><th>Editing</th><td>In the browser, over an HTTP API, or by importing zone files. Dry runs, history and undo. <a href="{{ '/docs/api/' | relative_url }}">API</a></td></tr>
+    <tr><th>Fleet</th><td>One manager and up to 32 nodes. Changes are sent over encrypted connections (Noise, a key for each node) and applied as they arrive. Eventually consistent. <a href="{{ '/docs/fleet/' | relative_url }}">Fleet</a></td></tr>
+    <tr><th>Dynamic DNS</th><td>Signed updates (RFC 2136, RFC 8945) and the protocol of common routers. <a href="{{ '/docs/dynamic-dns/' | relative_url }}">Dynamic DNS</a></td></tr>
+    <tr><th>Other servers</th><td>Zone transfers (AXFR) and NOTIFY in both directions. <a href="{{ '/docs/secondaries/' | relative_url }}">Secondaries</a></td></tr>
+    <tr><th>DNSSEC</th><td>ECDSA P-256 with NSEC, signed on demand and renewed weekly. <a href="{{ '/docs/dnssec/' | relative_url }}">DNSSEC</a></td></tr>
+    <tr><th>Backups</th><td>On a schedule, as standard zone files. <a href="{{ '/docs/backups/' | relative_url }}">Backups</a></td></tr>
+    <tr><th>Protection</th><td>Rate limits on UDP replies, a login for people and tokens for programs. Listens on the local machine only, unless told otherwise. <a href="{{ '/docs/security/' | relative_url }}">Going public</a></td></tr>
     <tr><th>Runs on</th><td>macOS on Apple silicon, and arm64 Linux in an <a href="https://github.com/apple/container">Apple container</a>. The tests also run on x86-64 Linux.</td></tr>
   </table>
 </section>
