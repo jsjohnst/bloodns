@@ -1,0 +1,25 @@
+# A node of a fleet: /etc/systemd/system/bloodns-node.service
+# It answers DNS on port 53 from memory, and writes nothing to disk. Put its key, from the Fleet page of the manager,
+# into /etc/bloodns/node.key, and the address of the manager here.
+[Unit]
+Description=bloodns fleet node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=MANAGER=manager.example.net:8055
+ExecStart=/usr/local/bin/bloodns --join ${MANAGER} --join-key-file ${CREDENTIALS_DIRECTORY}/node.key \
+    --listen 0.0.0.0:53 --admin 127.0.0.1:8053
+Restart=always
+RestartSec=1
+DynamicUser=yes
+LoadCredential=node.key:/etc/bloodns/node.key
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
