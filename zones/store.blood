@@ -1,0 +1,325 @@
+/// Zones kept in SQLite. Record data is stored as zone file text with absolute names, so the tables
+/// can be read and mended with ordinary tools.
+namespace bloodns
+
+/// The database holds the zones, or the operation on it failed.
+@derive(Eq, Show)
+pub struct StoreError {
+    pub message: str,
+}
+
+/// Rows read at once. The SQLite library cannot return everything in a big database in one result.
+priv const PAGE_ROWS: u64 = 10_000
+
+@derive(sql.Row)
+priv struct StoredZone {
+    id: i64,
+    name: Vec<u8>,
+}
+
+/// The zone's name in this server's spelling, whatever the case of the one stored.
+priv fn StoredZone.origin(z: StoredZone) -> str {
+    let text = std.text.from_utf8_lossy(z.name)
+    let name = Name.parse(text, Name.root()) catch {
+        NameError.EmptyLabel | NameError.LabelTooLong | NameError.NameTooLong | NameError.BadEscape | NameError.Truncated => return text,
+    }
+    name.text()
+}
+
+/// A row as bytes, so that one with a value of the wrong kind can still be read past.
+@derive(sql.Row)
+priv struct StoredRecord {
+    id: i64,
+    zone_id: i64,
+    owner: Vec<u8>,
+    ttl: Vec<u8>,
+    record_type: Vec<u8>,
+    data: Vec<u8>,
+}
+
+priv fn StoredRecord.parse(r: StoredRecord) -> Record fails { Fault } {
+    let owner = read_column("owner", r.owner)?
+    let type_text = read_column("type", r.record_type)?
+    let ttl_text = read_column("ttl", r.ttl)?
+    let ttl = parse_ttl(ttl_text) ?? fail Fault { message: "$owner $type_text: bad TTL `$ttl_text`" }
+    parse_record(Name.root(), owner, ttl, type_text, read_column("data", r.data)?) catch {
+        Fault { message } => fail Fault { message: "$owner $type_text: $message" },
+    }
+}
+
+priv fn read_column(name: str, bytes: Vec<u8>) -> str fails { Fault } {
+    std.text.from_utf8(bytes) ?? fail Fault { message: "a record's $name is not text" }
+}
+
+priv fn zones_query() -> sql.Query { sql"SELECT id, CAST(name AS BLOB) AS name FROM zones ORDER BY name" }
+
+/// The next [[PAGE_ROWS]] rows of any zone after the row `after`.
+priv fn page_query(after: i64) -> sql.Query {
+    sql"SELECT id, zone_id, CAST(owner AS BLOB) AS owner, CAST(ttl AS BLOB) AS ttl, CAST(type AS BLOB) AS record_type, CAST(data AS BLOB) AS data FROM records WHERE id > $after ORDER BY id LIMIT ${PAGE_ROWS.to_i64()}"
+}
+
+/// Creates or updates the tables.
+pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    // An edit that was confirmed must survive a power cut.
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "zones", up: "CREATE TABLE zones(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)" },
+        sql.Migration {
+            version: 2,
+            name: "records",
+            up: "CREATE TABLE records(id INTEGER PRIMARY KEY, zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE, owner TEXT NOT NULL, ttl INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(zone_id, owner, type, data))",
+        },
+    ])?
+}
+
+/// Reads every zone. One whose rows no longer make a valid zone keeps what `previous` had for it.
+priv fn load_store(previous: Catalog) -> Catalog needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let zones = zones_query().query_as<StoredZone>()?
+    let places: Map<i64, u64> = Map.new()
+    let records: Vec<Vec<Record>> = []
+    let faults: Vec<Option<str>> = []
+    for i in 0..zones.len() {
+        places.insert(zones[i].id, i)
+        records.push([])
+        faults.push(.None)
+    }
+    let after: i64 = i64.MIN
+    loop {
+        let page = page_query(after).query_as<StoredRecord>()?
+        for row in page {
+            after = row.id
+            let i = places.get_cloned(row.zone_id) ?? continue
+            match (try row.parse()) {
+                .Ok(record) => records[i].push(record),
+                .Err(fault) => if faults[i] is .None { faults[i] = .Some(fault.message) },
+            }
+        }
+        if page.len() < PAGE_ROWS { break }
+    }
+    let catalog = Catalog.empty()
+    let i: u64 = 0
+    for rows in move records {
+        let source = store_source(zones[i].origin())
+        let loaded_at_ms = std.time.wall_ns() / 1_000_000
+        match (try build_stored(source, move rows, faults[i])) {
+            .Ok(zone) => catalog.add(ZoneFile { file: source, loaded_at_ms, state: .Current { zone } }),
+            .Err(error) => catalog.add(previous.fall_back(source, loaded_at_ms, error)),
+        }
+        i += 1
+    }
+    catalog
+}
+
+/// What the admin interface shows as the place a stored zone came from.
+priv fn store_source(zone: str) -> str { "database: $zone" }
+
+priv fn build_stored(source: str, move records: Vec<Record>, fault: Option<str>) -> Zone fails { ZoneError } {
+    if fault is .Some(message) { fail ZoneError { at: source.clone(), message: message.clone() } }
+    let zone = Zone.new(source, move records)?
+    if store_source(zone.origin.text()) != source {
+        fail ZoneError { at: source.clone(), message: "the SOA record is at ${zone.origin}" }
+    }
+    zone
+}
+
+/// Stores the change from `old` to `new` in one transaction. Without `old`, any rows the zone has are
+/// replaced: they may be there but broken.
+priv fn write_zone_rows(origin: Name, old: Option<Zone>, new: Option<Zone>) needs { sql.Db } fails { sql.Error } {
+    let name = origin.text()
+    let is_kept = old is .Some(_) && new is .Some(_)
+    let before = if is_kept { records_of(old) } else { [] }
+    let (added, removed) = difference(records_of(new), before)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let ids = [z.id for z in tx.query_as<StoredZone>(zones_query())? if z.origin() == name]
+        if is_kept && !ids.is_empty() {
+            let zone_id = ids[0]
+            remove_rows(mut tx, zone_id, removed, before.len())?
+            insert_rows(mut tx, zone_id, added)?
+            return
+        }
+        for id in ids { let _ = tx.exec(sql"DELETE FROM zones WHERE id = $id")? }
+        if new is .None { return }
+        let _ = tx.exec(sql"INSERT INTO zones(name) VALUES($name)")?
+        let zone_id = tx.scalar<i64>(sql"SELECT id FROM zones WHERE name = $name")?
+        insert_rows(mut tx, zone_id, records_of(new))?
+    })?
+}
+
+/// Deletes the rows of `removed` from a zone that had `count` records when it was loaded.
+priv fn remove_rows(mut tx: sql.Tx, zone_id: i64, removed: Vec<Record>, count: u64) needs { sql.Db } fails { sql.Error } {
+    let missed = false
+    for r in removed {
+        let deleted = tx.exec(sql"DELETE FROM records WHERE zone_id = $zone_id AND owner = ${r.owner.text()} AND type = ${r.data.record_type().text()} AND data = ${r.data.text()}")?
+        if deleted != 1 { missed = true }
+    }
+    let left = tx.scalar<i64>(sql"SELECT count(*) FROM records WHERE zone_id = $zone_id")?
+    if removed.is_empty() || !missed && left == (count - removed.len()).to_i64() { return }
+    // Someone wrote rows by hand. Find those that mean the same in another spelling, and leave the rest.
+    let gone: Map<str, bool> = Map.new()
+    for r in removed { gone.insert(record_key(r), true) }
+    let after: i64 = i64.MIN
+    loop {
+        let page = tx.query_as<StoredRecord>(page_query(after))?
+        for row in page {
+            after = row.id
+            if row.zone_id != zone_id { continue }
+            if (try row.parse()) is .Ok(record) && gone.contains(record_key(record)) {
+                let _ = tx.exec(sql"DELETE FROM records WHERE id = ${row.id}")?
+            }
+        }
+        if page.len() < PAGE_ROWS { return }
+    }
+}
+
+/// What makes a record the same one, whatever its TTL.
+priv fn record_key(r: Record) -> str { "${r.owner} ${r.data.record_type().text()} ${r.data.text()}" }
+
+priv fn insert_rows(mut tx: sql.Tx, zone_id: i64, records: Vec<Record>) needs { sql.Db } fails { sql.Error } {
+    for r in records {
+        let _ = tx.exec(sql"INSERT INTO records(zone_id, owner, ttl, type, data) VALUES($zone_id, ${r.owner.text()}, ${r.ttl}, ${r.data.record_type().text()}, ${r.data.text()}) ON CONFLICT(zone_id, owner, type, data) DO UPDATE SET ttl = excluded.ttl")?
+    }
+}
+
+/// Makes sure that `records` will read back from the database as they are.
+priv fn check_storable(records: Vec<Record>) fails { EditError } {
+    for r in records {
+        let back = parse_record(Name.root(), r.owner.text(), r.ttl, r.data.record_type().text(), r.data.text()) catch {
+            Fault { message } => fail .Invalid { message: "${r.text()} cannot be stored: $message" },
+        }
+        if back != r { fail .Invalid { message: "${r.text()} cannot be stored: it would read back as ${back.text()}" } }
+    }
+}
+
+/// What happened to each zone file at startup.
+@derive(Copy, Eq, Show)
+pub struct SeedSummary {
+    pub added: u64 = 0,
+    pub replaced: u64 = 0,
+    /// Already in the database, and left alone or the same.
+    pub kept: u64 = 0,
+    pub broken: u64 = 0,
+}
+
+/// Copies the zone files in `dir` into the database. Zones it already has are left alone, or with
+/// `overwrite` replaced, under a newer serial if they differ. A broken file changes nothing. Zones without a file are never touched.
+pub fn seed_store(dir: str, overwrite: bool) -> SeedSummary
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.Log }
+    fails { sql.Error, std.sys.IoError }
+{
+    let files = Catalog.load(dir, Catalog.empty())?
+    let stored = [z.origin() for z in zones_query().query_as<StoredZone>()?]
+    let before = load_store(Catalog.empty())?
+    let out = SeedSummary {}
+    for f in files.files {
+        if f.error() is .Some(error) {
+            out.broken += 1
+            std.Log.error("zone file not imported", [.Str("at", error.at), .Str("error", error.message)])
+        }
+        let .Some(zone) = f.zone() else { continue }
+        let origin = zone.origin.text()
+        let exists = stored.contains(origin)
+        if exists && !overwrite {
+            out.kept += 1
+            continue
+        }
+        let next = zone.to_owned()
+        if before.zone(zone.origin) is .Some(old) {
+            let following = zone.following(old) catch {
+                e => {
+                    let error = "$e"
+                    out.broken += 1
+                    std.Log.error("zone file not imported", [.Str("at", f.file), .Str("error", error)])
+                    continue
+                },
+            }
+            let .Some(newer) = move following else {
+                out.kept += 1
+                continue
+            }
+            next = newer
+        }
+        let serial = next.soa.serial
+        write_zone_rows(zone.origin, .None, .Some(next))?
+        if exists {
+            out.replaced += 1
+            std.Log.warn("zone file replaced the zone in the database", [.Str("file", f.file), .Str("zone", origin), .Uint("serial", serial.to_u64())])
+            continue
+        }
+        out.added += 1
+        std.Log.info("imported zone file", [.Str("file", f.file), .Str("zone", origin), .Uint("records", zone.record_count)])
+    }
+    out
+}
+
+/// Zones from the database, which can be edited.
+pub layer Zones.Database: Zones needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let active: Mutex<Shared<Catalog>> = open_store()?
+    defer close_catalog(move active)
+    /// Held for a whole edit or reload, so each one starts from the result of the last.
+    let writing: Mutex<()> = Mutex.new(())
+
+    fn current() -> Shared<Catalog> { active.with { held => held.share() } }
+
+    fn reload() -> CatalogSummary fails { StoreError } {
+        writing.with { _ =>
+            let old = active.with { held => held.share() }
+            defer Shared.release(move old)
+            let next = old.with { previous => try load_store(previous) } catch {
+                e => fail StoreError { message: "cannot read the database: $e" },
+            }
+            swap_catalog(active, move next)
+        }
+    }
+
+    fn edit(origin: Name, edit: ZoneEdit, dry_run: bool) -> EditSummary fails { EditError } {
+        if dry_run {
+            // Nothing is written, so do not hold up those who write.
+            let held = active.with { held => held.share() }
+            defer Shared.release(move held)
+            let (summary, _) = held.with { catalog => try edit_stored(catalog, origin, edit, true) }?
+            return summary
+        }
+        writing.with { _ =>
+            let held = active.with { held => held.share() }
+            defer Shared.release(move held)
+            let (summary, next) = held.with { catalog => try edit_stored(catalog, origin, edit, false) }?
+            if next is .Some(changed) { let _ = swap_catalog(active, move changed) }
+            summary
+        }
+    }
+
+    fn is_editable() -> bool { true }
+}
+
+priv fn open_store() -> Mutex<Shared<Catalog>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    Mutex.new(Shared.new(load_store(Catalog.empty())?))
+}
+
+/// Works out and stores an edit: its summary, and the catalog to serve if anything changed.
+priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: bool) -> (EditSummary, Option<Catalog>)
+    needs { sql.Db, std.sys.Clock }
+    fails { EditError }
+{
+    let old: Option<Zone> = if catalog.zone(origin) is .Some(zone) { .Some(zone.to_owned()) } else { .None }
+    let source = store_source(origin.text())
+    // A stored zone that never loaded can still be dropped.
+    let is_broken = old is .None && catalog.files.any({ f => f.file == source })
+    let new: Option<Zone> = if edit is .Delete && is_broken { .None } else { edit.apply(origin, old)? }
+    let (added, removed) = difference(records_of(new), records_of(old))
+    let summary = EditSummary {
+        added: added.len(),
+        removed: removed.len(),
+        serial: if new is .Some(zone) { zone.soa.serial } else { 0 },
+        warnings: if new is .Some(zone) { zone.warnings() } else { [] },
+    }
+    check_storable(added)?
+    // While a stale copy is served the rows are something else, so write them all.
+    let is_stored = catalog.files.any({ f => f.holds(origin) && f.error() is .None })
+    if dry_run || is_stored && new is .Some(_) && added.is_empty() && removed.is_empty() { return (summary, .None) }
+    write_zone_rows(origin, if is_stored { old } else { .None }, new) catch {
+        e => fail .Storage { message: "cannot write the database: $e" },
+    }
+    (summary, .Some(catalog.with_zone(source, origin, move new, std.time.wall_ns() / 1_000_000)))
+}
+
+priv fn records_of(zone: Option<Zone>) -> Vec<Record> { if zone is .Some(z) { z.records() } else { [] } }

@@ -2,7 +2,7 @@ namespace bloodns
 
 priv fn test_info() -> ServerInfo {
     let addresses = Addresses { dns: std.sys.SocketAddr.localhost(53), admin: std.sys.SocketAddr.localhost(80) }
-    ServerInfo { addresses, zone_dir: "zones", started_at_ms: 0 }
+    ServerInfo { addresses, zone_source: "zones", started_at_ms: 0 }
 }
 
 test "the admin interface reports, looks up and reloads" {
@@ -58,6 +58,64 @@ test "only an IP address or localhost is accepted as the host" {
         write_zone("example.com.zone", GOOD_ZONE)?
         provide { Zones.Directory("zones"), Telemetry.Live, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck } {
             assert http.call(.Get, "/api/status", "Host: evil.example").status == 421
+        }
+    }
+}
+
+priv const POST_HEADERS: str = "X-Requested-By: test\r\nContent-Type: application/json"
+
+priv fn view(name: str, ttl: u32, record_type: str, data: str) -> RecordView {
+    RecordView { name: name.clone(), ttl, record_type: record_type.clone(), data: data.clone() }
+}
+
+test "records are edited, checked and imported through the API" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let _ = seed_store("zones", false)?
+        provide { Zones.Database, Admin.Live(test_info()), Admin.Http.App, Admin.HostCheck, http.Call.Loopback } {
+            let api = Admin.Http.Client { base: "http://localhost" }
+            assert api.status()?.editable
+            let edit = RecordsEdit {
+                origin: "example.com", remove: [view("www", 60, "A", "192.0.2.80")], add: [view("www", 120, "A", "192.0.2.81")],
+                dry_run: false,
+            }
+            assert api.edit_records("test", edit)?.serial == 2
+            assert api.lookup("www.example.com", "A")?.answers == [view("www.example.com.", 120, "A", "192.0.2.81")]
+            // The same edit again finds its record gone.
+            let body = std.json.encode(edit)
+            assert http.call(.Post, "/api/records", POST_HEADERS, body).status == 409
+            // Without the header, nothing.
+            assert http.call(.Post, "/api/records", "Content-Type: application/json", body).status == 400
+            for bad in [view("www", 60, "A", "300.1.1.1"), view("www", 60, "CNAME", "ns"), view("a..b", 60, "A", "192.0.2.1"), view("www", 60, "SPF2", "x")] {
+                let refused = RecordsEdit { origin: "example.com", remove: [], add: [bad.clone()], dry_run: false }
+                assert http.call(.Post, "/api/records", POST_HEADERS, std.json.encode(refused)).status == 422
+            }
+
+            let text = "$$TTL 60\nm1 A 192.0.2.1\nm2 A 192.0.2.2\n"
+            let planned = api.import("test", ImportRequest { origin: "example.com", text: text.clone(), replace: false, dry_run: true })?
+            assert planned.serial == 3 && api.zone("example.com.")?.records.len() == 4
+            let _ = api.import("test", ImportRequest { origin: "example.com", text, replace: false, dry_run: false })?
+            assert api.zone("example.com.")?.records.len() == 6
+            let broken = ImportRequest { origin: "example.com", text: "a A x\nb 60 A y", replace: false, dry_run: false }
+            assert http.call(.Post, "/api/import", POST_HEADERS, std.json.encode(broken)).status == 422
+
+            let export = http.call(.Get, "/api/export?origin=example.com.")
+            assert export.status == 200
+            let _ = api.import("test", ImportRequest { origin: "example.net", text: GOOD_ZONE, replace: true, dry_run: false })?
+            assert api.status()?.summary.zones == 2
+            assert api.delete_zone("test", ZoneRequest { origin: "example.net" })?.serial == 0
+            assert http.call(.Post, "/api/delete-zone", POST_HEADERS, std.json.encode(ZoneRequest { origin: "example.net" })).status == 404
+        }
+    }
+}
+
+test "zones from files cannot be edited" {
+    provide { TestHost, Telemetry.Live } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Admin.Live(test_info()), Admin.Http.App } {
+            let body = std.json.encode(ZoneRequest { origin: "example.com" })
+            assert http.call(.Post, "/api/delete-zone", POST_HEADERS, body).status == 409
         }
     }
 }

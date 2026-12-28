@@ -131,6 +131,33 @@ pub fn RecordData.record_type(d: RecordData) -> RecordType {
     }
 }
 
+/// Whether `tag` is a valid CAA property tag (RFC 8659 §4.1).
+pub fn is_caa_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 255 { return false }
+    for i in 0..tag.len() { if !std.text.is_ascii_alnum(tag.byte(i)) { return false } }
+    true
+}
+
+/// The fewest bytes the data can take in a message, where most names shrink to a pointer.
+pub fn RecordData.least_bytes(d: RecordData) -> u64 {
+    match d {
+        .A(_) => 4,
+        .Aaaa(_) => 16,
+        .Ns(_) | .Cname(_) | .Ptr(_) => 2,
+        .Dname(target) => target.as_wire().len(),
+        .Soa(_) => 24,
+        .Mx { .. } => 4,
+        .Srv { target, .. } => 6 + target.as_wire().len(),
+        .Txt(strings) => {
+            let total: u64 = 0
+            for s in strings { total += 1 + s.len() }
+            total
+        },
+        .Caa { tag, value, .. } => 2 + tag.len() + value.len(),
+        .Raw { bytes, .. } => bytes.len(),
+    }
+}
+
 /// The host this record sends clients to, whose addresses belong in the additional section.
 pub fn RecordData.target(d: RecordData) -> Option<Name> {
     match d {
@@ -178,3 +205,6 @@ pub struct Record {
     pub ttl: u32,
     pub data: RecordData,
 }
+
+/// The record as one line of a zone file.
+pub fn Record.text(r: Record) -> str { "${r.owner} ${r.ttl} ${r.data.record_type().text()} ${r.data.text()}" }

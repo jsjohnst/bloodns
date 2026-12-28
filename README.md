@@ -3,8 +3,9 @@
 A small authoritative DNS server written in the [Blood](https://blood-lang.org) programming language.
 
 - Answers over UDP and TCP from zone files in the standard format (RFC 1035).
+- Or keeps its zones in an SQLite database, seeded from zone files, where you can edit them while the server runs.
 - Reloads its zones on `SIGHUP` without dropping queries. A broken file keeps its last good version in service.
-- Has a web page for zone status, records, recent queries, test lookups and reloads, with JSON and Prometheus endpoints.
+- Has a web page for zone status, recent queries and test lookups, and for editing and importing records, with JSON and Prometheus endpoints.
 - Runs in an [Apple container](https://github.com/apple/container) or directly on your machine.
 
 It does not resolve other people's names (no recursion), and offers no zone transfers, dynamic updates or DNSSEC signing.
@@ -12,7 +13,7 @@ It does not resolve other people's names (no recursion), and offers no zone tran
 > [!WARNING]
 > This is a basic server, and Blood itself is [early pre-alpha](https://github.com/anomalyco/blood#readme) and says not to use it in production. Use this to learn and experiment, and read [Limits](#limits) before exposing it to a network.
 
-**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
+**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
 
 ## Quick start
 
@@ -57,7 +58,9 @@ container rm bloodns           # once it is stopped
 
 To serve real clients, publish the standard port instead: `-p 53:5300/udp -p 53:5300/tcp`.
 
-**The admin interface has no login.** Publish its port on `127.0.0.1` only, as above. Other containers on the same container network, and your Mac, can also reach it at the container's own address. It answers only to an IP address or `localhost` in the URL, so that a hostile web page cannot reach it under a name of its own.
+This serves the zone files as they are, and nothing can change them over the network. To edit zones in the admin interface, use a [database](#database).
+
+**The admin interface has no login, and with a database it can change your zones.** Publish its port on `127.0.0.1` only, as above. Other containers on the same container network, and your Mac, can also reach it at the container's own address. It answers only to an IP address or `localhost` in the URL, so that a hostile web page cannot reach it under a name of its own.
 
 ## Run it directly
 
@@ -74,6 +77,9 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--zones DIR` | `zones` | directory of zone files |
+| `--db FILE` | | keep the zones in this SQLite database instead; see [Database](#database) |
+| `--seed` | | at startup, copy in zone files for zones the database lacks |
+| `--overwrite` | | at startup, copy in every zone file, replacing zones the database has |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
 | `--admin ADDR` | `127.0.0.1:8053` | admin interface address |
 | `--check` | | check the zone files, report problems and exit (status 1 if any is broken) |
@@ -99,11 +105,46 @@ www  IN A    192.0.2.80
 
 A zone needs one SOA record and at least one NS record at its top. Check your files before reloading with `./build/bloodns --check --zones DIR`. [`examples/zones`](examples/zones) has a fuller zone and a reverse one.
 
+## Database
+
+With `--db`, the zones live in an SQLite database, which is created if need be. Every change is checked as a zone file would be, saved, and then served at once.
+
+```sh
+./build/bloodns --db bloodns.db --seed --zones examples/zones
+```
+
+Zone files are read only at startup, and only if you ask:
+
+| Started with | A zone only in the files | A zone in both | A zone only in the database |
+| --- | --- | --- | --- |
+| `--db` | not served | database | database |
+| `--db --seed` | copied in | database | database |
+| `--db --overwrite` | copied in | **replaced by the file**, edits are lost | database |
+
+A broken zone file is logged and skipped. `--seed` is safe to leave on, but it brings back a zone that you deleted if its file is still there. Use `--overwrite` for one start, not permanently. A zone it replaces gets a serial newer than the one in the database.
+
+Each change moves the zone's serial forward, unless you set a newer one yourself. To back up, export zones from the admin page, or stop the server and copy the database.
+
+In a container, keep the database on a volume. A new volume belongs to root, so give it to the server's user once:
+
+```sh
+container volume create bloodns-data
+container run --rm --user root --entrypoint /bin/chown \
+  -v bloodns-data:/var/lib/bloodns bloodns bloodns /var/lib/bloodns
+
+container run -d --name bloodns \
+  -v "$PWD/examples/zones:/etc/bloodns/zones" -v bloodns-data:/var/lib/bloodns \
+  -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
+  -p 127.0.0.1:8053:8053/tcp \
+  bloodns --db /var/lib/bloodns/bloodns.db --seed --zones /etc/bloodns/zones \
+    --listen 0.0.0.0:5300 --admin 0.0.0.0:8053
+```
+
 ## Signals
 
 | Signal | Effect |
 | --- | --- |
-| `SIGHUP` | reload every zone file, and pick up added and removed ones |
+| `SIGHUP` | reload every zone file, and pick up added and removed ones; with `--db`, read the database again |
 | `SIGUSR1` | log the query totals |
 | `SIGINT`, `SIGTERM` | stop |
 
@@ -116,11 +157,29 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `/` | the web page |
 | `/healthz` | `ok` while the server runs |
 | `/metrics` | Prometheus metrics |
-| `/api/status` | addresses, uptime, totals and the state of each zone file |
+| `/api/status` | addresses, uptime, totals and the state of each zone |
 | `/api/zone?origin=example.com.` | every record of a zone |
 | `/api/queries` | the last 200 queries |
 | `/api/lookup?name=www.example.com&record_type=A` | the answer a client would get |
-| `POST /api/reload` | reload the zones; needs an `X-Requested-By` header with any value |
+| `/api/export?origin=example.com.` | a zone as a zone file |
+| `POST /api/reload` | reload the zones |
+| `POST /api/records` | remove and add records as one change |
+| `POST /api/import` | add records in zone file format to a zone, replace the zone or create it |
+| `POST /api/delete-zone` | delete a zone |
+
+Every `POST` needs an `X-Requested-By` header with any value. The last three need `--db`, and take JSON:
+
+```sh
+curl http://127.0.0.1:8053/api/records -H 'X-Requested-By: me' -H 'Content-Type: application/json' -d '{
+  "origin": "example.com", "dry_run": false,
+  "remove": [{"name": "mail", "ttl": 3600, "record_type": "A", "data": "192.0.2.25"}],
+  "add":    [{"name": "mail", "ttl": 3600, "record_type": "A", "data": "192.0.2.26"}]
+}'
+curl http://127.0.0.1:8053/api/import -H 'X-Requested-By: me' -H 'Content-Type: application/json' \
+  -d '{"origin": "example.com", "text": "$TTL 1h\nftp A 192.0.2.21\n", "replace": false, "dry_run": true}'
+```
+
+A change applies as a whole or not at all, and `dry_run` only checks it. The records of one type at one name must fit in a 64 KB reply. An import reports every bad line, up to 50, and does not accept `$INCLUDE`. On the page, open a zone to edit its records, or choose **Import records** to paste or load a zone file. To create a zone, import its records with "Replace the whole zone, or create it".
 
 The query log shows no client address for TCP, because Blood's socket library does not expose it.
 
@@ -133,6 +192,7 @@ TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 w
 - **The published ports reset or time out, but the container's own address works.** macOS is probably blocking Apple's port forwarder, and `container system logs` shows `No route to host`. Look for `container` under System Settings > Privacy & Security > Local Network. Meanwhile, use the address in the IP column of `container list`, for example `dig @192.168.64.4 -p 5300 www.example.com`.
 - **Queries get `REFUSED`.** No loaded zone holds that name. The admin page lists the zones and any file that did not load.
 - **The admin page answers `wrong_host`.** Open it by IP address or as `localhost`.
+- **`database ... cannot be opened`.** The server's user cannot write to the directory. In a container, run the `chown` command under [Database](#database).
 - **`container run` says the name exists.** Run `container start bloodns`, or remove the old one first.
 
 ## Development
@@ -140,8 +200,8 @@ TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 w
 | Directory | Holds |
 | --- | --- |
 | `dns/` | names, records, and reading and writing messages |
-| `zones/` | the zone file parser, answering from a zone, and the set of loaded zones |
-| `server/` | the UDP and TCP servers, metrics, signals and startup |
+| `zones/` | the zone file parser, answering from a zone, editing, and the set of zones, from files or the database |
+| `server/` | the UDP and TCP servers, metrics and signals |
 | `admin/` | the admin API and page |
 
 Tests sit beside the code in `*_tests.blood` files. After a change, run:
@@ -161,7 +221,7 @@ blood lint
 - [The guide](https://github.com/anomalyco/blood/blob/HEAD/docs/guide/README.md): the language, topic by topic.
 - [Examples](https://github.com/anomalyco/blood/blob/HEAD/examples/README.md): complete programs to read and run.
 - [Style guide](https://github.com/anomalyco/blood/blob/HEAD/docs/style.md): how idiomatic Blood is written.
-- [Libraries](https://github.com/anomalyco/blood/tree/HEAD/pkg): Blood's own packages. This server uses [`http`](https://github.com/anomalyco/blood/tree/HEAD/pkg/http), [`log`](https://github.com/anomalyco/blood/tree/HEAD/pkg/log) and [`metrics`](https://github.com/anomalyco/blood/tree/HEAD/pkg/metrics).
+- [Libraries](https://github.com/anomalyco/blood/tree/HEAD/pkg): Blood's own packages. This server uses [`http`](https://github.com/anomalyco/blood/tree/HEAD/pkg/http), [`log`](https://github.com/anomalyco/blood/tree/HEAD/pkg/log), [`sql`](https://github.com/anomalyco/blood/tree/HEAD/pkg/sql) and [`metrics`](https://github.com/anomalyco/blood/tree/HEAD/pkg/metrics).
 
 The compiler carries its own manual, which always matches the version you have:
 
@@ -179,6 +239,7 @@ These parts of this server show Blood features at work:
 | services and layers, which let tests replace the network, files and clock | [`zones/catalog.blood`](zones/catalog.blood), [`server/server_tests.blood`](server/server_tests.blood) | `blood guide effects` |
 | tasks, scopes, cancellation and time limits | [`server/run.blood`](server/run.blood), [`server/tcp.blood`](server/tcp.blood) | `blood guide concurrency` |
 | typed failures with `fails`, `catch` and `??` | [`zones/zone_file.blood`](zones/zone_file.blood) | `blood guide effects` |
+| SQL with typed rows, transactions and migrations | [`zones/store.blood`](zones/store.blood) | `blood show --docs sql.Db` |
 | an HTTP API generated by `@derive` | [`admin/admin.blood`](admin/admin.blood) | `blood show --docs http.Api` |
 
 For DNS itself, see [RFC 1034](https://www.rfc-editor.org/rfc/rfc1034) (concepts) and [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035) (messages and zone files).
