@@ -92,7 +92,7 @@ pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport
     let started = std.sys.Clock.now()
     let from: Option<str> = if client is .Some(address) { .Some(address.text()) } else { .None }
     let (bytes, code, truncated, name, record_type) = if is_update(packet) {
-        // One that no known key signed can come from anywhere, and is not worth a line in the log each time.
+        // One that no known key signed, or a copy of an earlier one, can come from anywhere.
         if !needs_turn(packet) && !(judge_reply(client, transport, "UPDATE") is .Send) { return .None }
         let (bytes, code, zone) = answer_update(packet, from.clone() ?? "unknown")
         (bytes, code, false, zone, "UPDATE")

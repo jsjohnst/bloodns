@@ -91,14 +91,14 @@ priv fn Zone.update(mut z: Zone, update: Update) {
     }
 }
 
-/// Whether `packet` is an update signed by a key this server knows, which has to wait for others to be
-/// saved. Any other update is refused at once, so that junk cannot fill the queue.
-pub fn needs_turn(packet: [u8]) -> bool needs { UpdateKeys, std.sys.Clock } {
+/// Whether `packet` is a new update signed by a key this server knows, which has to wait for others to be
+/// saved. Any other gets its reply at once, so that neither junk nor copies of one update can fill the queue.
+pub fn needs_turn(packet: [u8]) -> bool needs { UpdateKeys, SeenUpdates, std.sys.Clock } {
     if !is_update(packet) { return false }
     let message = read_update(packet) catch { Rejected.Refuse { .. } | Rejected.Ignore => return false }
     let .Some(tsig) = message.tsig else { return false }
     let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
-    (try tsig.verify(packet, UpdateKeys.find(tsig.key), now)) is .Ok(_)
+    (try tsig.verify(packet, UpdateKeys.find(tsig.key), now)) is .Ok(_) && !SeenUpdates.is_settled(tsig.mac_text(), tsig.signed_at)
 }
 
 /// Carries out one update and writes the signed reply. Unsigned updates are always refused.
@@ -123,7 +123,7 @@ pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
         (.None, .Some(k)) => match repeat {
             .Done(earlier) => {
                 let signer = k.name.text()
-                std.Log.info("repeated update not carried out again", [.Str("zone", zone), .Str("client", client), .Str("key", signer)])
+                std.Log.debug("repeated update not carried out again", [.Str("zone", zone), .Str("client", client), .Str("key", signer)])
                 earlier
             },
             .Busy | .TooOld => .ServerFailure,
