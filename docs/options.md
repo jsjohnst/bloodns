@@ -11,7 +11,7 @@
 | `--seed` | | at startup, copy in zone files for zones the database lacks |
 | `--overwrite` | | at startup, copy in every zone file, replacing zones the database has |
 | `--no-reverse` | | leave [reverse records](database.md#reverse-records) alone when addresses change |
-| `--resolver ADDR` | from `/etc/resolv.conf` | ask this resolver about the targets of [ALIAS records](zones.md#alias-records) |
+| `--resolver ADDR` | the system's | ask this resolver about the targets of [ALIAS records](zones.md#alias-records) |
 
 `--seed`, `--overwrite` and `--no-reverse` need `--db`.
 
@@ -20,7 +20,7 @@
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
-| `--rate-limit N` | `20` | send each client network at most this many of the same UDP reply a second, `0` for no limit; see [Limits](security.md) |
+| `--rate-limit N` | `20` | send each client network at most this many of the same UDP reply a second, `0` for no limit; see [Forged addresses](security.md#forged-addresses) |
 | `--update-keys FILE` | | also accept the keys in this file, for [dynamic updates](dynamic-dns.md), which need `--db`, and [zone transfers](secondaries.md) |
 | `--notify TARGETS` | | tell these [secondaries](secondaries.md) when a zone changes, as `[KEY@]ADDR` with commas between |
 | `--dyndns ADDR` | | take addresses from [routers](dynamic-dns.md#routers) over HTTP here; needs `--db` |

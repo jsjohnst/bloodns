@@ -105,8 +105,8 @@ footer .wide { display: flex; flex-wrap: wrap; gap: .5rem 2rem; padding-top: 1.5
 .page table { border-collapse: collapse; display: block; overflow-x: auto; margin: 1.2rem 0; font-size: .97rem; line-height: 1.45; }
 .page th, .page td { text-align: left; vertical-align: top; padding: .55rem 1.2rem .55rem 0; border-bottom: 1px solid var(--rule); }
 .page th:empty { padding: 0; }
-.page td code { overflow-wrap: anywhere; }
-.page td:first-child code { overflow-wrap: normal; }
+.page td code { overflow-wrap: break-word; }
+@media (min-width: 56.01rem) { .page td:first-child code { white-space: nowrap; } }
 .pre { position: relative; }
 .pre button { position: absolute; top: .45rem; right: .45rem; font: inherit; font-size: .8rem; color: var(--ink); background: var(--page); border: 1px solid var(--rule); border-radius: 4px; padding: .15rem .6rem; cursor: pointer; opacity: 0; }
 .pre:hover button, .pre button:focus-visible { opacity: 1; }
