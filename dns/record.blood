@@ -138,6 +138,77 @@ pub fn is_caa_tag(tag: str) -> bool {
     true
 }
 
+/// Reads the `length` bytes of data at `at` in a message, where names may be compressed.
+pub fn RecordData.read(record_type: RecordType, packet: [u8], at: u64, length: u64) -> RecordData fails { NameError } {
+    let end = at + length
+    if end > packet.len() { fail .Truncated }
+    // Names may point back into the rest of the message, but nothing may be read past `end`.
+    let within = packet[..end]
+    let cursor = at
+    let data: RecordData = match record_type {
+        .A => .A(std.sys.Ipv4Addr.from_bits(read_u32(within, mut cursor)?)),
+        .Aaaa => {
+            if length != 16 { fail .Truncated }
+            let octets: [u8; 16] = [0; 16]
+            for i in 0..16u64 { octets[i] = within[at + i] }
+            cursor = end
+            .Aaaa(std.sys.Ipv6Addr.from_octets(octets))
+        },
+        .Ns => .Ns(Name.read(within, mut cursor)?),
+        .Cname => .Cname(Name.read(within, mut cursor)?),
+        .Ptr => .Ptr(Name.read(within, mut cursor)?),
+        .Dname => .Dname(Name.read(within, mut cursor)?),
+        .Soa => {
+            let primary = Name.read(within, mut cursor)?
+            let contact = Name.read(within, mut cursor)?
+            let serial = read_u32(within, mut cursor)?
+            let refresh = read_u32(within, mut cursor)?
+            let retry = read_u32(within, mut cursor)?
+            let expire = read_u32(within, mut cursor)?
+            let minimum = read_u32(within, mut cursor)?
+            // Zone files have the same limit (RFC 2181 §8).
+            for seconds in [refresh, retry, expire, minimum] { if seconds > 0x7fff_ffff { fail .Truncated } }
+            .Soa(Soa { primary, contact, serial, refresh, retry, expire, minimum })
+        },
+        .Mx => {
+            let preference = read_u16(within, mut cursor)?
+            .Mx { preference, exchange: Name.read(within, mut cursor)? }
+        },
+        .Txt => {
+            let strings: Vec<Vec<u8>> = []
+            while cursor < end {
+                let size = within[cursor].to_u64()
+                if size > end - cursor - 1 { fail .Truncated }
+                strings.push(within[cursor + 1..cursor + 1 + size].to_vec())
+                cursor += 1 + size
+            }
+            if strings.is_empty() { fail .Truncated }
+            .Txt(strings)
+        },
+        .Srv => {
+            let priority = read_u16(within, mut cursor)?
+            let weight = read_u16(within, mut cursor)?
+            let port = read_u16(within, mut cursor)?
+            .Srv { priority, weight, port, target: Name.read(within, mut cursor)? }
+        },
+        .Caa => {
+            if length < 2 { fail .Truncated }
+            let size = within[at + 1].to_u64()
+            if size > length - 2 { fail .Truncated }
+            let tag = std.text.from_utf8_lossy(within[at + 2..at + 2 + size])
+            if !is_caa_tag(tag) { fail .Truncated }
+            cursor = end
+            .Caa { flags: within[at], tag, value: within[at + 2 + size..].to_vec() }
+        },
+        _ => {
+            cursor = end
+            .Raw { record_type, bytes: within[at..].to_vec() }
+        },
+    }
+    if cursor != end { fail .Truncated }
+    data
+}
+
 /// The fewest bytes the data can take in a message, where most names shrink to a pointer.
 pub fn RecordData.least_bytes(d: RecordData) -> u64 {
     match d {

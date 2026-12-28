@@ -5,6 +5,8 @@ namespace bloodns
 priv const TCP_WORKERS: u64 = 64
 /// More readers than this only queue behind each other on the one UDP socket.
 priv const MAX_UDP_WORKERS: u64 = 4
+/// Updates over UDP that may wait their turn. Clients repeat those that find the queue full.
+priv const MAX_WAITING_UPDATES: u64 = 64
 
 @derive(Copy)
 pub struct Addresses {
@@ -83,7 +85,7 @@ priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
 /// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
 pub fn run(addresses: Addresses)
     needs {
-        Zones, Telemetry, http.App, std.Log, std.tasks.Tasks,
+        Zones, Telemetry, UpdateKeys, http.App, std.Log, std.tasks.Tasks,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { std.sys.IoError }
@@ -127,15 +129,21 @@ pub fn run(addresses: Addresses)
     std.Log.info("stopped")
 }
 
-/// Answers DNS on both sockets until `stop` is cancelled.
+/// Answers DNS on both sockets until `stop` is cancelled. Updates that came over UDP have a worker of
+/// their own, because each waits for the one before to be saved, and queries must not.
 priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
 {
+    let updates: std.sync.Channel<WaitingUpdate> = std.sync.Channel.new(MAX_WAITING_UPDATES)
+    defer std.sync.Channel.release(move updates)
     scope {
+        let updater = fork { serve_updates(udp, updates) }
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MAX_UDP_WORKERS) { workers.push(fork { serve_udp(udp, stop) }) }
+        for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, MAX_UDP_WORKERS) { workers.push(fork { serve_udp(udp, updates, stop) }) }
         for _ in 0..TCP_WORKERS { workers.push(fork { serve_tcp(tcp, stop) }) }
         for worker in move workers { worker.join_ok() }
+        std.sync.Channel.close(updates)
+        updater.join_ok()
     }
 }
 
@@ -151,10 +159,16 @@ priv fn serve_admin(listener: std.os.Fd) needs { http.App, std.Log, std.sys.Net,
 }
 
 /// Acts on signals until one asks the server to stop.
-priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, std.Log, std.sys.Signals } fails { std.sys.IoError } {
+priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Signals } fails { std.sys.IoError } {
     loop {
         match std.sys.Signals.wait(signals, .None)? {
             .Some(.Hup) => {
+                let _ = UpdateKeys.reload() catch {
+                    StoreError { message } => {
+                        std.Log.error("update keys not reloaded; keeping the old ones", [.Str("error", message)])
+                        0u64
+                    },
+                }
                 let _ = reload_zones("SIGHUP") catch {
                     // Already logged, and the old zones are still served.
                     StoreError { .. } => continue,

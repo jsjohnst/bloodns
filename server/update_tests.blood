@@ -1,0 +1,163 @@
+namespace bloodns
+
+priv const KEY_FILE: str = r#"
+# As tsig-keygen writes it, plus `allow`.
+key "Laptop" {
+    algorithm hmac-sha256;
+    secret "MDEyMzQ1Njc4OWFiY2RlZg=="; // sixteen bytes
+    allow "home.example.com" "vpn.example.com";
+};
+key all. { algorithm HMAC-SHA512; secret "MDEyMzQ1Njc4OWFiY2RlZg=="; /* everything */ allow "."; };
+"#
+
+test "a key file is read as BIND writes it" {
+    let keys = parse_keys(KEY_FILE)?
+    assert keys.len() == 2
+    assert keys[0].name.text() == "laptop." && keys[0].algorithm == .Sha256 && keys[0].secret.len() == 16 && keys[0].allowed.len() == 2
+    assert keys[1].algorithm == .Sha512 && keys[1].allows(Name.parse("any.where.", Name.root())?)
+}
+
+test "a key file that is wrong is refused, and never quotes a secret" {
+    for (text, message) in [
+        ("key a { algorithm hmac-md5; };", "line 1: the algorithm must be hmac-sha256, hmac-sha384 or hmac-sha512"),
+        ("key a { algorithm hmac-sha256; secret \"!!\"; allow \".\"; };", "key a: the secret is not base64"),
+        ("key a { algorithm hmac-sha256; secret \"c2hvcnQ=\"; allow \".\"; };", "key a needs a secret of at least 16 bytes"),
+        ("key a { algorithm hmac-sha256; secret \"MDEyMzQ1Njc4OWFiY2RlZg==\"; };", "key a has no `allow` line, so it could change nothing"),
+        ("key a { secret \"MDEyMzQ1Njc4OWFiY2RlZg==\"; allow \".\"; };", "key a has no algorithm"),
+        ("key a { algorithm hmac-sha256;", "the last key is not finished"),
+        ("options { };", "line 1: expected `key`"),
+        ("key a {\n secret \"MDEyMzQ1\" \"Njc4OWFiY2RlZg==\"; };", "line 2: expected `;`"),
+        ("key a {\n Njc4OWFiY2RlZg==; };", "line 2: expected `algorithm`, `secret`, `allow` or `}`"),
+        ("key a {\n allow \"b.example\" secret \"${"QUJD".repeat(22)}\"; };", "line 2: bad name: label over 63 bytes"),
+        // A character of several bytes is no reason to stop.
+        ("key café { algorithm hmac-sha256; allow é.example; };", "key café needs a secret of at least 16 bytes"),
+    ] {
+        assert (try parse_keys(text)).err() == .Some(Fault { message: message.clone() })
+    }
+}
+
+priv const UPDATE_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nmulti A 192.0.2.2\nmulti A 192.0.2.3\nalias CNAME ns\n"
+
+priv fn update_zone() -> Zone fails { BadLines, NameError, ZoneError } { Zone.new("z", read_records(UPDATE_ZONE, example()?)?)? }
+
+priv fn updated(move updates: Vec<Update>) -> Vec<str> fails { BadLines, NameError, ZoneError, EditError } {
+    let zone = update_zone()?
+    let next = UpdateRequest { prerequisites: [], updates: move updates }.apply(zone)?
+    let (added, removed) = difference(next.records(), zone.records())
+    let out = ["+${r.text()}" for r in added]
+    for r in removed { out.push("-${r.text()}") }
+    out
+}
+
+test "updates follow the rules that protect a zone" {
+    let origin = example()?
+    let ns = Name.parse("ns", origin)?
+    let multi = Name.parse("multi", origin)?
+    // The last NS and the SOA cannot go, however it is asked.
+    assert updated([.RemoveName(origin.clone())])?.is_empty()
+    assert updated([.RemoveSet { owner: origin.clone(), record_type: .Ns }])?.is_empty()
+    assert updated([.Remove { owner: origin.clone(), data: .Ns(ns.clone()) }])?.is_empty()
+    // A CNAME neither joins other data nor is joined by it.
+    assert updated([.Add(line("ns 60 CNAME other")?)])?.is_empty()
+    assert updated([.Add(line("alias 60 A 192.0.2.9")?)])?.is_empty()
+    assert updated([.Add(line("alias 60 CNAME multi")?)])? == [
+        "+alias.example.com. 60 CNAME multi.example.com.", "-alias.example.com. 60 CNAME ns.example.com.",
+    ]
+    // Nor does a DNAME join a CNAME (RFC 6672 §5.2), and the rest of the update goes ahead.
+    assert updated([.Add(line("alias 60 DNAME x.example.net.")?), .Add(line("new 60 A 192.0.2.9")?)])? == ["+new.example.com. 60 A 192.0.2.9"]
+    // An SOA counts only if it is newer.
+    assert updated([.Add(line("@ 60 SOA ns . 1 9 9 9 9")?)])?.is_empty()
+    assert updated([.Add(line("@ 60 SOA ns . 7 9 9 9 9")?)])?.len() == 2
+    assert updated([.Remove { owner: multi.clone(), data: line("x 60 A 192.0.2.2")?.data }])? == ["-multi.example.com. 60 A 192.0.2.2"]
+    assert updated([.RemoveSet { owner: multi, record_type: .A }])?.len() == 2
+}
+
+test "prerequisites are checked as RFC 2136 says" {
+    let zone = update_zone()?
+    let origin = example()?
+    let multi = Name.parse("multi", origin)?
+    let nope = Name.parse("nope", origin)?
+    let a = line("x 60 A 192.0.2.2")?.data
+    let b = line("x 60 A 192.0.2.3")?.data
+    let cases: Vec<(Vec<Prerequisite>, Option<ResponseCode>)> = [
+        ([.NameInUse(multi.clone())], .None),
+        ([.NameInUse(nope.clone())], .Some(.NameError)),
+        ([.NameNotInUse(nope.clone())], .None),
+        ([.NameNotInUse(multi.clone())], .Some(.NameExists)),
+        ([.SetExists { owner: multi.clone(), record_type: .A }], .None),
+        ([.SetExists { owner: multi.clone(), record_type: .Txt }], .Some(.SetMissing)),
+        ([.SetMissing { owner: multi.clone(), record_type: .Txt }], .None),
+        ([.SetMissing { owner: multi.clone(), record_type: .A }], .Some(.SetExists)),
+        ([.SetHolds { owner: multi.clone(), data: a.clone() }, .SetHolds { owner: multi.clone(), data: b }], .None),
+        ([.SetHolds { owner: multi, data: a }], .Some(.SetMissing)),
+    ]
+    for (prerequisites, want) in cases {
+        let got = (try UpdateRequest { prerequisites: prerequisites.clone(), updates: [] }.apply(zone)).err()
+        assert got == if want is .Some(code) { .Some(EditError.Unmet(code)) } else { .None }
+    }
+}
+
+/// An update of `example.com` that adds `owner A 192.0.2.50`.
+priv fn update_packet(owner: str) -> Vec<u8> fails { NameError } {
+    let out: Vec<u8> = []
+    for field in [0x1234u16, 0x2800, 1, 0, 1, 0] { out.push_u16_be(field) }
+    for b in example()?.as_wire() { out.push(b) }
+    out.push_u16_be(RecordType.Soa.code())
+    out.push_u16_be(CLASS_IN)
+    for b in Name.parse(owner, example()?)?.as_wire() { out.push(b) }
+    for field in [RecordType.A.code(), CLASS_IN, 0, 60, 4, 0xc000, 0x0232] { out.push_u16_be(field) }
+    out
+}
+
+test "an update changes the zone only when a key that may signs it" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        std.sys.write_text("keys", KEY_FILE)?
+        prepare_store()?
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let _ = seed_store("zones", false)?
+        let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        provide { UpdateKeys.File(.Some("keys")), Zones.Database } {
+            let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
+            let (_, unsigned, _) = answer_update(update_packet("home")?, "test")
+            assert unsigned == .Refused
+            let (_, elsewhere, _) = answer_update(sign_request(update_packet("www")?, key, now)?, "test")
+            assert elsewhere == .Refused
+            let forged = key.clone()
+            forged.secret[3] = 0
+            let (_, bad, _) = answer_update(sign_request(update_packet("home")?, forged, now)?, "test")
+            assert bad == .NotAuthoritative
+            assert address_of("home.example.com.")? == "NXDOMAIN"
+            let (reply, good, zone) = answer_update(sign_request(update_packet("home")?, key, now)?, "test")
+            assert good == .NoError && zone == "example.com."
+            assert address_of("home.example.com.")? == "192.0.2.50"
+            // The reply is an answer, with a signature.
+            assert reply[2] & 0x80 != 0 && reply[11] == 1
+        }
+        // Zone files are only read.
+        provide { UpdateKeys.File(.Some("keys")), Zones.Directory("zones") } {
+            let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
+            let (_, code, _) = answer_update(sign_request(update_packet("home")?, key, now)?, "test")
+            assert code == .Refused
+        }
+    }
+}
+
+test "damaged updates never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let keys = parse_keys(KEY_FILE)?
+    let good = sign_request(update_packet("home")?, keys[0], 1000)?
+    let zone = update_zone()?
+    for _ in 0..2000 {
+        let packet = good.clone()
+        for _ in 0..rng.below(4) + 1 {
+            let at = rng.below(packet.len())
+            packet[at] = rng.below(256).to_u8()
+        }
+        if rng.below(4) == 0 { packet.truncate(rng.below(packet.len() + 1)) }
+        if !is_update(packet) { continue }
+        if (try read_update(packet)) is .Ok(message) {
+            let _ = try message.request.apply(zone)
+            if message.tsig is .Some(tsig) { let _ = try tsig.verify(packet, .Some(keys[0].clone()), 1000) }
+        }
+    }
+}

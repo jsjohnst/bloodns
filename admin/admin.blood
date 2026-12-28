@@ -283,6 +283,7 @@ priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool) -> EditSummary
         EditError.Missing { record } => fail problem(409, "changed", "this record is no longer there: $record", []),
         EditError.Invalid { message } => fail problem(422, "invalid", message, []),
         EditError.Storage { message } => fail problem(500, "storage", message, []),
+        EditError.Unmet(code) => fail problem(409, "unmet", code.text(), []),
     }
 }
 

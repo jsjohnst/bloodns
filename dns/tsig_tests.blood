@@ -1,0 +1,101 @@
+namespace bloodns
+
+priv const NOW: u64 = 1_800_000_000
+
+priv fn test_key(algorithm: MacAlgorithm = .Sha256) -> UpdateKey fails { NameError } {
+    UpdateKey {
+        name: Name.parse("laptop.", Name.root())?, algorithm, secret: b"0123456789abcdef".to_vec(),
+        allowed: [Name.parse("home.example.", Name.root())?],
+    }
+}
+
+/// `packet` signed by `key`, as a client would.
+pub fn sign_request(packet: [u8], key: UpdateKey, now: u64) -> Vec<u8> fails { NameError } {
+    let covered = Covered {
+        key: key.name.clone(), algorithm: Name.parse(key.algorithm.text(), Name.root())?, signed_at: now, fudge: 300,
+        error: 0, other: [],
+    }
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_bytes(packet)
+    covered.push_to(mut data)
+    let mac = key.algorithm.mac(key.secret, data)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(packet)
+    out.push_bytes(covered.key.as_wire())
+    out.push_u16_be(TSIG)
+    out.push_u16_be(CLASS_ANY)
+    out.push_u32_be(0)
+    out.push_u16_be((covered.algorithm.as_wire().len() + 16 + mac.len()).to_u16())
+    out.push_bytes(covered.algorithm.as_wire())
+    push_time(mut out, now)
+    out.push_u16_be(300)
+    out.push_u16_be(mac.len().to_u16())
+    out.push_bytes(mac)
+    out.push_bytes(packet[0..2])
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.put_u16_be(10, ((packet[10].to_u16() << 8) | packet[11].to_u16()) + 1)
+    out.into_vec()
+}
+
+priv fn check_signature(packet: [u8], key: Option<UpdateKey>, now: u64) -> Option<TsigFault> fails { Rejected, std.NotFound } {
+    let query = read_query(packet)?
+    let .Some(tsig) = query.tsig else { fail std.NotFound {} }
+    (try tsig.verify(packet, key, now)).err()
+}
+
+test "a signature holds only for its key, message and time" {
+    for algorithm in [MacAlgorithm.Sha256, MacAlgorithm.Sha384, MacAlgorithm.Sha512] {
+        let key = test_key(algorithm)?
+        let packet = sign_request(test_query("a.example.", .A)?, key, NOW)?
+        assert check_signature(packet, .Some(key.clone()), NOW + 299)? == .None
+        assert check_signature(packet, .Some(key.clone()), NOW + 301)? == .Some(TsigFault.BadTime)
+        assert check_signature(packet, .Some(key.clone()), NOW - 301)? == .Some(TsigFault.BadTime)
+        assert check_signature(packet, .None, NOW)? == .Some(TsigFault.BadKey)
+        let other = key.clone()
+        other.secret[0] = 0
+        assert check_signature(packet, .Some(other), NOW)? == .Some(TsigFault.BadSignature)
+        let altered = packet.clone()
+        // The first letter of the question's name.
+        altered[13] = 'b'
+        assert check_signature(altered, .Some(key.clone()), NOW)? == .Some(TsigFault.BadSignature)
+        // A forwarder may change the id, which the signature keeps.
+        let forwarded = packet.clone()
+        forwarded[0] = 0x99
+        assert check_signature(forwarded, .Some(key), NOW)? == .None
+    }
+}
+
+test "a key with another algorithm, or a shortened MAC, is refused" {
+    let packet = sign_request(test_query("a.example.", .A)?, test_key(.Sha256)?, NOW)?
+    assert check_signature(packet, .Some(test_key(.Sha512)?), NOW)? == .Some(TsigFault.BadKey)
+    let .Some(tsig) = read_query(packet)?.tsig else { fail std.NotFound {} }
+    for size in [0u64, 10, 31] {
+        let short = tsig.clone()
+        short.mac = short.mac.slice(0, size)
+        assert (try short.verify(packet, .Some(test_key()?), NOW)).err() == .Some(TsigFault.BadSignature)
+    }
+}
+
+test "a signature that no section counts is refused" {
+    let packet = sign_request(test_query("a.example.", .A)?, test_key()?, NOW)?
+    let .Some(tsig) = read_query(packet)?.tsig else { fail std.NotFound {} }
+    packet[11] = 0
+    assert (try tsig.verify(packet, .Some(test_key()?), NOW)).err() == .Some(TsigFault.BadSignature)
+}
+
+test "nothing may follow a signature" {
+    let packet = sign_request(test_query("a.example.", .A)?, test_key()?, NOW)?
+    let .Some(tsig) = read_query(packet)?.tsig else { fail std.NotFound {} }
+    let twice = packet.clone()
+    for i in tsig.start..packet.len() { twice.push(packet[i]) }
+    twice[11] = 2
+    assert (try read_query(twice)).err() is .Some(Rejected.Refuse { .. })
+}
+
+test "a key allows its names and those below them" {
+    let key = test_key()?
+    for (name, allowed) in [("home.example.", true), ("a.b.home.example.", true), ("example.", false), ("nothome.example.", false)] {
+        assert key.allows(Name.parse(name, Name.root())?) == allowed
+    }
+}

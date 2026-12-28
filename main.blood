@@ -12,6 +12,8 @@ pub struct Options {
     seed: bool,
     @cli.Command(help: "at startup, copy every zone file into the database, replacing zones it already has")
     overwrite: bool,
+    @cli.Command(value_name: "FILE", help: "accept dynamic updates signed with the TSIG keys in this file")
+    update_keys: Option<str>,
     @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
     listen: str,
     @cli.Command(default: "127.0.0.1:8053", value_name: "ADDR", help: "address for the admin interface, which has no login")
@@ -57,7 +59,7 @@ priv fn import_files(options: Options) needs { sql.Db, std.sys.Fs, std.sys.Clock
 
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys }
     fails { sql.Error, std.sys.IoError }
 {
     provide { sql.sqlite.Open(path, .{}) } {
@@ -69,11 +71,11 @@ priv fn serve_database(path: str, options: Options, info: ServerInfo)
 
 priv fn start(options: Options) -> u8
     needs { HostServices, std.tasks.Tasks }
-    fails { Stop, std.sys.IoError, metrics.Error }
+    fails { Stop, StoreError, std.sys.IoError, metrics.Error }
 {
     if options.check { return if check_zones(options.zones)? { 0 } else { 1 } }
-    if options.db is .None && (options.seed || options.overwrite) {
-        fail Stop { message: "--seed and --overwrite need --db" }
+    if options.db is .None && (options.seed || options.overwrite || options.update_keys is .Some(_)) {
+        fail Stop { message: "--seed, --overwrite and --update-keys need --db" }
     }
     let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)? }
     let info = ServerInfo {
@@ -82,7 +84,7 @@ priv fn start(options: Options) -> u8
         started_at_ms: std.time.wall_ns() / 1_000_000,
     }
     let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
-    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live } {
+    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, UpdateKeys.File(options.update_keys) } {
         if options.db is .Some(path) {
             try { serve_database(path, options, info)? } catch {
                 std.sys.IoError { path, kind } => fail Stop { message: "$path: $kind" },
@@ -103,6 +105,7 @@ pub fn main() -> u8 needs { HostServices } {
         let options = cli.parse<Options>(std.os.args()) catch { usage => return cli.report(usage) }
         let problem: str = try { return start(options)? } catch {
             Stop { message } => message,
+            StoreError { message } => message,
             std.sys.IoError { path, kind } => "$path: $kind",
             e => "$e",
         }
