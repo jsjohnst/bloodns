@@ -14,8 +14,13 @@ pub enum RecordType {
     Txt,
     Aaaa,
     Srv,
+    Naptr,
     Dname,
     Ds,
+    Sshfp,
+    Tlsa,
+    Svcb,
+    Https,
     Opt,
     Ixfr,
     Axfr,
@@ -31,7 +36,7 @@ priv struct TypeRow {
 }
 
 /// Every named type once: its number and its mnemonic.
-priv const TYPES: [TypeRow; 17] = [
+priv const TYPES: [TypeRow; 22] = [
     TypeRow { record_type: .A, code: 1, name: "A" },
     TypeRow { record_type: .Ns, code: 2, name: "NS" },
     TypeRow { record_type: .Cname, code: 5, name: "CNAME" },
@@ -42,9 +47,14 @@ priv const TYPES: [TypeRow; 17] = [
     TypeRow { record_type: .Txt, code: 16, name: "TXT" },
     TypeRow { record_type: .Aaaa, code: 28, name: "AAAA" },
     TypeRow { record_type: .Srv, code: 33, name: "SRV" },
+    TypeRow { record_type: .Naptr, code: 35, name: "NAPTR" },
     TypeRow { record_type: .Dname, code: 39, name: "DNAME" },
     TypeRow { record_type: .Opt, code: 41, name: "OPT" },
     TypeRow { record_type: .Ds, code: 43, name: "DS" },
+    TypeRow { record_type: .Sshfp, code: 44, name: "SSHFP" },
+    TypeRow { record_type: .Tlsa, code: 52, name: "TLSA" },
+    TypeRow { record_type: .Svcb, code: 64, name: "SVCB" },
+    TypeRow { record_type: .Https, code: 65, name: "HTTPS" },
     TypeRow { record_type: .Ixfr, code: 251, name: "IXFR" },
     TypeRow { record_type: .Axfr, code: 252, name: "AXFR" },
     TypeRow { record_type: .Any, code: 255, name: "ANY" },
@@ -110,7 +120,7 @@ pub enum RecordData {
     Txt(Vec<Vec<u8>>),
     Srv { priority: u16, weight: u16, port: u16, target: Name },
     Caa { flags: u8, tag: str, value: Vec<u8> },
-    /// Any other type as opaque bytes.
+    /// Any other type as bytes. [[typed_text]] knows the usual form of some.
     Raw { record_type: RecordType, bytes: Vec<u8> },
 }
 
@@ -202,7 +212,7 @@ pub fn RecordData.read(record_type: RecordType, packet: [u8], at: u64, length: u
         },
         _ => {
             cursor = end
-            .Raw { record_type, bytes: within[at..].to_vec() }
+            raw_data(record_type, within[at..].to_vec())
         },
     }
     if cursor != end { fail .Truncated }
@@ -235,6 +245,7 @@ pub fn RecordData.target(d: RecordData) -> Option<Name> {
         .Ns(host) => .Some(host.clone()),
         .Mx { exchange, .. } => .Some(exchange.clone()),
         .Srv { target, .. } => .Some(target.clone()),
+        .Raw { record_type: .Svcb | .Https, bytes } => service_target(bytes),
         _ => .None,
     }
 }
@@ -258,7 +269,8 @@ pub fn RecordData.text(d: RecordData) -> str {
         .Txt(strings) => std.text.join([quoted(s) for s in strings], " "),
         .Srv { priority, weight, port, target } => "$priority $weight $port $target",
         .Caa { flags, tag, value } => "$flags $tag ${quoted(value)}",
-        .Raw { bytes, .. } => {
+        .Raw { record_type, bytes } => {
+            if typed_text(record_type, bytes) is .Some(text) { return text }
             let out = "\\# ${bytes.len()}"
             if !bytes.is_empty() { out.push(" ") }
             for b in bytes {

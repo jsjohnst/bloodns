@@ -1,0 +1,254 @@
+/// The usual text form of record types whose data this server keeps as plain bytes: DS (RFC 4034),
+/// SSHFP (RFC 4255), TLSA (RFC 6698), NAPTR (RFC 3403), SVCB and HTTPS (RFC 9460).
+namespace bloodns
+
+/// Parameters of a service binding with a name of their own, by number.
+priv const SERVICE_KEYS: [str; 9] = ["mandatory", "alpn", "no-default-alpn", "port", "ipv4hint", "ech", "ipv6hint", "dohpath", "ohttp"]
+
+/// Keeps `bytes` as the data of a record, with any name in it in lower case, as this server has all names.
+pub fn raw_data(record_type: RecordType, move bytes: Vec<u8>) -> RecordData {
+    if name_offset(record_type, bytes) is .Some(at) {
+        let cursor = at
+        let name: Option<Name> = try Name.read(bytes, mut cursor)
+        if name is .Some(n) && cursor - at == n.as_wire().len() {
+            let wire = n.as_wire().to_vec()
+            for i in 0..wire.len() { bytes[at + i] = wire[i] }
+        }
+    }
+    .Raw { record_type, bytes }
+}
+
+/// Where in the data the name is, for types that have one.
+priv fn name_offset(record_type: RecordType, bytes: [u8]) -> Option<u64> {
+    match record_type {
+        .Svcb | .Https => .Some(2),
+        .Naptr => {
+            let at: u64 = 4
+            for _ in 0..3 {
+                if at >= bytes.len() { return .None }
+                at += 1 + bytes[at].to_u64()
+            }
+            .Some(at)
+        },
+        _ => .None,
+    }
+}
+
+/// The host a service binding sends clients to, unless that is the owner itself or nowhere.
+pub fn service_target(bytes: [u8]) -> Option<Name> {
+    let cursor: u64 = 2
+    let name = Name.read(bytes, mut cursor) ?? return .None
+    if name.is_root() { .None } else { .Some(name) }
+}
+
+/// The digest sizes in bytes that go with a digest type, or `None` if any will do.
+pub fn digest_bytes(record_type: RecordType, kind: u8) -> Option<u64> {
+    match (record_type, kind) {
+        (.Ds, 1) | (.Sshfp, 1) => .Some(20),
+        (.Ds, 2) | (.Sshfp, 2) | (.Tlsa, 1) => .Some(32),
+        (.Ds, 4) => .Some(48),
+        (.Tlsa, 2) => .Some(64),
+        _ => .None,
+    }
+}
+
+/// The data in its usual form, or `None` if it is malformed or the type has no such form here.
+pub fn typed_text(record_type: RecordType, bytes: [u8]) -> Option<str> {
+    match record_type {
+        .Ds => {
+            if bytes.len() < 5 || !fits(record_type, bytes[3], bytes.len() - 4) { return .None }
+            .Some("${u16_at(bytes, 0)} ${bytes[2]} ${bytes[3]} ${std.enc.hex_str(bytes[4..])}")
+        },
+        .Sshfp => {
+            if bytes.len() < 3 || !fits(record_type, bytes[1], bytes.len() - 2) { return .None }
+            .Some("${bytes[0]} ${bytes[1]} ${std.enc.hex_str(bytes[2..])}")
+        },
+        .Tlsa => {
+            if bytes.len() < 4 || !fits(record_type, bytes[2], bytes.len() - 3) { return .None }
+            .Some("${bytes[0]} ${bytes[1]} ${bytes[2]} ${std.enc.hex_str(bytes[3..])}")
+        },
+        .Naptr => naptr_text(bytes),
+        .Svcb | .Https => service_text(bytes),
+        _ => .None,
+    }
+}
+
+priv fn fits(record_type: RecordType, kind: u8, size: u64) -> bool {
+    if digest_bytes(record_type, kind) is .Some(want) { size == want } else { true }
+}
+
+priv fn u16_at(bytes: [u8], at: u64) -> u16 { (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16() }
+
+/// Reads the name at `at`, which must be written out in full and end the data if `is_last`.
+priv fn whole_name(bytes: [u8], mut at: u64) -> Option<Name> {
+    let start = at
+    let name = Name.read(bytes, mut at) ?? return .None
+    if at - start == name.as_wire().len() { .Some(name) } else { .None }
+}
+
+priv fn naptr_text(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 8 { return .None }
+    let out = "${u16_at(bytes, 0)} ${u16_at(bytes, 2)}"
+    let at: u64 = 4
+    for _ in 0..3 {
+        if at >= bytes.len() { return .None }
+        let end = at + 1 + bytes[at].to_u64()
+        if end > bytes.len() { return .None }
+        out.push(" ${quoted(bytes[at + 1..end])}")
+        at = end
+    }
+    let name = whole_name(bytes, mut at) ?? return .None
+    if at != bytes.len() { return .None }
+    .Some("$out $name")
+}
+
+priv fn service_text(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 3 { return .None }
+    let priority = u16_at(bytes, 0)
+    let at: u64 = 2
+    let target = whole_name(bytes, mut at) ?? return .None
+    let out = "$priority $target"
+    let keys: Vec<u16> = []
+    let mandatory: Vec<u16> = []
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { return .None }
+        let key = u16_at(bytes, at)
+        let end = at + 4 + u16_at(bytes, at + 2).to_u64()
+        if end > bytes.len() || !keys.is_empty() && key <= keys[keys.len() - 1] { return .None }
+        let value = bytes[at + 4..end]
+        let text = service_value_text(key, value) ?? return .None
+        if key == 0 { for i in 0..value.len() / 2 { mandatory.push(u16_at(value, i * 2)) } }
+        out.push(" ${service_key_text(key)}$text")
+        keys.push(key)
+        at = end
+    }
+    if priority == 0 && !keys.is_empty() || !are_service_keys_sound(keys, mandatory) { return .None }
+    .Some(out)
+}
+
+/// Whether the parameters a client must understand are there, and those that need another have it.
+priv fn are_service_keys_sound(keys: Vec<u16>, mandatory: Vec<u16>) -> bool {
+    for key in mandatory { if key == 0 || !keys.contains(key) { return false } }
+    !keys.contains(2) || keys.contains(1)
+}
+
+priv fn service_key_text(key: u16) -> str { if key.to_u64() < SERVICE_KEYS.len() { SERVICE_KEYS[key.to_u64()].clone() } else { "key$key" } }
+
+pub fn parse_service_key(text: str) -> Option<u16> {
+    for i in 0..SERVICE_KEYS.len() { if SERVICE_KEYS[i] == text { return .Some(i.to_u16()) } }
+    let number = std.num.parse_u64(std.text.strip_prefix(text, "key") ?? return .None) ?? return .None
+    // Leading zeros are not allowed.
+    if number > 65535 || text != "key$number" { .None } else { .Some(number.to_u16()) }
+}
+
+/// `=VALUE`, or nothing for a parameter without a value. `None` if the value is malformed.
+priv fn service_value_text(key: u16, value: [u8]) -> Option<str> {
+    let size = value.len()
+    match key {
+        0 => {
+            if size == 0 || size % 2 != 0 { return .None }
+            for i in 1..size / 2 { if u16_at(value, i * 2) <= u16_at(value, i * 2 - 2) { return .None } }
+            .Some("=${std.text.join([service_key_text(u16_at(value, i * 2)) for i in 0..size / 2], ",")}")
+        },
+        1 => {
+            let list: Vec<u8> = []
+            let at: u64 = 0
+            while at < size {
+                let end = at + 1 + value[at].to_u64()
+                if end > size || value[at] == 0 { return .None }
+                if at > 0 { list.push(',') }
+                for b in value[at + 1..end] {
+                    if b == ',' || b == '\\' { list.push('\\') }
+                    list.push(b)
+                }
+                at = end
+            }
+            if size == 0 { .None } else { .Some("=${quoted(list)}") }
+        },
+        2 | 8 => if size == 0 { .Some("") } else { .None },
+        3 => if size == 2 { .Some("=${u16_at(value, 0)}") } else { .None },
+        4 => {
+            if size == 0 || size % 4 != 0 { return .None }
+            let hosts = [std.sys.Ipv4Addr.from_octets([value[i * 4], value[i * 4 + 1], value[i * 4 + 2], value[i * 4 + 3]]).text() for i in 0..size / 4]
+            .Some("=${std.text.join(hosts, ",")}")
+        },
+        5 => if size == 0 { .None } else { .Some("=\"${std.enc.base64_str(value, .Standard)}\"") },
+        6 => {
+            if size == 0 || size % 16 != 0 { return .None }
+            let hosts: Vec<str> = []
+            for i in 0..size / 16 {
+                let octets: [u8; 16] = [0; 16]
+                for j in 0..16u64 { octets[j] = value[i * 16 + j] }
+                hosts.push(std.sys.Ipv6Addr.from_octets(octets).text())
+            }
+            .Some("=${std.text.join(hosts, ",")}")
+        },
+        _ => .Some(if size == 0 { "" } else { "=${quoted(value)}" }),
+    }
+}
+
+/// The wire form of a parameter's value, given what stands behind the `=` with its escapes decoded.
+pub fn service_value(key: u16, value: Option<Vec<u8>>) -> Vec<u8> fails { Fault } {
+    let name = service_key_text(key)
+    if key == 2 || key == 8 {
+        if value is .Some(_) { fail Fault { message: "$name takes no value" } }
+        return []
+    }
+    let .Some(given) = value else {
+        if key.to_u64() < SERVICE_KEYS.len() { fail Fault { message: "$name needs a value" } }
+        return []
+    }
+    let text = std.text.from_utf8_lossy(given)
+    let out: Vec<u8> = []
+    match key {
+        0 => {
+            let keys: Vec<u16> = []
+            for part in std.text.split(text, ",") { keys.push(parse_service_key(part) ?? fail Fault { message: "unknown parameter in mandatory" }) }
+            keys.sort()
+            for k in keys { out.push_u16_be(k) }
+        },
+        1 => for id in split_list(given) {
+            if id.is_empty() || id.len() > 255 { fail Fault { message: "each protocol in alpn has 1 to 255 bytes" } }
+            out.push(id.len().to_u8())
+            for b in id { out.push(b) }
+        },
+        3 => {
+            let port = std.num.parse_u64(text) ?? fail Fault { message: "bad port" }
+            if port > 65535 { fail Fault { message: "port $port is over 65535" } }
+            out.push_u16_be(port.to_u16())
+        },
+        4 => for part in std.text.split(text, ",") {
+            let ip = std.sys.Ipv4Addr.parse(part) ?? fail Fault { message: "bad IPv4 address in ipv4hint" }
+            for b in ip.octets() { out.push(b) }
+        },
+        5 => out = std.enc.base64_decode_vec(given, .Standard) ?? fail Fault { message: "ech is not base64" },
+        6 => for part in std.text.split(text, ",") {
+            let ip = std.sys.Ipv6Addr.parse(part) ?? fail Fault { message: "bad IPv6 address in ipv6hint" }
+            for b in ip.octets() { out.push(b) }
+        },
+        _ => out = given.clone(),
+    }
+    if service_value_text(key, out) is .None { fail Fault { message: "bad value for $name" } }
+    out
+}
+
+/// Splits at commas, except those behind a backslash.
+priv fn split_list(value: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let part: Vec<u8> = []
+    let at: u64 = 0
+    while at < value.len() {
+        let b = value[at]
+        if b == '\\' && at + 1 < value.len() {
+            at += 1
+            part.push(value[at])
+        } else if b == ',' {
+            out.push(std.mem.take(mut part))
+        } else {
+            part.push(b)
+        }
+        at += 1
+    }
+    out.push(part)
+    out
+}

@@ -1,0 +1,73 @@
+namespace bloodns
+
+priv fn typed(record_type: str, data: str) -> RecordData fails { Fault } { parse_record(Name.root(), "x.", 60, record_type, data)?.data }
+
+priv fn typed_hex(record_type: str, data: str) -> str fails { Fault } {
+    let .Raw { bytes, .. } = typed(record_type, data)? else { return "" }
+    std.enc.hex_str(bytes)
+}
+
+priv const FOO_COM: str = "03666f6f076578616d706c6503636f6d00"
+priv const FOO_ORG: str = "03666f6f076578616d706c65036f726700"
+
+test "service bindings are read and written as the examples in RFC 9460 are" {
+    for (text, wire) in [
+        ("0 foo.example.com.", "0000$FOO_COM"),
+        ("1 .", "000100"),
+        ("16 foo.example.com. port=53", "0010${FOO_COM}000300020035"),
+        ("1 foo.example.com. key667=hello", "0001${FOO_COM}029b000568656c6c6f"),
+        ("1 foo.example.com. key667=\"hello\\210qoo\"", "0001${FOO_COM}029b000968656c6c6fd2716f6f"),
+        ("1 foo.example.com. ipv6hint=\"2001:db8::1,2001:db8::53:1\"", "0001${FOO_COM}0006002020010db800000000000000000000000120010db8000000000000000000530001"),
+        ("16 foo.example.org. alpn=h2,h3-19 mandatory=ipv4hint,alpn ipv4hint=192.0.2.1", "0010${FOO_ORG}0000000400010004000100090268320568332d313900040004c0000201"),
+        ("16 foo.example.org. alpn=\"f\\\\\\\\oo\\\\,bar,h2\"", "0010${FOO_ORG}0001000c08665c6f6f2c626172026832"),
+        ("16 foo.example.org. alpn=f\\\\\\092oo\\092,bar,h2", "0010${FOO_ORG}0001000c08665c6f6f2c626172026832"),
+    ] {
+        assert typed_hex("HTTPS", text)? == wire
+        let data = typed("SVCB", text)?
+        assert typed("SVCB", data.text())? == data
+    }
+    assert typed("HTTPS", "1 . port=443 alpn=h2,h3 ech=AAEC no-default-alpn")?.text() == "1 . alpn=\"h2,h3\" no-default-alpn port=443 ech=\"AAEC\""
+}
+
+test "bad service bindings are refused" {
+    for text in [
+        "", "1", "65536 .", "0 x. port=1", "1 . port", "1 . port=65536", "1 . port=1 port=2", "1 . nonsense=1", "1 . key03=1", "1 . key65536=1",
+        "1 . no-default-alpn", "1 . no-default-alpn=1 alpn=h2", "1 . alpn", "1 . alpn=", "1 . alpn=h2,,h3", "1 . mandatory=port", "1 . mandatory=mandatory",
+        "1 . mandatory=port,port port=1", "1 . ipv4hint=1.2.3", "1 . ipv6hint=1.2.3.4", "1 . ech=!",
+    ] { assert (try typed("HTTPS", text)) is .Err(_) }
+}
+
+test "digests and NAPTR records are read and written" {
+    let sha1 = "ab".repeat(20)
+    let sha256 = "cd".repeat(32)
+    for (record_type, text) in [
+        ("DS", "60485 5 1 $sha1"), ("DS", "1 13 2 $sha256"), ("DS", "1 13 99 ff"), ("SSHFP", "4 2 $sha256"), ("SSHFP", "2 1 $sha1"),
+        ("TLSA", "3 1 1 $sha256"), ("TLSA", "0 0 0 3082"),
+        ("NAPTR", "100 50 \"s\" \"z3950+I2L+I2C\" \"\" _z3950._tcp.gatech.edu."), ("NAPTR", "100 10 \"u\" \"E2U+sip\" \"!^.*$$!sip:x@example.com!\" ."),
+    ] { assert typed(record_type, text)?.text() == text }
+    assert typed("DS", "1 13 2 ${"cd ".repeat(32)}")? == typed("DS", "1 13 2 $sha256")?
+    for (record_type, text) in [("DS", "1 13 2 $sha1"), ("DS", "1 13 2"), ("SSHFP", "4 2 xyz"), ("TLSA", "3 1 1 $sha1"), ("NAPTR", "1 1 \"\" \"\" ."), ("TLSA", "3 1 1 ab $sha1")] {
+        assert (try typed(record_type, text)) is .Err(_)
+    }
+}
+
+test "malformed data keeps the form of an unknown type, and names are folded" {
+    assert typed("HTTPS", "\\# 2 0001")?.text() == "\\# 2 0001"
+    assert typed("DS", "\\# 5 0001050112")?.text() == "\\# 5 0001050112"
+    assert typed("HTTPS", "\\# 5 0001 014100")? == typed("HTTPS", "1 a.")?
+    assert typed("NAPTR", "\\# 10 0001 0002 00 00 00 014100")? == typed("NAPTR", "1 2 \"\" \"\" \"\" a.")?
+}
+
+test "any bytes survive being written and read" (seed: u64) {
+    for record_type in [RecordType.Ds, RecordType.Sshfp, RecordType.Tlsa, RecordType.Naptr, RecordType.Https] {
+        for size in 0..40u64 {
+            let noise = [(std.crypto.siphash13(seed, size, [i.to_u8()]) & 255).to_u8() for i in 0..size]
+            // Small numbers make lengths and keys that sometimes fit.
+            let small = [if i % 3 == 0 { noise[i] % 8 } else { noise[i] % 3 } for i in 0..size]
+            for bytes in [noise, small] {
+                let data = raw_data(record_type, bytes.clone())
+                assert parse_record(Name.root(), "x.", 60, record_type.text(), data.text())?.data == data
+            }
+        }
+    }
+}

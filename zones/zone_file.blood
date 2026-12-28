@@ -384,14 +384,95 @@ priv fn read_data(mut f: Fields, record_type: RecordType, origin: Name) -> Recor
             if !is_caa_tag(tag) { fail Fault { message: "bad CAA tag `$tag`" } }
             .Caa { flags, tag, value: unescape(f.next("value")?)? }
         },
+        .Ds => {
+            let bytes: Vec<u8> = []
+            bytes.push_u16_be(f.number("key tag", 65535)?.to_u16())
+            bytes.push(f.number("algorithm", 255)?.to_u8())
+            read_digest(mut f, record_type, "digest type", move bytes)?
+        },
+        .Sshfp => read_digest(mut f, record_type, "fingerprint type", [f.number("algorithm", 255)?.to_u8()])?,
+        .Tlsa => {
+            let usage = f.number("certificate usage", 255)?.to_u8()
+            let selector = f.number("selector", 255)?.to_u8()
+            read_digest(mut f, record_type, "matching type", [usage, selector])?
+        },
+        .Naptr => {
+            let bytes: Vec<u8> = []
+            bytes.push_u16_be(f.number("order", 65535)?.to_u16())
+            bytes.push_u16_be(f.number("preference", 65535)?.to_u16())
+            for what in ["flags", "service", "regular expression"] {
+                let text = f.string(what)?
+                bytes.push(text.len().to_u8())
+                for b in text { bytes.push(b) }
+            }
+            for b in f.name("replacement", origin)?.as_wire() { bytes.push(b) }
+            .Raw { record_type, bytes }
+        },
+        .Svcb | .Https => read_service(mut f, record_type, origin)?,
         _ => fail Fault { message: "write ${record_type.text()} data as `\\# LENGTH HEX`" },
     }
+}
+
+/// Reads a digest type and the digest in hex, which may have spaces in it, onto the end of `bytes`.
+priv fn read_digest(mut f: Fields, record_type: RecordType, what: str, move bytes: Vec<u8>) -> RecordData fails { Fault } {
+    let kind = f.number(what, 255)?.to_u8()
+    bytes.push(kind)
+    let start = bytes.len()
+    while f.peek() is .Some(hex) {
+        let _ = bytes.push_hex_decoded(hex) ?? fail Fault { message: "bad hex `$hex`" }
+        f.at += 1
+    }
+    let size = bytes.len() - start
+    if size == 0 { fail Fault { message: "missing hex data" } }
+    if digest_bytes(record_type, kind) is .Some(want) && size != want { fail Fault { message: "$what $kind needs $want bytes of data, not $size" } }
+    .Raw { record_type, bytes }
+}
+
+/// Reads a service binding: priority, target and parameters in any order.
+priv fn read_service(mut f: Fields, record_type: RecordType, origin: Name) -> RecordData fails { Fault } {
+    let bytes: Vec<u8> = []
+    let priority = f.number("priority", 65535)?.to_u16()
+    bytes.push_u16_be(priority)
+    for b in f.name("target", origin)?.as_wire() { bytes.push(b) }
+    let found: Vec<(u16, Vec<u8>)> = []
+    while f.peek() is .Some(text) {
+        f.at += 1
+        let at: u64 = 0
+        while at < text.len() && text.byte(at) != '=' { at += 1 }
+        let name = text[..at].clone()
+        let key = parse_service_key(name) ?? fail Fault { message: "unknown parameter `$name`" }
+        let value: Option<Vec<u8>> = .None
+        if at < text.len() {
+            // A quoted value is a token of its own.
+            let is_apart = at + 1 == text.len() && f.at < f.tokens.len() && f.tokens[f.at].quoted
+            value = .Some(unescape(if is_apart { f.next("value")? } else { text[at + 1..].clone() })?)
+        }
+        if found.any({ p => p.0 == key }) { fail Fault { message: "$name appears twice" } }
+        found.push((key, service_value(key, value)?))
+    }
+    if priority == 0 && !found.is_empty() { fail Fault { message: "a record with priority 0 is an alias, and takes no parameters" } }
+    let keys = [p.0 for p in found]
+    keys.sort()
+    for key in keys {
+        for p in found {
+            if p.0 != key { continue }
+            if p.1.len() > 65535 { fail Fault { message: "a parameter is over 65535 bytes" } }
+            bytes.push_u16_be(key)
+            bytes.push_u16_be(p.1.len().to_u16())
+            for b in p.1 { bytes.push(b) }
+        }
+    }
+    if bytes.len() > 65535 { fail Fault { message: "the data is over 65535 bytes" } }
+    if typed_text(record_type, bytes) is .None {
+        fail Fault { message: "every parameter in mandatory must be there, and no-default-alpn needs alpn" }
+    }
+    .Raw { record_type, bytes }
 }
 
 /// Keeps `bytes` as they are, unless this server must understand the type to serve it correctly.
 priv fn parse_raw(record_type: RecordType, move bytes: Vec<u8>) -> RecordData fails { Fault } {
     match record_type {
-        .Hinfo | .Ds | .Other(_) => .Raw { record_type, bytes },
+        .Hinfo | .Ds | .Sshfp | .Tlsa | .Naptr | .Svcb | .Https | .Other(_) => raw_data(record_type, move bytes),
         _ => fail Fault { message: "write ${record_type.text()} data in its usual form" },
     }
 }

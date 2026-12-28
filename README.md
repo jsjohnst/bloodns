@@ -93,7 +93,7 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 
 ## Zone files
 
-Each `*.zone` file in the directory is one zone in the standard master format (RFC 1035). The file name gives the origin, so `example.com.zone` serves `example.com`; an `$ORIGIN` line before the SOA overrides it. `$TTL`, `$INCLUDE`, parentheses, comments, wildcards, TTL units such as `1h30m` and unknown types (`TYPE999 \# 2 abcd`, RFC 3597) work. Record types with their own syntax are A, AAAA, NS, CNAME, DNAME, PTR, SOA, MX, TXT, SRV and CAA.
+Each `*.zone` file in the directory is one zone in the standard master format (RFC 1035). The file name gives the origin, so `example.com.zone` serves `example.com`; an `$ORIGIN` line before the SOA overrides it. `$TTL`, `$INCLUDE`, parentheses, comments, wildcards, TTL units such as `1h30m` and unknown types (`TYPE999 \# 2 abcd`, RFC 3597) work. Record types with their own syntax are A, AAAA, NS, CNAME, DNAME, PTR, SOA, MX, TXT, SRV, CAA, NAPTR, DS, SSHFP, TLSA, SVCB and HTTPS.
 
 A DNAME (RFC 6672) moves everything below a name: with `old DNAME new`, `www.old` answers as `www.new`. The name itself does not move, and nothing else may exist below it.
 
