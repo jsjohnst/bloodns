@@ -257,11 +257,11 @@ pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { Faul
 }
 
 /// Makes a token: the token itself, and the line for the file.
-pub fn new_token(name: str) -> (str, str) needs { std.sys.Random } fails { Fault, std.os.Errno } {
+pub fn new_token(name: str, is_read_only: bool) -> (str, str) needs { std.sys.Random } fails { Fault, std.os.Errno } {
     if !is_token_name(name) { fail Fault { message: "a token's name is made of letters, digits, `-` and `_`" } }
     let token = "bloodns_${new_secret()?}"
     let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
-    (token, "token $name sha256:$hash")
+    (token, "token $name sha256:$hash${if is_read_only { " read" } else { "" }}")
 }
 
 priv fn is_token_name(name: str) -> bool {

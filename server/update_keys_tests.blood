@@ -3,7 +3,7 @@ namespace bloodns
 priv fn names_in(texts: Vec<str>) -> Vec<str> needs { UpdateKeys } { [k.name.clone() for k in UpdateKeys.list() if texts.contains(k.name)] }
 
 priv fn can_create(name: str, allowed: Vec<str>) -> bool needs { UpdateKeys } {
-    let made: Option<UpdateKey> = try UpdateKeys.create(name, .Sha256, allowed, [])
+    let made: Option<UpdateKey> = try UpdateKeys.create(name, .Sha256, allowed, [], .None)
     made is .Some(_)
 }
 
@@ -24,7 +24,7 @@ test "keys can be made, limited and revoked, and outlast a restart" {
         let _ = seed_store("zones", false)?
         let now = unix_seconds() + 1
         provide { UpdateTurn.Live, UpdateKeys.Stored(.None), Zones.Database(true) } {
-            let key = UpdateKeys.create("Laptop", .Sha384, ["home.example.com", "home.example.com."], [])?
+            let key = UpdateKeys.create("Laptop", .Sha384, ["home.example.com", "home.example.com."], [], .None)?
             assert key.secret.len() == 48 && key.allowed.len() == 1
             // The client's file reads back as the same key.
             let text = std.text.replace(key.file_text(), "};\n", "allow \"x\"; };\n")
@@ -62,7 +62,7 @@ test "keys from the file can only be changed there, and bad requests are refused
             for name in ["laptop", "", ".", "a b", "a\"b", "a;b", "a..b"] { assert !can_create(name, ["x."]) }
             let none: Vec<str> = []
             for allowed in [none, [""], ["a..b"]] { assert !can_create("new", allowed) }
-            let _ = UpdateKeys.create("phone", .Sha256, ["x."], [])?
+            let _ = UpdateKeys.create("phone", .Sha256, ["x."], [], .None)?
             // The key in the database counts when the file has one of that name later on.
             std.sys.write_text("keys", std.text.replace(KEY_FILE, "Laptop", "phone"))?
             assert !can_create("laptop", ["x."])
@@ -78,5 +78,29 @@ test "keys from the file can only be changed there, and bad requests are refused
             assert UpdateKeys.reload()? == 1
         }
         provide { UpdateTurn.Live, UpdateKeys.None } { assert !can_create("new", ["x."]) }
+    }
+}
+
+test "a key that another server made is taken over with its secret, and needs no permissions" {
+    provide { TestHost, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { UpdateTurn.Live, UpdateKeys.Stored(.None) } {
+            assert UpdateKeys.create("ns2", .Sha256, [], [], .Some(" c2l4dGVlbiBieXRlcyBvaw== "))?.secret.len() == 16
+            assert UpdateKeys.find(Name.parse("ns2.", Name.root())?) is .Some(_)
+            for bad in ["", "not base64!", "c2VjcmV0"] {
+                let made: Option<UpdateKey> = try UpdateKeys.create("ns3", .Sha256, [], [], .Some(bad.clone()))
+                assert made is .None
+            }
+            assert !can_create("ns3", [])
+            // It is still there after a restart, and its permissions can come and go.
+            assert UpdateKeys.reload()? == 1
+            UpdateKeys.limit("ns2", ["x."], [])?
+            UpdateKeys.limit("ns2", [], [])?
+            assert UpdateKeys.reload()? == 1
+            // One that got damaged can be added again.
+            let _ = sql"UPDATE update_keys SET secret = 'c2hvcnQ='".exec()?
+            assert UpdateKeys.reload()? == 0
+            assert can_create("ns2", ["x."]) && UpdateKeys.reload()? == 1
+        }
     }
 }

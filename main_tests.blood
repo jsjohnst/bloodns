@@ -1,0 +1,11 @@
+/// The hidden password prompt.
+namespace bloodns
+
+priv fn after_keys(text: str) -> Option<str> { try std.text.from_utf8(edit_line(std.bytes.of_str(text))) }
+
+test "backspace takes back a whole character, and Ctrl-U the line" {
+    assert after_keys("abc\u{7f}d") == .Some("abd")
+    assert after_keys("a\u{e9}\u{7f}b") == .Some("ab")
+    assert after_keys("\u{7f}a") == .Some("a")
+    assert after_keys("wrong\u{15}right") == .Some("right")
+}

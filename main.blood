@@ -2,56 +2,61 @@
 namespace bloodns
 
 @derive(cli.Command)
-@cli.Command(name: "bloodns", about: "An authoritative DNS server.")
+@cli.Command(
+    name: "bloodns", version: "bloodns 0.1.0", about: "An authoritative DNS server.",
+    after_help: "Signals: HUP reloads zones, keys and the login file; USR1 logs the query totals; INT and TERM stop.\nManual: https://jsjohnst.github.io/bloodns/docs/",
+)
 pub struct Options {
-    @cli.Command(default: "zones", value_name: "DIR", help: "directory of ORIGIN.zone files")
+    @cli.Command(section: "Zones", default: "zones", env: "BLOODNS_ZONES", value_name: "DIR", help: "directory of zone files, each named after its zone: example.com.zone")
     zones: str,
-    @cli.Command(value_name: "FILE", help: "keep the zones in this SQLite database, where they can be edited, instead of the zone files")
+    @cli.Command(section: "Zones", env: "BLOODNS_DB", value_name: "FILE", help: "keep the zones in this SQLite database, so that they can be edited while the server runs")
     db: Option<str>,
-    @cli.Command(help: "at startup, copy zone files into the database for zones it does not have")
+    @cli.Command(section: "Zones", help: "at startup, copy zone files into the database for zones that it lacks (needs --db)")
     seed: bool,
-    @cli.Command(help: "at startup, copy every zone file into the database, replacing zones it already has")
+    @cli.Command(section: "Zones", help: "at startup, copy every zone file into the database, replacing the zones there (needs --db)")
     overwrite: bool,
-    @cli.Command(help: "leave PTR records alone when addresses in the database change")
+    @cli.Command(section: "Zones", help: "leave PTR records alone when addresses change (needs --db)")
     no_reverse: bool,
-    @cli.Command(value_name: "DIR", help: "back up every zone to zone files in this directory")
-    backup_dir: Option<str>,
-    @cli.Command(default: "1d", value_name: "TIME", help: "time between backups, such as 12h")
-    backup_every: str,
-    @cli.Command(default: "14", value_name: "N", help: "how many backups to keep")
-    backup_keep: u32,
-    @cli.Command(value_name: "FILE", help: "accept dynamic updates and zone transfers signed with the TSIG keys in this file")
-    update_keys: Option<str>,
-    @cli.Command(value_name: "TARGETS", help: "tell these secondaries when a zone changes: [KEY@]ADDR, with commas between")
-    notify: Option<str>,
-    @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
-    listen: str,
-    @cli.Command(default: "20", value_name: "N", help: "send each network at most this many of the same UDP reply a second, 0 for no limit")
-    rate_limit: u32,
-    @cli.Command(value_name: "ADDR", help: "let routers update their addresses over HTTP at this address")
-    dyndns: Option<str>,
-    @cli.Command(default: "127.0.0.1:8053", value_name: "ADDR", help: "address for the admin interface")
-    admin: str,
-    @cli.Command(value_name: "FILE", help: "let only those whom this file lists into the admin interface")
-    admin_login: Option<str>,
-    @cli.Command(help: "read a password from standard input, print its line for the --admin-login file and exit")
-    hash_password: bool,
-    @cli.Command(value_name: "FILE", help: "read the admin password from standard input, put the DNSSEC keys in this file from a backup into the database and exit")
-    restore_keys: Option<str>,
-    @cli.Command(value_name: "NAME", help: "print a new API token and its line for the --admin-login file and exit")
-    new_token: Option<str>,
-    @cli.Command(value_name: "ADDR", help: "ask this resolver about the targets of ALIAS records; without it, the system's")
+    @cli.Command(section: "Zones", value_name: "ADDR", help: "ask this resolver about the targets of ALIAS records [default: the system's]")
     resolver: Option<str>,
-    @cli.Command(help: "check the zone files, report problems and exit")
-    check: bool,
-    @cli.Command(help: "also log client-level detail")
+    @cli.Command(section: "DNS", default: "127.0.0.1:5300", env: "BLOODNS_LISTEN", value_name: "ADDR", help: "address for DNS over UDP and TCP")
+    listen: str,
+    @cli.Command(section: "DNS", default: "20", value_name: "N", help: "send each network at most this many of the same UDP reply a second, 0 for no limit")
+    rate_limit: u32,
+    @cli.Command(section: "DNS", value_name: "FILE", help: "also accept the TSIG keys in this file, for dynamic updates and zone transfers")
+    update_keys: Option<str>,
+    @cli.Command(section: "DNS", value_name: "TARGETS", help: "tell these secondaries when a zone changes: [KEY@]ADDR, with commas between")
+    notify: Option<str>,
+    @cli.Command(section: "DNS", value_name: "ADDR", help: "let routers report their addresses over HTTP here (needs --db)")
+    dyndns: Option<str>,
+    @cli.Command(section: "Admin interface", default: "127.0.0.1:8053", env: "BLOODNS_ADMIN", value_name: "ADDR", help: "address for the admin interface")
+    admin: str,
+    @cli.Command(section: "Admin interface", value_name: "FILE", help: "let in only the account and the tokens that this file lists")
+    admin_login: Option<str>,
+    @cli.Command(section: "Log", help: "log more, such as dropped TCP clients")
     verbose: bool,
+    @cli.Command(section: "Backups", value_name: "DIR", help: "back up every zone to zone files in this directory")
+    backup_dir: Option<str>,
+    @cli.Command(section: "Backups", default: "1d", require: "backup_dir", value_name: "TIME", help: "time between backups, such as 12h")
+    backup_every: str,
+    @cli.Command(section: "Backups", default: "14", require: "backup_dir", value_name: "N", help: "how many backups to keep")
+    backup_keep: u32,
+    @cli.Command(section: "Do one thing and exit", help: "check the zone files in --zones and report problems")
+    check: bool,
+    @cli.Command(section: "Do one thing and exit", help: "ask for a password and print its line for the --admin-login file")
+    hash_password: bool,
+    @cli.Command(section: "Do one thing and exit", value_name: "NAME", help: "make an API token, show it, and print its line for the --admin-login file")
+    new_token: Option<str>,
+    @cli.Command(section: "Do one thing and exit", require: "new_token", help: "with --new-token: a token that can change nothing")
+    read_only: bool,
+    @cli.Command(section: "Do one thing and exit", value_name: "FILE", help: "ask for the admin password and put the DNSSEC keys from this backup file into the database (needs --db)")
+    restore_keys: Option<str>,
 }
 
 /// The parts of the operating system this program touches, and no others.
 priv bundle HostServices = {
     std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
-    std.sys.Stdio,
+    std.sys.Stdio, std.sys.Tty,
 }
 
 /// Why the server could not start.
@@ -60,7 +65,7 @@ priv struct Stop {
 }
 
 priv fn read_address(option: str, text: str) -> std.sys.SocketAddr fails { Stop } {
-    std.sys.SocketAddr.parse(text) ?? fail Stop { message: "--$option needs an address such as 127.0.0.1:53, not `$text`" }
+    std.sys.SocketAddr.parse(text) ?? fail Stop { message: "--$option${if option == "dyndns" { "" } else { " (or BLOODNS_${std.text.ascii_upper_str(option)})" }} needs an address such as 127.0.0.1:53, not `$text`" }
 }
 
 priv fn read_resolver(text: Option<str>) -> Option<std.sys.SocketAddr> needs { std.sys.Fs } fails { Stop } {
@@ -118,6 +123,14 @@ priv fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.close(move file)?
 }
 
+/// A new database has no zones, and zone files are not read unless asked. That is easy to overlook.
+priv fn warn_if_empty(options: Options) needs { Zones, std.Log } {
+    let catalog = Zones.current()
+    let is_empty = catalog.with { c => c.files.is_empty() }
+    Shared.release(move catalog)
+    if is_empty { std.Log.warn("the database has no zones: make one on the admin page, or start once with --seed to copy in the zone files", [.Str("zone_files", options.zones)]) }
+}
+
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, info: ServerInfo)
     needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, Signatures, SeenUpdates, ReplyLimit, AdminAccess }
@@ -127,7 +140,10 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, ZoneKeys.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, ZoneKeys.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+            warn_if_empty(options)
+            run(info.addresses)?
+        }
     }
 }
 
@@ -166,8 +182,9 @@ priv fn serve_to_callers(options: Options, info: ServerInfo)
 
 /// Prints the line for a new password, which comes from standard input so that no one sees it in the
 /// list of processes.
-priv fn print_password_hash() needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
-    let password = typed_password()?
+priv fn print_password_hash() needs { std.os.Libc, std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Signals } fails { Stop, std.sys.IoError } {
+    let password = typed_password("New admin password, at least 12 characters: ")?
+    if std.sys.Stdio.is_tty(0) && typed_password("The same again: ")? != password { fail Stop { message: "the two passwords differ" } }
     let line = hash_password(password) catch {
         Fault { message } => fail Stop { message },
         std.os.Errno { .. } => fail Stop { message: "the system gives no random bytes" },
@@ -175,11 +192,75 @@ priv fn print_password_hash() needs { std.sys.Stdio, std.sys.Random } fails { St
     std.sys.Stdio.write_out("$line\n")?
 }
 
-priv fn typed_password() -> str needs { std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    let typed = std.sys.Stdio.read_all_bytes(4096)?
-    let text = std.text.from_utf8(typed.into_vec()) ?? fail Stop { message: "the password is not UTF-8 text" }
+/// Reads a password: one line, or everything if it does not come from a terminal.
+priv fn typed_password(prompt: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Signals } fails { Stop, std.sys.IoError } {
+    let typed = if std.sys.Stdio.is_tty(0) { read_hidden(prompt)? } else { std.sys.Stdio.read_all_bytes(4096)?.into_vec() }
+    let text = std.text.from_utf8(typed) ?? fail Stop { message: "the password is not UTF-8 text" }
     let line_end = std.text.strip_suffix(text, "\n") ?? text
     std.text.strip_suffix(line_end, "\r") ?? line_end
+}
+
+/// Asks at the terminal without showing what is typed.
+priv fn read_hidden(prompt: str) -> Vec<u8> needs { std.os.Libc, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Signals } fails { Stop, std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(prompt))?
+    let terminal = std.os.open("/dev/tty", std.os.O_RDWR | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => fail Stop { message: "there is no terminal to ask at" } }
+    defer std.os.close_quiet(move terminal)
+    // A signal must not end the program before the terminal shows typing again.
+    let signals = std.sys.Signals.open([.Hup, .Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let before = std.sys.Tty.raw_mode(terminal)?
+    let typed: Result<Vec<u8>, std.sys.IoError> = try read_keys(signals)
+    std.sys.Tty.restore(terminal, before)?
+    std.sys.Stdio.eprintln("")
+    let keys = typed?
+    if keys.contains(CTRL_C) { fail Stop { message: "stopped" } }
+    let line = edit_line(keys)
+    if line.any({ b => b < 32 }) { fail Stop { message: "a key was pressed that is not a character, such as an arrow; try again" } }
+    line
+}
+
+priv const CTRL_C: u8 = 3
+priv const CTRL_D: u8 = 4
+priv const CTRL_U: u8 = 21
+
+/// The keys pressed up to Return, Ctrl-C or Ctrl-D. A signal counts as Ctrl-C.
+priv fn read_keys(signals: std.sys.SignalWatcher) -> Vec<u8> needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let keys = std.bytes.Bytes.new()
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    while keys.len() < 4096 {
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return [CTRL_C] }
+        if std.sys.Poll.wait(mut poller, mut ready, .Some(200_000_000))? == 0 { continue }
+        let from = keys.len()
+        if std.sys.Stdio.read_in(mut keys)? == 0 { break }
+        for i in from..keys.len() {
+            let key = keys.byte(i)
+            if key == CTRL_C { return [CTRL_C] }
+            if key == '\r' || key == '\n' || key == CTRL_D { return keys.view_of()[..i].to_vec() }
+        }
+    }
+    keys.into_vec()
+}
+
+/// The text that these keys leave: backspace takes back a character, and Ctrl-U all of them.
+pub fn edit_line(keys: Vec<u8>) -> Vec<u8> {
+    let line: Vec<u8> = []
+    for key in keys {
+        if key == CTRL_U {
+            line = []
+        } else if key == 8 || key == 127 {
+            // The bytes that continue a character go with it.
+            while !line.is_empty() {
+                let last = line.pop() ?? break
+                if last & 0xc0 != 0x80 { break }
+            }
+        } else {
+            line.push(key)
+        }
+    }
+    line
 }
 
 /// Puts the DNSSEC keys of a backup into the database at `path`.
@@ -188,7 +269,7 @@ priv fn restore_backup_keys(path: str, file: str) needs { HostServices } fails {
         std.sys.IoError { path: place, kind } => fail Stop { message: "$place: $kind" },
         std.Malformed { .. } => fail Stop { message: "$file is not text" },
     }
-    let password = typed_password()?
+    let password = typed_password("Admin password at the time of the backup: ")?
     make_private(path)?
     let done = try {
         provide { sql.sqlite.Open(path, .{}) } {
@@ -204,8 +285,8 @@ priv fn restore_backup_keys(path: str, file: str) needs { HostServices } fails {
     if done.added.is_empty() && done.kept.is_empty() { std.sys.Stdio.write_out("the database has all these keys already\n")? }
 }
 
-priv fn print_token(name: str) needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
-    let (token, line) = new_token(name) catch {
+priv fn print_token(name: str, is_read_only: bool) needs { std.sys.Stdio, std.sys.Random } fails { Stop, std.sys.IoError } {
+    let (token, line) = new_token(name, is_read_only) catch {
         Fault { message } => fail Stop { message },
         std.os.Errno { .. } => fail Stop { message: "the system gives no random bytes" },
     }
@@ -226,12 +307,12 @@ priv fn start(options: Options) -> u8
         return 0
     }
     if options.new_token is .Some(name) {
-        print_token(name)?
+        print_token(name, options.read_only)?
         return 0
     }
     if options.check { return if check_zones(options.zones)? { 0 } else { 1 } }
-    if options.db is .None && (options.seed || options.overwrite || options.dyndns is .Some(_)) {
-        fail Stop { message: "--seed, --overwrite and --dyndns need --db" }
+    if options.db is .None && (options.seed || options.overwrite || options.no_reverse || options.dyndns is .Some(_)) {
+        fail Stop { message: "--seed, --overwrite, --no-reverse and --dyndns need --db" }
     }
     let dyndns: Option<std.sys.SocketAddr> = if options.dyndns is .Some(text) { .Some(read_address("dyndns", text)?) } else { .None }
     let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)?, dyndns, secondaries: read_secondaries(options.notify)?, resolver: read_resolver(options.resolver)? }
@@ -253,7 +334,9 @@ priv fn start(options: Options) -> u8
 
 pub fn main() -> u8 needs { HostServices } {
     provide { std.tasks.PoolTasks } {
-        let options = cli.parse<Options>(std.os.args()) catch { usage => return cli.report(usage) }
+        let options = cli.try_parse_env_as<Options>("", "") catch { usage => return cli.report(usage) }
+        // An empty variable means the same as none.
+        if options.db == .Some("") { options.db = .None }
         let problem: str = try { return start(options)? } catch {
             Stop { message } => message,
             StoreError { message } => message,

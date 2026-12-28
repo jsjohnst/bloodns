@@ -260,22 +260,34 @@ priv fn serve_admin(listener: std.os.Fd) needs { http.App, std.Log, std.sys.Net,
     }
 }
 
+/// Reads the login file, the keys and the zones again. What fails stays as it was, and is said in the log; so is
+/// `reason`. Fails with the first problem, after trying them all.
+pub fn reload_all(reason: str) -> CatalogSummary needs { Zones, Telemetry, UpdateKeys, AdminAccess, std.Log } fails { StoreError } {
+    let first: Option<StoreError> = .None
+    try { AdminAccess.reload()? } catch {
+        StoreError { message } => {
+            std.Log.error("admin login file not reloaded; keeping the old one", [.Str("error", message)])
+            first = .Some(StoreError { message })
+        },
+    }
+    try { let _ = UpdateKeys.reload()? } catch {
+        StoreError { message } => {
+            std.Log.error("TSIG keys not reloaded; keeping the old ones", [.Str("error", message)])
+            if first is .None { first = .Some(StoreError { message }) }
+        },
+    }
+    let summary = reload_zones(reason)?
+    if first is .Some(e) { fail e.clone() }
+    summary
+}
+
 /// Acts on signals until one asks the server to stop.
 priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, UpdateKeys, AdminAccess, std.Log, std.sys.Signals } fails { std.sys.IoError } {
     loop {
         match std.sys.Signals.wait(signals, .None)? {
             .Some(.Hup) => {
-                AdminAccess.reload() catch {
-                    StoreError { message } => std.Log.error("admin login file not reloaded; keeping the old one", [.Str("error", message)]),
-                }
-                let _ = UpdateKeys.reload() catch {
-                    StoreError { message } => {
-                        std.Log.error("update keys not reloaded; keeping the old ones", [.Str("error", message)])
-                        0u64
-                    },
-                }
-                let _ = reload_zones("SIGHUP") catch {
-                    // Already logged, and the old zones are still served.
+                let _ = reload_all("SIGHUP") catch {
+                    // Already logged, and what was loaded before is still in use.
                     StoreError { .. } => continue,
                 }
             },

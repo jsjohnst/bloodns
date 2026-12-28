@@ -5,7 +5,7 @@ priv const PASSWORD: str = "correct horse battery"
 test "a login file holds one account and any number of tokens" {
     provide { std.sys.Random.Live } {
         let user = hash_password(PASSWORD)?
-        let (token, line) = new_token("backup")?
+        let (token, line) = new_token("backup", false)?
         let logins = parse_logins("# who may sign in\n\n$user\n$line read\n")?
         let hash = logins.password_of("admin") ?? fail std.NotFound {}
         assert hash.matches(PASSWORD) && !hash.matches("correct horse batter") && !hash.matches("")
@@ -28,7 +28,7 @@ test "a hash made by the reference Argon2 program is understood" {
 test "a bad login file is refused without quoting it" {
     provide { std.sys.Random.Live } {
         let user = hash_password(PASSWORD)?
-        let (_, line) = new_token("one")?
+        let (_, line) = new_token("one", false)?
         let cases: Vec<(str, str)> = [
             ("", "there is no `user` line"),
             (line.clone(), "there is no `user` line"),
@@ -59,7 +59,7 @@ test "short passwords and odd token names are refused" {
             assert short is .None
         }
         for name in ["", "two words", "a:b"] {
-            let made: Option<(str, str)> = try new_token(name)
+            let made: Option<(str, str)> = try new_token(name, false)
             assert made is .None
         }
     }
@@ -87,9 +87,9 @@ test "the admin interface asks who is calling" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
         let user = hash_password(PASSWORD)?
-        let (writer, writer_line) = new_token("deploy")?
-        let (reader, reader_line) = new_token("prometheus")?
-        std.sys.write_text("login", "$user\n$writer_line\n$reader_line read\n")?
+        let (writer, writer_line) = new_token("deploy", false)?
+        let (reader, reader_line) = new_token("prometheus", true)?
+        std.sys.write_text("login", "$user\n$writer_line\n$reader_line\n")?
         provide { AdminAccess.File("login") } {
             provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
                 for path in ["/api/status", "/api/zone?origin=example.com.", "/api/queries", "/api/export?origin=example.com.", "/metrics", "/nowhere", "//api/status", "/api/session/"] {
