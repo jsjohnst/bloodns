@@ -128,7 +128,7 @@ Zone files are read only at startup, and only if you ask:
 
 A broken zone file is logged and skipped. `--seed` is safe to leave on, but it brings back a zone that you deleted if its file is still there. Use `--overwrite` for one start, not permanently. A zone it replaces gets a serial newer than the one in the database.
 
-Each change moves the zone's serial forward, unless you set a newer one yourself. To back up, export zones from the admin page, or stop the server and copy the database.
+Each change moves the zone's serial forward, unless you set a newer one yourself. The [history](#history) keeps what every change did, so that you can undo it. To back up, export zones from the admin page, or stop the server and copy the database.
 
 In a container, keep the database on a volume. A new volume belongs to root, so give it to the server's user once:
 
@@ -199,12 +199,15 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `/api/queries` | the last 200 queries |
 | `/api/lookup?name=www.example.com&record_type=A` | the answer a client would get |
 | `/api/export?origin=example.com.` | a zone as a zone file |
+| `/api/changes` | the last 50 changes; `?origin=example.com` for one zone, `?before=ID` for older ones |
+| `/api/change?id=ID` | the records a change put in and took out, up to 1000 |
 | `POST /api/reload` | reload the zones |
 | `POST /api/records` | remove and add records as one change |
 | `POST /api/import` | add records in zone file format to a zone, replace the zone or create it |
 | `POST /api/delete-zone` | delete a zone |
+| `POST /api/undo` | undo a change: `{"id": 12, "dry_run": false}` |
 
-Every `POST` needs an `X-Requested-By` header with any value. The last three need `--db`, and take JSON:
+Every `POST` needs an `X-Requested-By` header with any value. The last four need `--db`, and take JSON:
 
 ```sh
 curl http://127.0.0.1:8053/api/records -H 'X-Requested-By: me' -H 'Content-Type: application/json' -d '{
@@ -217,6 +220,12 @@ curl http://127.0.0.1:8053/api/import -H 'X-Requested-By: me' -H 'Content-Type: 
 ```
 
 A change applies as a whole or not at all, and `dry_run` only checks it. The records of one type at one name must fit in a 64 KB reply. An import reports every bad line, up to 50, and does not accept `$INCLUDE`. On the page, open a zone to edit its records, or choose **Import records** to paste or load a zone file. To create a zone, import its records with "Replace the whole zone, or create it".
+
+### History
+
+With `--db`, the page lists every change under **Changes**: when it was made, by whom (the account, a token, a dynamic update key or a zone file) and which records went in and out. **Undo** takes one back, whichever it is, and leaves later changes alone. If a later change touched the same records, the undo is refused and nothing happens. Undoing a deletion brings the whole zone back; undoing the creation of a zone deletes it, but only while nothing else in it has changed. An undo is a change of its own, with a new serial, so it can be undone too.
+
+The history is in the database. It holds the last 1000 changes of each zone, or fewer if together they hold more than a million records.
 
 ### Login
 

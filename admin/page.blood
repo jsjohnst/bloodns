@@ -68,6 +68,7 @@ textarea { width: 100%; min-height: 11rem; font: .85rem/1.5 var(--mono); color: 
 .message:empty { display: none; }
 td.actions { white-space: nowrap; text-align: right; }
 td.actions button + button { margin-left: .9rem; }
+pre.diff { margin: 0; font: .85rem/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .row { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
 </style>
 </head>
@@ -121,6 +122,7 @@ td.actions button + button { margin-left: .9rem; }
     <div class="row"><h2 id="records-title"></h2><span class="grow"></span>
       <input id="records-filter" aria-label="Filter records" placeholder="Filter" autocomplete="off" spellcheck="false">
       <a id="export" download>Export</a>
+      <button id="zone-changes" hidden>Changes</button>
       <button id="record-add" hidden>Add record</button>
       <button id="zone-delete" hidden>Delete zone</button>
       <button id="records-close">Close</button>
@@ -142,6 +144,14 @@ td.actions button + button { margin-left: .9rem; }
       <tbody id="records"></tbody>
     </table></div>
     <p class="quiet" id="records-note"></p>
+  </section>
+  <section id="changes-section" hidden>
+    <div class="row"><h2 id="changes-title">Changes</h2><span class="grow"></span><button id="changes-all" hidden>Show every zone</button></div>
+    <div class="scroll tall"><table>
+      <thead><tr><th>Time</th><th>Zone</th><th>By</th><th>Change</th><th class="n">Serial</th><th></th></tr></thead>
+      <tbody id="changes"></tbody>
+    </table></div>
+    <p><button id="changes-older" hidden>Show older</button></p>
   </section>
   <section>
     <h2>Look up a name</h2>
@@ -287,7 +297,10 @@ function showStatus(s) {
     return row(cell(name), cell(z.file), cell(state), cell(z.origin ? z.serial : "", "n"), cell(number(z.records), "n"), cell(time(z.loaded_at_ms)));
   }), 6, s.editable ? "The database holds no zones yet: import one" : "No .zone files in the zone directory");
   editable = s.editable;
-  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = !editable;
+  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = $("zone-changes").hidden = $("changes-section").hidden = !editable;
+  // Look for new changes when a zone came, went or moved on.
+  const key = s.zones.map(z => z.origin + z.serial).join(" ") + "!";
+  if (editable && key !== changes.key) { changes.key = key; loadChanges(false); }
   $("zone-names").replaceChildren(...s.zones.filter(z => z.origin).map(z => new Option(z.origin)));
 }
 async function showZone(origin) {
@@ -319,7 +332,7 @@ async function afterEdit(origin) {
 }
 const serialOf = zone => Number((zone.records.find(r => r.record_type === "SOA") || { data: "" }).data.split(" ")[2]);
 async function deleteZone(origin, size) {
-  if (!confirm(`Delete the zone ${origin}${size}? Export it first if you may want it back.`)) return;
+  if (!confirm(`Delete the zone ${origin}${size}? You can bring it back under Changes.`)) return;
   try {
     await post("/api/delete-zone", { origin });
     notify(`Deleted the zone ${origin}`, "good");
@@ -375,6 +388,71 @@ async function removeRecord(record) {
   } catch (e) { notify("Not deleted: " + e.message, "bad"); }
   await afterEdit(origin);
 }
+const changes = { zone: "", list: [], more: false, shown: 0, key: "" }; // shown: id of the change opened up
+async function loadChanges(older) {
+  const zone = changes.zone, last = changes.list[changes.list.length - 1];
+  const query = new URLSearchParams();
+  if (zone) query.set("origin", zone);
+  if (older && last) query.set("before", last.id);
+  try {
+    const found = await get("/api/changes?" + query);
+    if (zone !== changes.zone) return;
+    changes.list = older ? changes.list.concat(found) : found;
+    changes.more = found.length === 50;
+    showChanges();
+  } catch (e) { notify("Cannot show the changes: " + e.message, "bad"); }
+}
+function showChanges() {
+  $("changes-title").textContent = changes.zone ? "Changes to " + changes.zone : "Changes";
+  $("changes-all").hidden = !changes.zone;
+  $("changes-older").hidden = !changes.more;
+  fill($("changes"), changes.list.map(c => {
+    const what = { created: `created with ${count(c.added, "record")}`, deleted: `deleted with ${count(c.removed, "record")}` }[c.kind]
+      || `${number(c.added)} in, ${number(c.removed)} out`;
+    const label = `change ${c.id} to ${c.zone}`;
+    const tr = row(cell(new Date(c.at_ms).toLocaleString()), cell(c.zone), cell(c.by), cell(what), cell(c.serial, "n"), cell("", "actions"));
+    if (c.kind !== "created") tr.lastChild.append(action("Show", "Show " + label, () => showChange(c, tr)));
+    tr.lastChild.append(action("Undo", "Undo " + label, () => undoChange(c)));
+    return tr;
+  }), 6, "No changes yet");
+}
+/// Opens the records of a change below its row, or closes them.
+async function showChange(c, tr) {
+  if (tr.nextSibling && tr.nextSibling.className === "opened") { tr.nextSibling.remove(); return; }
+  try {
+    const d = await get("/api/change?id=" + c.id);
+    const lines = [["\u2212", d.removed], ["+", d.added]].flatMap(([sign, records]) => records.map(r => `${sign} ${r.name} ${r.ttl} ${r.record_type} ${r.data}`));
+    const hidden = c.added + c.removed - lines.length;
+    if (hidden > 0) lines.push(`and ${number(hidden)} more`);
+    const pre = document.createElement("pre");
+    pre.className = "diff";
+    pre.textContent = lines.join("\n");
+    const td = cell(pre), opened = row(td);
+    td.colSpan = 6;
+    opened.className = "opened";
+    if (tr.isConnected && !(tr.nextSibling && tr.nextSibling.className === "opened")) tr.after(opened);
+  } catch (e) { notify("Cannot show the change: " + e.message, "bad"); }
+}
+async function undoChange(c) {
+  try {
+    const plan = await post("/api/undo", { id: c.id, dry_run: true });
+    const effect = c.kind === "created" ? `This deletes the zone ${c.zone} and its ${count(plan.removed, "record")}.`
+      : c.kind === "deleted" ? `This brings back the zone ${c.zone} with ${count(plan.added, "record")}.`
+      : `This puts ${count(plan.added, "record")} into ${c.zone} and takes ${number(plan.removed)} out. Later changes stay.`;
+    if (!confirm(`Undo this change?\n\n${effect}`)) return;
+    notify(outcome(await post("/api/undo", { id: c.id, dry_run: false }), "Undone:"), "good");
+    if (c.kind === "created" && open && open.origin === c.zone) closeZone();
+  } catch (e) { notify("Not undone: " + e.message, "bad"); }
+  await afterEdit(c.zone);
+}
+$("zone-changes").onclick = () => {
+  Object.assign(changes, { zone: open.origin, list: [] });
+  loadChanges(false);
+  $("changes-section").scrollIntoView({ block: "nearest" });
+};
+$("changes-all").onclick = () => { Object.assign(changes, { zone: "", list: [] }); loadChanges(false); };
+$("changes-older").onclick = () => loadChanges(true);
+
 function showQueries() {
   const want = $("filter").value.toLowerCase();
   const shown = queries.filter(q => !want || [q.name, q.record_type, q.code, q.client, q.transport].join(" ").toLowerCase().includes(want));
@@ -389,8 +467,9 @@ function showSignIn(needed) {
   if (needed && !$("content").hidden) {
     closeZone();
     queries = [];
+    Object.assign(changes, { zone: "", list: [], more: false, key: "" });
     notify("");
-    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "lookup-records", "zone-names"]) $(id).replaceChildren();
+    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names"]) $(id).replaceChildren();
     $("lookup-result").hidden = true;
     $("import").reset();
     $("import-message").textContent = "";

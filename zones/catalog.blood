@@ -154,10 +154,15 @@ pub service Zones {
     /// Reads the zones again from where they are kept and swaps the result in. Fails, changing
     /// nothing, if that place cannot be read at all.
     fn reload() -> CatalogSummary fails { StoreError }
-    /// Checks and stores `edit`, then serves the result. A dry run stops after the checks.
-    fn edit(origin: Name, edit: ZoneEdit, dry_run: bool) -> EditSummary fails { EditError }
+    /// Checks and stores `edit`, notes in the history that `by` asked for it, then serves the result.
+    /// A dry run stops after the checks.
+    fn edit(origin: Name, edit: ZoneEdit, dry_run: bool, by: str) -> EditSummary fails { EditError }
     /// Whether [[Zones.edit]] works at all.
     fn is_editable() -> bool
+    /// Up to [[CHANGES_PER_PAGE]] changes with an id below `before`, newest first, to one zone or to all.
+    fn changes(origin: Option<Name>, before: i64) -> Vec<Change> fails { StoreError }
+    /// A change with its first `limit` records, or none if the history does not hold it.
+    fn change(id: i64, limit: u64) -> Option<ChangeRecords> fails { StoreError }
 }
 
 /// Zones from the `*.zone` files in `dir`, which are only read.
@@ -180,9 +185,13 @@ pub layer Zones.Directory(dir: str): Zones needs { std.sys.Fs, std.sys.Clock } f
         }
     }
 
-    fn edit(_origin: Name, _edit: ZoneEdit, _dry_run: bool) -> EditSummary fails { EditError } { fail .ReadOnly }
+    fn edit(_origin: Name, _edit: ZoneEdit, _dry_run: bool, _by: str) -> EditSummary fails { EditError } { fail .ReadOnly }
 
     fn is_editable() -> bool { false }
+
+    fn changes(_origin: Option<Name>, _before: i64) -> Vec<Change> fails { StoreError } { [] }
+
+    fn change(_id: i64, _limit: u64) -> Option<ChangeRecords> fails { StoreError } { .None }
 }
 
 /// Puts `next` in force.

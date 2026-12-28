@@ -11,6 +11,8 @@ pub enum ZoneEdit {
     Update(UpdateRequest),
     /// Drops the zone.
     Delete,
+    /// Takes back an earlier change.
+    Undo(ChangeRecords),
 }
 
 @derive(Eq, Show)
@@ -44,6 +46,7 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
             if old is .None { fail .NoZone }
             return .None
         },
+        .Undo(change) => return change.reverse(old)?.apply(origin, old)?,
         .Import { records, replace } => match old {
             .Some(zone) if !replace => {
                 check_sizes(records) catch { Fault { message } => fail .Invalid { message } }

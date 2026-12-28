@@ -69,6 +69,18 @@ pub fn prepare_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
             name: "records",
             up: "CREATE TABLE records(id INTEGER PRIMARY KEY, zone_id INTEGER NOT NULL REFERENCES zones(id) ON DELETE CASCADE, owner TEXT NOT NULL, ttl INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(zone_id, owner, type, data))",
         },
+        sql.Migration {
+            version: 3,
+            name: "changes",
+            up: "CREATE TABLE changes(id INTEGER PRIMARY KEY, zone TEXT NOT NULL, at_ms INTEGER NOT NULL, changed_by TEXT NOT NULL, kind TEXT NOT NULL, serial INTEGER NOT NULL, added INTEGER NOT NULL, removed INTEGER NOT NULL)",
+        },
+        sql.Migration { version: 4, name: "changes by zone", up: "CREATE INDEX changes_by_zone ON changes(zone, id)" },
+        sql.Migration {
+            version: 5,
+            name: "change records",
+            up: "CREATE TABLE change_records(id INTEGER PRIMARY KEY, change_id INTEGER NOT NULL REFERENCES changes(id) ON DELETE CASCADE, is_added INTEGER NOT NULL, owner TEXT NOT NULL, ttl INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL)",
+        },
+        sql.Migration { version: 6, name: "change records by change", up: "CREATE INDEX change_records_by_change ON change_records(change_id, id)" },
     ])?
 }
 
@@ -122,14 +134,22 @@ priv fn build_stored(source: str, move records: Vec<Record>, fault: Option<str>)
     zone
 }
 
+priv struct ChangeNote {
+    /// The zone served until now, if any.
+    before: Option<Zone>,
+    by: str,
+    at_ms: i64,
+}
+
 /// Stores the change from `old` to `new` in one transaction. Without `old`, any rows the zone has are
-/// replaced: they may be there but broken.
-priv fn write_zone_rows(origin: Name, old: Option<Zone>, new: Option<Zone>) needs { sql.Db } fails { sql.Error } {
+/// replaced: they may be there but broken. `note` says what the history should hold about it.
+priv fn write_zone_rows(origin: Name, old: Option<Zone>, new: Option<Zone>, note: ChangeNote) needs { sql.Db } fails { sql.Error } {
     let name = origin.text()
     let is_kept = old is .Some(_) && new is .Some(_)
     let before = if is_kept { records_of(old) } else { [] }
     let (added, removed) = difference(records_of(new), before)
     sql.tx_write(|mut tx: sql.Tx| -> () {
+        record_change(mut tx, origin, note.before, new, note.by, note.at_ms)?
         let ids = [z.id for z in tx.query_as<StoredZone>(zones_query())? if z.origin() == name]
         if is_kept && !ids.is_empty() {
             let zone_id = ids[0]
@@ -223,6 +243,7 @@ pub fn seed_store(dir: str, overwrite: bool) -> SeedSummary
             continue
         }
         let next = zone.to_owned()
+        let note = ChangeNote { before: .None, by: "zone file ${f.file}", at_ms: f.loaded_at_ms }
         if before.zone(zone.origin) is .Some(old) {
             let following = zone.following(old) catch {
                 e => {
@@ -237,9 +258,10 @@ pub fn seed_store(dir: str, overwrite: bool) -> SeedSummary
                 continue
             }
             next = newer
+            note.before = .Some(old.to_owned())
         }
         let serial = next.soa.serial
-        write_zone_rows(zone.origin, .None, .Some(next))?
+        write_zone_rows(zone.origin, .None, .Some(next), note)?
         if exists {
             out.replaced += 1
             std.Log.warn("zone file replaced the zone in the database", [.Str("file", f.file), .Str("zone", origin), .Uint("serial", serial.to_u64())])
@@ -271,24 +293,35 @@ pub layer Zones.Database: Zones needs { sql.Db, std.sys.Clock } fails { sql.Erro
         }
     }
 
-    fn edit(origin: Name, edit: ZoneEdit, dry_run: bool) -> EditSummary fails { EditError } {
+    fn edit(origin: Name, edit: ZoneEdit, dry_run: bool, by: str) -> EditSummary fails { EditError } {
         if dry_run {
             // Nothing is written, so do not hold up those who write.
             let held = active.with { held => held.share() }
             defer Shared.release(move held)
-            let (summary, _) = held.with { catalog => try edit_stored(catalog, origin, edit, true) }?
+            let (summary, _) = held.with { catalog => try edit_stored(catalog, origin, edit, true, by) }?
             return summary
         }
         writing.with { _ =>
             let held = active.with { held => held.share() }
             defer Shared.release(move held)
-            let (summary, next) = held.with { catalog => try edit_stored(catalog, origin, edit, false) }?
+            let (summary, next) = held.with { catalog => try edit_stored(catalog, origin, edit, false, by) }?
             if next is .Some(changed) { let _ = swap_catalog(active, move changed) }
             summary
         }
     }
 
     fn is_editable() -> bool { true }
+
+    fn changes(origin: Option<Name>, before: i64) -> Vec<Change> fails { StoreError } {
+        load_changes(origin, before) catch { e => fail StoreError { message: "cannot read the changes: $e" } }
+    }
+
+    fn change(id: i64, limit: u64) -> Option<ChangeRecords> fails { StoreError } {
+        load_change(id, limit) catch {
+            Fault { message } => fail StoreError { message: "cannot read change $id: $message" },
+            e => fail StoreError { message: "cannot read change $id: $e" },
+        }
+    }
 }
 
 priv fn open_store() -> Mutex<Shared<Catalog>> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -296,7 +329,7 @@ priv fn open_store() -> Mutex<Shared<Catalog>> needs { sql.Db, std.sys.Clock } f
 }
 
 /// Works out and stores an edit: its summary, and the catalog to serve if anything changed.
-priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: bool) -> (EditSummary, Option<Catalog>)
+priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: bool, by: str) -> (EditSummary, Option<Catalog>)
     needs { sql.Db, std.sys.Clock }
     fails { EditError }
 {
@@ -316,10 +349,12 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     // While a stale copy is served the rows are something else, so write them all.
     let is_stored = catalog.files.any({ f => f.holds(origin) && f.error() is .None })
     if dry_run || is_stored && new is .Some(_) && added.is_empty() && removed.is_empty() { return (summary, .None) }
-    write_zone_rows(origin, if is_stored { old } else { .None }, new) catch {
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let note = ChangeNote { before: old.clone(), by: by.clone(), at_ms: now_ms }
+    write_zone_rows(origin, if is_stored { old } else { .None }, new, note) catch {
         e => fail .Storage { message: "cannot write the database: $e" },
     }
-    (summary, .Some(catalog.with_zone(source, origin, move new, std.time.wall_ns() / 1_000_000)))
+    (summary, .Some(catalog.with_zone(source, origin, move new, now_ms)))
 }
 
 priv fn records_of(zone: Option<Zone>) -> Vec<Record> { if zone is .Some(z) { z.records() } else { [] } }

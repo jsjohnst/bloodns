@@ -7,6 +7,9 @@ namespace bloodns
 /// Lets the page's own script and style run and nothing else, wherever they came from.
 priv const PAGE_POLICY: str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
+/// Records of one change shown at most.
+priv const MAX_SHOWN_RECORDS: u64 = 1000
+
 @derive(std.Json, Eq, Show)
 pub struct ZoneStatus {
     /// Empty when the file has never loaded.
@@ -71,6 +74,35 @@ pub struct ImportRequest {
 @derive(std.Json, Eq, Show)
 pub struct ZoneRequest {
     pub origin: str,
+}
+
+/// A stored change, without its records.
+@derive(std.Json, Eq, Show)
+pub struct ChangeView {
+    pub id: i64,
+    pub zone: str,
+    pub at_ms: i64,
+    pub by: str,
+    /// `created`, `changed` or `deleted`.
+    pub kind: str,
+    pub serial: u32,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// The records a change put in and took out, or the first of them.
+@derive(std.Json, Eq, Show)
+pub struct ChangeDetail {
+    pub change: ChangeView,
+    /// Always empty for a new zone.
+    pub added: Vec<RecordView>,
+    pub removed: Vec<RecordView>,
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct UndoRequest {
+    pub id: i64,
+    pub dry_run: bool,
 }
 
 /// Why an edit was turned down.
@@ -147,6 +179,18 @@ pub service Admin {
     /// The zone as a zone file.
     @http.get(path: "/api/export")
     fn export(origin: str) -> http.Response fails { std.NotFound }
+
+    /// The latest changes, newest first. `origin` limits them to one zone, and `before` to those with a
+    /// lower id.
+    @http.get(path: "/api/changes")
+    fn changes(origin: Option<str>, before: Option<i64>) -> Vec<ChangeView> fails { http.Answered }
+
+    @http.get(path: "/api/change")
+    fn change(id: i64) -> ChangeDetail fails { http.Answered }
+
+    @http.post(path: "/api/undo")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn undo(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: UndoRequest) -> EditSummary fails { http.Answered }
 
     @http.post(path: "/api/records")
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
@@ -259,6 +303,23 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, AdminAcc
         http.Response.text(200, std.text.join(lines, "\n"))
     }
 
+    fn changes(origin: Option<str>, before: Option<i64>) -> Vec<ChangeView> fails { http.Answered } {
+        let name: Option<Name> = if origin is .Some(text) { .Some(read_origin(text)?) } else { .None }
+        let found = Zones.changes(name, before ?? i64.MAX) catch { StoreError { message } => fail problem(500, "storage", message, []) }
+        found.map { c => change_view(c) }
+    }
+
+    fn change(id: i64) -> ChangeDetail fails { http.Answered } {
+        let found = find_change(id, MAX_SHOWN_RECORDS)?
+        ChangeDetail { change: change_view(found.change), added: record_views(found.added), removed: record_views(found.removed) }
+    }
+
+    fn undo(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: UndoRequest) -> EditSummary fails { http.Answered } {
+        let found = find_change(request.id, u64.MAX)?
+        let origin = read_origin(found.change.zone)?
+        change_zone(origin, .Undo(found), request.dry_run, "${caller_name(authorization, cookie)}, undoing change ${request.id}")?
+    }
+
     fn edit_records(_requested_by: str, authorization: Option<str>, cookie: Option<str>, edit: RecordsEdit) -> EditSummary fails { http.Answered } {
         let origin = read_origin(edit.origin)?
         let change: ZoneEdit = .Change { remove: read_inputs(origin, edit.remove)?, add: read_inputs(origin, edit.add)? }
@@ -355,6 +416,18 @@ priv fn read_inputs(origin: Name, inputs: Vec<RecordView>) -> Vec<Record> fails 
         })
     }
     out
+}
+
+priv fn find_change(id: i64, limit: u64) -> ChangeRecords needs { Zones } fails { http.Answered } {
+    let found = Zones.change(id, limit) catch { StoreError { message } => fail problem(500, "storage", message, []) }
+    found ?? fail problem(404, "no_change", "the history holds no change $id", [])
+}
+
+priv fn change_view(c: Change) -> ChangeView {
+    ChangeView {
+        id: c.id, zone: c.zone.clone(), at_ms: c.at_ms, by: c.by.clone(), kind: c.kind.text(), serial: c.serial, added: c.added,
+        removed: c.removed,
+    }
 }
 
 priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool, caller: str) -> EditSummary
