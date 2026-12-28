@@ -48,7 +48,7 @@ pub fn edit_zone(origin: Name, edit: ZoneEdit, dry_run: bool, reason: str) -> Ed
 {
     let zone = origin.text()
     let is_delete = edit is .Delete
-    let summary = Zones.edit(origin, edit, dry_run) catch {
+    let summary = Zones.edit(origin, edit, dry_run, reason) catch {
         e => {
             if e is .Storage { message } {
                 std.Log.error("edit failed", [.Str("zone", zone), .Str("reason", reason), .Str("error", message)])

@@ -1,0 +1,195 @@
+/// The changes made to zones in the database: who made them, what they did, and how to undo them.
+namespace bloodns
+
+/// Changes kept for each zone. The oldest go first.
+priv const MAX_CHANGES: i64 = 1000
+/// Records kept for each zone's changes, so that big ones cannot fill the disk. The latest change is
+/// always kept.
+priv const MAX_CHANGE_RECORDS: i64 = 1_000_000
+/// Changes listed at once.
+pub const CHANGES_PER_PAGE: u64 = 50
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Created, Changed, Deleted }
+
+pub fn ChangeKind.text(k: ChangeKind) -> str {
+    match k {
+        .Created => "created",
+        .Changed => "changed",
+        .Deleted => "deleted",
+    }
+}
+
+/// One stored change to a zone.
+@derive(Eq, Show)
+pub struct Change {
+    pub id: i64,
+    pub zone: str,
+    pub at_ms: i64,
+    /// Who asked for it, such as `admin`.
+    pub by: str,
+    pub kind: ChangeKind,
+    /// The zone's serial after the change, or for a deletion the last one it had.
+    pub serial: u32,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// A change with its records. For a new zone, `added` is empty: undoing that needs only its serial.
+pub struct ChangeRecords {
+    pub change: Change,
+    pub added: Vec<Record>,
+    pub removed: Vec<Record>,
+}
+
+@derive(sql.Row)
+priv struct StoredChange {
+    id: i64,
+    zone: str,
+    at_ms: i64,
+    by: str,
+    kind: str,
+    serial: i64,
+    added: i64,
+    removed: i64,
+}
+
+@derive(sql.Row)
+priv struct StoredChangeRecord {
+    id: i64,
+    is_added: i64,
+    owner: str,
+    ttl: i64,
+    record_type: str,
+    data: str,
+}
+
+priv fn StoredChange.read(c: StoredChange) -> Change {
+    Change {
+        id: c.id,
+        zone: c.zone.clone(),
+        at_ms: c.at_ms,
+        by: c.by.clone(),
+        kind: if c.kind == "created" { .Created } else if c.kind == "deleted" { .Deleted } else { .Changed },
+        serial: std.num.clamp(c.serial, 0, 4_294_967_295).to_u32(),
+        added: std.num.clamp(c.added, 0, i64.MAX).to_u64(),
+        removed: std.num.clamp(c.removed, 0, i64.MAX).to_u64(),
+    }
+}
+
+/// Notes in the transaction that stores it that `by` turned `old` into `new`.
+priv fn record_change(mut tx: sql.Tx, origin: Name, old: Option<Zone>, new: Option<Zone>, by: str, at_ms: i64)
+    needs { sql.Db }
+    fails { sql.Error }
+{
+    let kind: ChangeKind = if new is .None { .Deleted } else if old is .None { .Created } else { .Changed }
+    let (added, removed) = difference(records_of(new), records_of(old))
+    if kind is .Changed && added.is_empty() && removed.is_empty() { return }
+    let zone = origin.text()
+    let last = if new is .Some(z) { z.soa.serial } else if old is .Some(z) { z.soa.serial } else { 0 }
+    let _ = tx.exec(sql"INSERT INTO changes(zone, at_ms, changed_by, kind, serial, added, removed) VALUES($zone, $at_ms, $by, ${kind.text()}, $last, ${added.len().to_i64()}, ${removed.len().to_i64()})")?
+    let id = tx.scalar<i64>(sql"SELECT max(id) FROM changes")?
+    if !(kind is .Created) { insert_change_records(mut tx, id, 1, added)? }
+    insert_change_records(mut tx, id, 0, removed)?
+    let _ = tx.exec(sql"DELETE FROM changes WHERE id IN (SELECT id FROM (SELECT id, row_number() OVER newest AS place, sum(removed + CASE kind WHEN 'created' THEN 0 ELSE added END) OVER newest AS total FROM changes WHERE zone = $zone WINDOW newest AS (ORDER BY id DESC)) WHERE place > 1 AND (place > $MAX_CHANGES OR total > $MAX_CHANGE_RECORDS))")?
+}
+
+priv fn insert_change_records(mut tx: sql.Tx, change_id: i64, is_added: i64, records: Vec<Record>) needs { sql.Db } fails { sql.Error } {
+    for r in records {
+        let _ = tx.exec(sql"INSERT INTO change_records(change_id, is_added, owner, ttl, type, data) VALUES($change_id, $is_added, ${r.owner.text()}, ${r.ttl}, ${r.data.record_type().text()}, ${r.data.text()})")?
+    }
+}
+
+/// The newest changes with an id below `before`, to one zone or to all.
+priv fn load_changes(origin: Option<Name>, before: i64) -> Vec<Change> needs { sql.Db } fails { sql.Error } {
+    let limit = CHANGES_PER_PAGE.to_i64()
+    let rows = if origin is .Some(name) {
+        sql"SELECT id, zone, at_ms, changed_by AS by, kind, serial, added, removed FROM changes WHERE id < $before AND zone = ${name.text()} ORDER BY id DESC LIMIT $limit".query_as<StoredChange>()?
+    } else {
+        sql"SELECT id, zone, at_ms, changed_by AS by, kind, serial, added, removed FROM changes WHERE id < $before ORDER BY id DESC LIMIT $limit".query_as<StoredChange>()?
+    }
+    rows.map { c => c.read() }
+}
+
+/// The change `id` with its first `limit` records, or none if it is not kept.
+priv fn load_change(id: i64, limit: u64) -> Option<ChangeRecords> needs { sql.Db } fails { sql.Error, Fault } {
+    let found = sql"SELECT id, zone, at_ms, changed_by AS by, kind, serial, added, removed FROM changes WHERE id = $id".query_as<StoredChange>()?
+    if found.is_empty() { return .None }
+    let out = ChangeRecords { change: found[0].read(), added: [], removed: [] }
+    let after: i64 = 0
+    let left = limit
+    while left > 0 {
+        let size = std.num.min(left, PAGE_ROWS)
+        let page = sql"SELECT id, is_added, owner, ttl, type AS record_type, data FROM change_records WHERE change_id = $id AND id > $after ORDER BY id LIMIT ${size.to_i64()}".query_as<StoredChangeRecord>()?
+        for r in page {
+            after = r.id
+            let ttl = std.num.clamp(r.ttl, 0, 2_147_483_647).to_u32()
+            let record = parse_record(Name.root(), r.owner, ttl, r.record_type, r.data)?
+            if r.is_added == 1 { out.added.push(record) } else { out.removed.push(record) }
+        }
+        if page.len() < size { break }
+        left -= size
+    }
+    // Another edit may have dropped this change from the history between two pages.
+    let is_whole = out.removed.len() == out.change.removed && (out.change.kind is .Created || out.added.len() == out.change.added)
+    if limit == u64.MAX && !is_whole { fail Fault { message: "its records are no longer all there" } }
+    .Some(out)
+}
+
+/// The edit that takes this change back, for the zone as it is `now`. It leaves later changes alone,
+/// and fails if one of them is in the way.
+pub fn ChangeRecords.reverse(c: ChangeRecords, now: Option<Zone>) -> ZoneEdit fails { EditError } {
+    match c.change.kind {
+        .Created => {
+            let .Some(zone) = now else { fail .NoZone }
+            if zone.soa.serial != c.change.serial || zone.record_count != c.change.added {
+                fail .Invalid { message: "the zone has changed since it was created; to drop it with those changes, delete it" }
+            }
+            .Delete
+        },
+        .Deleted => {
+            if now is .Some(_) { fail .Invalid { message: "there is a zone of this name again; delete it first" } }
+            if c.removed.is_empty() { fail .Invalid { message: "the zone was broken when it was deleted, so there is nothing to bring back" } }
+            .Import { records: c.removed.clone(), replace: true }
+        },
+        .Changed => {
+            let .Some(zone) = now else { fail .NoZone }
+            let remove = [r.clone() for r in c.added if !(r.data is .Soa(_))]
+            let add = [r.clone() for r in c.removed if !(r.data is .Soa(_))]
+            let there: Map<str, bool> = Map.new()
+            for r in zone.records() { there.insert(r.text(), true) }
+            for r in remove { if !there.contains(r.text()) { fail .Missing { record: r.text() } } }
+            // Putting a record back sets the TTL of its whole set, which someone may have changed since.
+            for r in add {
+                let record_type = r.data.record_type()
+                let set = zone.record_set(r.owner, record_type)
+                let is_checked = remove.any({ gone => gone.owner == r.owner && gone.data.record_type() == record_type })
+                if !is_checked && !set.is_empty() && set[0].ttl != r.ttl {
+                    fail .Invalid { message: "the TTL of ${r.owner} ${record_type.text()} has changed since; it was ${r.ttl} and is ${set[0].ttl}" }
+                }
+            }
+            // Every change moves the serial, and undoing one moves it on again. Put back the rest of
+            // the SOA if the change touched it.
+            for old in c.removed {
+                for new in c.added {
+                    if !(old.data is .Soa(_)) || !(new.data is .Soa(_)) || is_same_but_serial(old, new) { continue }
+                    for soa in zone.record_set(zone.origin, .Soa) {
+                        if !is_same_but_serial(soa, new) { fail .Missing { record: new.text() } }
+                    }
+                    add.push(old.clone())
+                }
+            }
+            .Change { remove, add }
+        },
+    }
+}
+
+/// Whether two SOA records differ in nothing but the serial.
+priv fn is_same_but_serial(a: Record, b: Record) -> bool {
+    if a.data is .Soa(x) && b.data is .Soa(y) {
+        let same = x.clone()
+        same.serial = y.serial
+        return a.ttl == b.ttl && same == y
+    }
+    false
+}

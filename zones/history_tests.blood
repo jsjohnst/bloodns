@@ -1,0 +1,154 @@
+namespace bloodns
+
+priv fn undo_change(id: i64) -> EditSummary needs { Zones } fails { StoreError, std.NotFound, EditError, NameError } {
+    let found = Zones.change(id, u64.MAX)? ?? fail std.NotFound {}
+    let origin = Name.parse(found.change.zone, Name.root())?
+    Zones.edit(origin, .Undo(found), false, "undo")?
+}
+
+/// Every record but the SOA, whose serial always moves on.
+priv fn texts_but_soa() -> Vec<str> needs { Zones } fails { NameError } { [t.clone() for t in stored_texts()? if !t.contains(" SOA ")] }
+
+test "the history says who changed what, and undoing brings it back" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let first = texts_but_soa()?
+            let _ = Zones.edit(example()?, .Change { remove: [line("ns 60 A 192.0.2.1")?], add: [line("ns 300 A 192.0.2.2")?] }, false, "admin")?
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [line("late 60 A 192.0.2.3")?] }, false, "token deploy")?
+            // Neither a dry run nor an edit that changes nothing is noted.
+            let _ = Zones.edit(example()?, .Delete, true, "admin")?
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [line("late 60 A 192.0.2.3")?] }, false, "admin")?
+
+            let list = Zones.changes(.None, i64.MAX)?
+            assert list.map({ c => c.by.clone() }) == ["token deploy", "admin", "test"]
+            assert list.map({ c => c.kind }) == [ChangeKind.Changed, ChangeKind.Changed, ChangeKind.Created]
+            assert list[1].added == 2 && list[1].removed == 2 && list[1].serial == 2
+            assert Zones.changes(.Some(example()?), 2)?.len() == 1
+            assert Zones.changes(.Some(Name.parse("other.", Name.root())?), i64.MAX)?.is_empty()
+            assert Zones.change(99, 10)? is .None
+
+            // An older change can be undone, and the later one stays.
+            assert undo_change(2)?.serial == 4
+            let after = [t.clone() for t in texts_but_soa()? if !t.starts_with("late.")]
+            assert after == first
+            assert texts_but_soa()?.len() == first.len() + 1
+            // It cannot be undone twice, but the undoing can be.
+            assert (try Zones.edit(example()?, .Undo(Zones.change(2, 100)? ?? fail std.NotFound {}), false, "x")).err() is .Some(EditError.Missing { .. })
+            let _ = undo_change(4)?
+            assert texts_but_soa()?.any({ t => t == "ns.example.com. 300 A 192.0.2.2" })
+        }
+        provide { Zones.Database } { assert Zones.changes(.None, i64.MAX)?.len() == 5 }
+    }
+}
+
+test "a deleted zone comes back whole, and a new one goes" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let before = stored_texts()?
+            let _ = Zones.edit(example()?, .Delete, false, "admin")?
+            assert stored_texts()?.is_empty()
+            assert undo_change(2)?.added == 14
+            assert stored_texts()? == before
+            // The zone is there again.
+            assert (try Zones.edit(example()?, .Undo(Zones.change(2, 100)? ?? fail std.NotFound {}), false, "x")).err() is .Some(EditError.Invalid { .. })
+            let _ = undo_change(3)?
+            assert stored_texts()?.is_empty()
+            let _ = undo_change(4)?
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [line("late 60 A 192.0.2.3")?] }, false, "admin")?
+            // Dropping it now would lose the later change too.
+            assert (try Zones.edit(example()?, .Undo(Zones.change(1, 100)? ?? fail std.NotFound {}), false, "x")).err() is .Some(EditError.Invalid { .. })
+        }
+    }
+}
+
+test "undoing an SOA change restores it under a newer serial" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [line("@ 60 SOA ns admin 1 9 9 9 9")?] }, false, "admin")?
+            assert undo_change(2)?.serial == 3
+            assert stored_texts()?.any({ t => t == "example.com. 60 SOA ns.example.com. . 3 2 3 4 5" })
+        }
+    }
+}
+
+test "only so many changes are kept, for each zone" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                for _ in 0..1005 {
+                    let _ = tx.exec(sql"INSERT INTO changes(zone, at_ms, changed_by, kind, serial, added, removed) VALUES('example.com.', 0, 'x', 'changed', 1, 1, 0)")?
+                }
+                let _ = tx.exec(sql"INSERT INTO changes(zone, at_ms, changed_by, kind, serial, added, removed) VALUES('other.', 0, 'x', 'changed', 1, 5000000, 0)")?
+            })?
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [line("late 60 A 192.0.2.3")?] }, false, "admin")?
+            assert sql"SELECT count(*) FROM changes WHERE zone = 'example.com.'".scalar<i64>()? == 1000
+            assert sql"SELECT count(*) FROM changes WHERE zone = 'other.'".scalar<i64>()? == 1
+            // One change too big for the limit pushes out those before it, but stays itself.
+            let _ = sql"UPDATE changes SET added = 1000000 WHERE id = (SELECT max(id) FROM changes)".exec()?
+            let _ = Zones.edit(example()?, .Delete, false, "admin")?
+            assert sql"SELECT count(*) FROM changes WHERE zone = 'example.com.'".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM change_records".scalar<i64>()? == 15
+        }
+    }
+}
+
+test "an undo leaves a later TTL alone" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            let _ = import_zone("$EVERY_TYPE\nw 3600 A 10.0.0.1\nw 3600 A 10.0.0.2\n", true)?
+            let _ = Zones.edit(example()?, .Change { remove: [line("w 3600 A 10.0.0.1")?], add: [] }, false, "admin")?
+            let _ = Zones.edit(example()?, .Change { remove: [line("w 3600 A 10.0.0.2")?], add: [line("w 60 A 10.0.0.2")?] }, false, "admin")?
+            assert (try Zones.edit(example()?, .Undo(Zones.change(2, 100)? ?? fail std.NotFound {}), false, "x")).err() is .Some(EditError.Invalid { .. })
+            // In the other order both can be undone.
+            let _ = undo_change(3)?
+            let _ = undo_change(2)?
+            assert stored_texts()?.any({ t => t == "w.example.com. 3600 A 10.0.0.1" })
+        }
+    }
+}
+
+test "undoing the creation of a zone never drops a newer one" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database } {
+            for _ in 0..2 {
+                let _ = import_zone(EVERY_TYPE, true)?
+                let _ = Zones.edit(example()?, .Delete, false, "admin")?
+            }
+            let _ = import_zone(EVERY_TYPE, true)?
+            for id in [1i64, 3] {
+                assert (try Zones.edit(example()?, .Undo(Zones.change(id, 100)? ?? fail std.NotFound {}), false, "x")).err() is .Some(EditError.Invalid { .. })
+            }
+            let _ = undo_change(5)?
+            assert stored_texts()?.is_empty()
+        }
+    }
+}
+
+test "a zone too big to edit comes back after it was deleted" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.Log.Null, sql.sqlite.Memory } {
+        prepare_store()?
+        let text = "$EVERY_TYPE\n"
+        let long = std.text.repeat("x", 200)
+        for i in 0..400 { text.push("big 60 TXT \"$i$long\"\n") }
+        write_zone("example.com.zone", text)?
+        let _ = seed_store("zones", false)?
+        provide { Zones.Database } {
+            let before = stored_texts()?
+            assert before.len() > 400
+            let _ = Zones.edit(example()?, .Delete, false, "admin")?
+            let last = Zones.changes(.None, i64.MAX)?[0]
+            let _ = undo_change(last.id)?
+            assert stored_texts()? == before
+        }
+    }
+}

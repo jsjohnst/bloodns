@@ -23,7 +23,7 @@ priv fn parse(text: str) -> Vec<Record> fails { BadLines, NameError } { read_rec
 priv fn example() -> Name fails { NameError } { Name.parse("example.com.", Name.root())? }
 
 priv fn import_zone(text: str, replace: bool) -> EditSummary needs { Zones } fails { BadLines, NameError, EditError } {
-    Zones.edit(example()?, .Import { records: parse(text)?, replace }, false)?
+    Zones.edit(example()?, .Import { records: parse(text)?, replace }, false, "test")?
 }
 
 priv fn stored_texts() -> Vec<str> needs { Zones } fails { NameError } {
@@ -65,16 +65,16 @@ test "edits store what changed and raise the serial" {
             let new = line("ns 300 A 192.0.2.2")?
             let edit: ZoneEdit = .Change { remove: [old.clone()], add: [new] }
             // The SOA counts as one more record out and in.
-            let planned = Zones.edit(example()?, edit, true)?
+            let planned = Zones.edit(example()?, edit, true, "test")?
             assert planned.added == 2 && planned.removed == 2 && planned.serial == 2
             assert stored_texts()?.any({ t => t == "ns.example.com. 60 A 192.0.2.1" })
-            assert Zones.edit(example()?, edit, false)? == planned
+            assert Zones.edit(example()?, edit, false, "test")? == planned
             let _ = Zones.reload()?
             assert stored_texts()?.any({ t => t == "ns.example.com. 300 A 192.0.2.2" })
             // Someone else's change is not overwritten.
-            assert (try Zones.edit(example()?, edit, false)).err() == .Some(EditError.Missing { record: old.text() })
+            assert (try Zones.edit(example()?, edit, false, "test")).err() == .Some(EditError.Missing { record: old.text() })
             // Nothing to do leaves the serial alone.
-            assert Zones.edit(example()?, .Change { remove: [], add: [line("ns 300 A 192.0.2.2")?] }, false)?.serial == 2
+            assert Zones.edit(example()?, .Change { remove: [], add: [line("ns 300 A 192.0.2.2")?] }, false, "test")?.serial == 2
         }
     }
 }
@@ -86,9 +86,9 @@ test "an edit that would break the zone changes nothing" {
             let _ = import_zone(EVERY_TYPE, true)?
             let before = stored_texts()?
             for bad in ["ns 60 CNAME other", "x.old 60 A 192.0.2.1", "a.b 60 TXT x"] {
-                assert (try Zones.edit(example()?, .Change { remove: [], add: [line(bad)?] }, false)).err() is .Some(EditError.Invalid { .. })
+                assert (try Zones.edit(example()?, .Change { remove: [], add: [line(bad)?] }, false, "test")).err() is .Some(EditError.Invalid { .. })
             }
-            assert (try Zones.edit(example()?, .Change { remove: [line("@ 60 NS ns")?], add: [] }, false)).err() is .Some(EditError.Invalid { .. })
+            assert (try Zones.edit(example()?, .Change { remove: [line("@ 60 NS ns")?], add: [] }, false, "test")).err() is .Some(EditError.Invalid { .. })
             assert stored_texts()? == before
             assert sql"SELECT count(*) FROM records".scalar<i64>()? == 14
         }
@@ -99,14 +99,14 @@ test "an import merges or replaces, and a zone can be dropped" {
     provide { std.sys.Clock.Test, sql.sqlite.Memory } {
         prepare_store()?
         provide { Zones.Database } {
-            assert (try Zones.edit(example()?, .Import { records: parse("x 60 A 192.0.2.1")?, replace: false }, false)).err() == .Some(EditError.NoZone)
+            assert (try Zones.edit(example()?, .Import { records: parse("x 60 A 192.0.2.1")?, replace: false }, false, "test")).err() == .Some(EditError.NoZone)
             let _ = import_zone(EVERY_TYPE, true)?
             assert import_zone("x 60 A 192.0.2.1\ny 60 A 192.0.2.1", false)?.serial == 2
             assert stored_texts()?.len() == 16
             // Without an SOA of its own, a replacement keeps the old one.
             assert import_zone("@ 60 NS ns.example.net.", true)?.serial == 3
             assert stored_texts()?.len() == 2
-            let _ = Zones.edit(example()?, .Delete, false)?
+            let _ = Zones.edit(example()?, .Delete, false, "test")?
             assert stored_texts()?.is_empty() && Zones.reload()?.zones == 0
             assert sql"SELECT count(*) FROM records".scalar<i64>()? == 0
         }
@@ -183,7 +183,7 @@ test "legal but likely mistakes are warned about" {
     assert zone.origin == origin
 }
 
-priv fn only_added(edit: ZoneEdit) -> EditSummary needs { Zones } fails { NameError, EditError } { Zones.edit(example()?, edit, false)? }
+priv fn only_added(edit: ZoneEdit) -> EditSummary needs { Zones } fails { NameError, EditError } { Zones.edit(example()?, edit, false, "test")? }
 
 test "names with any byte in them read back the same" (seed: u64) {
     let rng = std.rand.seeded(seed)
@@ -230,7 +230,7 @@ test "a bad row spoils only its own zone, which can be deleted" {
         let other = Name.parse("example.net.", Name.root())?
         provide { Zones.Database } {
             let _ = import_zone(EVERY_TYPE, true)?
-            let _ = Zones.edit(other, .Import { records: read_records("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns", other)?, replace: true }, false)?
+            let _ = Zones.edit(other, .Import { records: read_records("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns", other)?, replace: true }, false, "test")?
         }
         for bad in ["-1", "x"] {
             let _ = sql"UPDATE records SET ttl = $bad WHERE owner = ${"ns.example.com."}".exec()?
