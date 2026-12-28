@@ -195,7 +195,7 @@ END
 
 There you can also give a key other names or revoke it, both at once, and see when it was last used. The secrets are in the database. A new database is readable only by the user that runs the server; for one made by an earlier version, run `chmod 600 bloodns.db*`. The admin interface speaks plain HTTP: from another machine, use an SSH tunnel as under [Login](#login).
 
-Keys can come from a file too, with `--update-keys update.keys`, in the syntax of BIND's `tsig-keygen` with an `allow` line. Those are changed in the file, and `SIGHUP` reads it again:
+Keys can come from a file too, with `--update-keys update.keys`, in the syntax of BIND's `tsig-keygen` with an `allow` line. Those are changed in the file, and `SIGHUP` reads it again. If the database has a key of the same name, that one counts:
 
 ```
 key "laptop" {

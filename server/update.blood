@@ -103,7 +103,7 @@ pub fn needs_turn(packet: [u8]) -> bool needs { UpdateKeys, SeenUpdates, std.sys
 
 /// Carries out one update and writes the signed reply. Unsigned updates are always refused.
 pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
-    needs { Zones, Telemetry, UpdateKeys, SeenUpdates, std.Log, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, std.Log, std.sys.Clock }
 {
     let message = read_update(packet) catch {
         Rejected.Refuse { header, code } => return (write_refusal(header, code), code, ""),
@@ -147,8 +147,18 @@ pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
     (reply.into_vec(), code, zone)
 }
 
-/// Makes the update that `key` signed, if it may.
-priv fn carry_out(message: UpdateMessage, key: UpdateKey, client: str) -> ResponseCode needs { Zones, Telemetry, std.Log } {
+/// Makes the update that `signed_with` signed, if it still may when its turn comes.
+priv fn carry_out(message: UpdateMessage, signed_with: UpdateKey, client: str) -> ResponseCode needs { Zones, Telemetry, UpdateKeys, UpdateTurn, std.Log } {
+    let lock = UpdateTurn.lock()
+    defer Shared.release_mutex(move lock)
+    Shared.with_mutex(lock) { _ =>
+        let .Some(key) = UpdateKeys.find(signed_with.name) else { return .Refused }
+        if key.secret != signed_with.secret { return .Refused }
+        update_as(message, key, client)
+    }
+}
+
+priv fn update_as(message: UpdateMessage, key: UpdateKey, client: str) -> ResponseCode needs { Zones, Telemetry, std.Log } {
     let signer = key.name.text()
     let zone = message.zone.text()
     for p in message.request.prerequisites { if !p.owner().is_within(message.zone) { return .NotInZone } }

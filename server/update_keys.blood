@@ -36,6 +36,20 @@ pub struct KeyView {
     pub used_at_ms: i64,
 }
 
+/// Dynamic updates are judged and made one at a time, and permissions change only between them. So once a
+/// permission is taken back, nothing that was waiting can still use it.
+pub service UpdateTurn {
+    fn lock() -> Shared<Mutex<()>>
+}
+
+pub layer UpdateTurn.Live: UpdateTurn {
+    let held: Shared<Mutex<()>> = Shared.new_mutex(())
+    defer close_turn(move held)
+    fn lock() -> Shared<Mutex<()>> { held.share() }
+}
+
+priv fn close_turn(move held: Shared<Mutex<()>>) { Shared.release_mutex(move held) }
+
 pub service UpdateKeys {
     fn find(name: Name) -> Option<UpdateKey>
     /// Notes that the key signed something.
@@ -52,13 +66,11 @@ pub service UpdateKeys {
 
 /// The keys in the database, and those in the file at `path` if there is one.
 pub layer UpdateKeys.Stored(path: Option<str>): UpdateKeys
-    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { UpdateTurn, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
     fails { StoreError }
 {
     let keys: Mutex<Vec<HeldKey>> = open_keys(path)?
     let uses: Mutex<Map<str, i64>> = Mutex.new(Map.new())
-    /// Held while the stored keys change, so that `keys` always ends up as the latest of them.
-    let changing: Mutex<()> = Mutex.new(())
 
     fn find(name: Name) -> Option<UpdateKey> {
         keys.with { held =>
@@ -72,17 +84,22 @@ pub layer UpdateKeys.Stored(path: Option<str>): UpdateKeys
     fn list() -> Vec<KeyView> {
         let views = keys.with { held => held.map { h => key_view(h) } }
         uses.with { u => for i in 0..views.len() { views[i].used_at_ms = u.get_cloned("${views[i].name}.") ?? 0 } }
+        views.sort_by({ a, b => a.name.cmp(b.name) })
         views
     }
 
     fn create(name: str, algorithm: MacAlgorithm, allowed: Vec<str>) -> UpdateKey fails { Fault, StoreError } {
         let key = UpdateKey { name: read_key_name(name)?, algorithm, secret: random_secret(algorithm)?, allowed: read_allowed(allowed)? }
-        changing.with { _ =>
-            if keys.with({ held => held.any({ h => h.key.name == key.name }) }) { fail Fault { message: "there is a key named $name already" } }
-            store_key(key)?
+        let lock = UpdateTurn.lock()
+        defer Shared.release_mutex(move lock)
+        Shared.with_mutex(lock) { _ =>
+            // The file may have changed since it was read. What else is in it waits for a reload.
+            let is_taken = keys.with({ held => held.any({ h => h.key.name == key.name }) }) || read_key_file(path)?.any({ k => k.name == key.name })
+            if is_taken { fail Fault { message: "there is a key named $name already" } }
+            let created_at_ms = std.time.wall_ns() / 1_000_000
+            store_key(key, created_at_ms)?
             uses.with { mut u => { let _ = u.remove(key.name.text()) } }
-            let next = load_keys(path)?
-            keys.with { mut held => held = move next }
+            keys.with { mut held => held.push(HeldKey { key: key.clone(), is_from_file: false, created_at_ms }) }
         }
         key
     }
@@ -90,26 +107,30 @@ pub layer UpdateKeys.Stored(path: Option<str>): UpdateKeys
     fn limit(name: str, allowed: Vec<str>) fails { Fault, StoreError } {
         let key_name = read_key_name(name)?
         let names = read_allowed(allowed)?
-        changing.with { _ =>
+        let lock = UpdateTurn.lock()
+        defer Shared.release_mutex(move lock)
+        Shared.with_mutex(lock) { _ =>
             check_stored(keys, key_name)?
             store_limits(key_name, names)?
-            let next = load_keys(path)?
-            keys.with { mut held => held = move next }
+            keys.with { mut held => for i in 0..held.len() { if held[i].key.name == key_name { held[i].key.allowed = names.clone() } } }
         }
     }
 
     fn revoke(name: str) fails { Fault, StoreError } {
         let key_name = read_key_name(name)?
-        changing.with { _ =>
+        let lock = UpdateTurn.lock()
+        defer Shared.release_mutex(move lock)
+        Shared.with_mutex(lock) { _ =>
             check_stored(keys, key_name)?
             delete_key(key_name)?
-            // Before anything that could fail: the key must not work any longer.
             keys.with { mut held => held.retain({ h => h.key.name != key_name }) }
         }
     }
 
     fn reload() -> u64 fails { StoreError } {
-        changing.with { _ =>
+        let lock = UpdateTurn.lock()
+        defer Shared.release_mutex(move lock)
+        Shared.with_mutex(lock) { _ =>
             let next = load_keys(path)?
             let count = next.len()
             keys.with { mut held => held = move next }
@@ -161,13 +182,13 @@ priv fn read_key_name(text: str) -> Name fails { Fault } {
 }
 
 priv fn read_allowed(texts: Vec<str>) -> Vec<Name> fails { Fault } {
+    if texts.len() > MAX_ALLOWED { fail Fault { message: "a key can have at most $MAX_ALLOWED names; allow a name above them instead" } }
     let names: Vec<Name> = []
     for text in texts {
         let name = Name.parse(text, Name.root()) catch { e => fail Fault { message: "bad name `$text`: $e" } }
         if !names.contains(name) { names.push(name) }
     }
     if names.is_empty() { fail Fault { message: "say which names the key may change" } }
-    if names.len() > MAX_ALLOWED { fail Fault { message: "a key can have at most $MAX_ALLOWED names; allow a name above them instead" } }
     names
 }
 
@@ -203,8 +224,7 @@ priv struct StoredKey {
     created_at_ms: i64,
 }
 
-priv fn store_key(key: UpdateKey) needs { sql.Db, std.sys.Clock } fails { StoreError } {
-    let created_at_ms = std.time.wall_ns() / 1_000_000
+priv fn store_key(key: UpdateKey, created_at_ms: i64) needs { sql.Db } fails { StoreError } {
     let secret = std.enc.base64_str(key.secret, .Standard)
     try {
         let _ = sql"INSERT INTO update_keys(name, algorithm, secret, allowed, created_at_ms) VALUES(${key.name.text()}, ${key.algorithm.text()}, $secret, ${allowed_text(key.allowed)}, $created_at_ms)".exec()?
@@ -226,26 +246,33 @@ priv fn delete_key(name: Name) needs { sql.Db } fails { StoreError } {
 /// One name on each line; a line end within a name is written as `\010`.
 priv fn allowed_text(names: Vec<Name>) -> str { std.text.join(names.map { n => n.text() }, "\n") }
 
-priv fn open_keys(path: Option<str>) -> Mutex<Vec<HeldKey>> needs { sql.Db, std.sys.Fs } fails { StoreError } { Mutex.new(load_keys(path)?) }
+priv fn open_keys(path: Option<str>) -> Mutex<Vec<HeldKey>> needs { sql.Db, std.sys.Fs, std.Log } fails { StoreError } { Mutex.new(load_keys(path)?) }
 
-priv fn load_keys(path: Option<str>) -> Vec<HeldKey> needs { sql.Db, std.sys.Fs } fails { StoreError } {
+priv fn load_keys(path: Option<str>) -> Vec<HeldKey> needs { sql.Db, std.sys.Fs, std.Log } fails { StoreError } {
     let held = read_stored_keys()?
     for key in read_key_file(path)? {
         if held.any({ h => h.key.name == key.name }) {
-            fail StoreError { message: "key ${key_title(key.name)} is in the database too: take it out of ${path ?? ""}, or give it another name" }
+            let name = key_title(key.name)
+            std.Log.error("a key is in the key file and in the database; using the one in the database", [.Str("key", name)])
+            continue
         }
         held.push(HeldKey { key: key.clone(), is_from_file: true, created_at_ms: 0 })
     }
     held
 }
 
-priv fn read_stored_keys() -> Vec<HeldKey> needs { sql.Db } fails { StoreError } {
+priv fn read_stored_keys() -> Vec<HeldKey> needs { sql.Db, std.Log } fails { StoreError } {
     let rows = sql"SELECT name, algorithm, secret, allowed, created_at_ms FROM update_keys ORDER BY name".query_as<StoredKey>() catch {
         e => fail StoreError { message: "the update keys cannot be read: $e" },
     }
     let held: Vec<HeldKey> = []
     for row in rows {
-        let key = row.parse() catch { Fault { message } => fail StoreError { message: "update key ${row.name} in the database: $message" } }
+        let key = row.parse() catch {
+            Fault { message } => {
+                std.Log.error("an update key in the database is damaged and does not work", [.Str("key", row.name), .Str("error", message)])
+                continue
+            },
+        }
         held.push(HeldKey { key, is_from_file: false, created_at_ms: row.created_at_ms })
     }
     held

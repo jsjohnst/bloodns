@@ -473,7 +473,7 @@ const splitNames = text => text.split(/[\s,]+/).filter(Boolean);
 async function limitKey(key) {
   const text = prompt(`Names that ${key.name} may change, each with all below it:`, key.allowed.join(" "));
   if (text === null) return;
-  try { await post("/api/limit-update-key", { name: key.name, allowed: splitNames(text) }); notify(`Changed the names of key ${key.name}`, "good"); }
+  try { await post("/api/limit-update-key", { name: key.name, allowed: text.split(/\s+/).filter(Boolean) }); notify(`Changed the names of key ${key.name}`, "good"); }
   catch (e) { notify("Not changed: " + e.message, "bad"); }
   loadKeys().catch(() => {});
 }

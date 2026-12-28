@@ -23,7 +23,7 @@ test "keys can be made, limited and revoked, and outlast a restart" {
         write_zone("example.com.zone", GOOD_ZONE)?
         let _ = seed_store("zones", false)?
         let now = unix_seconds() + 1
-        provide { UpdateKeys.Stored(.None), Zones.Database(true) } {
+        provide { UpdateTurn.Live, UpdateKeys.Stored(.None), Zones.Database(true) } {
             let key = UpdateKeys.create("Laptop", .Sha384, ["home.example.com", "home.example.com."])?
             assert key.secret.len() == 48 && key.allowed.len() == 1
             // The client's file reads back as the same key.
@@ -37,7 +37,7 @@ test "keys can be made, limited and revoked, and outlast a restart" {
             assert elsewhere == .Refused
             assert !can_create("laptop.", ["x"])
         }
-        provide { UpdateKeys.Stored(.None), Zones.Database(true) } {
+        provide { UpdateTurn.Live, UpdateKeys.Stored(.None), Zones.Database(true) } {
             let view = UpdateKeys.list()[0]
             assert view.name == "laptop" && view.allowed == ["other.example.com."] && view.algorithm == "hmac-sha384"
             let .Some(key) = UpdateKeys.find(Name.parse("laptop.", Name.root())?) else { fail std.NotFound {} }
@@ -53,7 +53,7 @@ test "keys from the file can only be changed there, and bad requests are refused
     provide { TestHost, sql.sqlite.Memory } {
         prepare_store()?
         std.sys.write_text("keys", KEY_FILE)?
-        provide { UpdateKeys.Stored(.Some("keys")) } {
+        provide { UpdateTurn.Live, UpdateKeys.Stored(.Some("keys")) } {
             assert UpdateKeys.list()[0].is_from_file
             for name in ["laptop", "nobody"] {
                 assert !can_revoke(name)
@@ -63,11 +63,20 @@ test "keys from the file can only be changed there, and bad requests are refused
             let none: Vec<str> = []
             for allowed in [none, [""], ["a..b"]] { assert !can_create("new", allowed) }
             let _ = UpdateKeys.create("phone", .Sha256, ["x."])?
-            // The same name in the file later on keeps the keys there are.
+            // The key in the database counts when the file has one of that name later on.
             std.sys.write_text("keys", std.text.replace(KEY_FILE, "Laptop", "phone"))?
-            assert (try UpdateKeys.reload()) is .Err(_)
-            assert names_in(["laptop", "phone"]).len() == 2
+            assert !can_create("laptop", ["x."])
+            assert UpdateKeys.reload()? == 2 && !UpdateKeys.list().any({ k => k.name == "phone" && k.is_from_file })
+            assert names_in(["laptop", "phone"]) == ["phone"]
+            // Nothing is stored when the file cannot be read, and what it says has no say in other changes.
+            std.sys.write_text("keys", "key \"half")?
+            assert !can_create("tablet", ["x."])
+            UpdateKeys.limit("phone", ["y."])?
+            assert UpdateKeys.list().any({ k => k.name == "phone" && k.allowed == ["y."] })
+            let _ = sql"INSERT INTO update_keys(name, algorithm, secret, allowed, created_at_ms) VALUES('bad', 'hmac-sha256', 'c2hvcnQ=', 'x.', 0)".exec()?
+            std.sys.write_text("keys", "")?
+            assert UpdateKeys.reload()? == 1
         }
-        provide { UpdateKeys.None } { assert !can_create("new", ["x."]) }
+        provide { UpdateTurn.Live, UpdateKeys.None } { assert !can_create("new", ["x."]) }
     }
 }

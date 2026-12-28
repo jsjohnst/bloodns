@@ -99,7 +99,7 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
     }
 }
 
@@ -110,7 +110,7 @@ priv fn serve(options: Options, info: ServerInfo)
 {
     let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { UpdateKeys.None, Zones.Directory(options.zones), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.None, Zones.Directory(options.zones), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
         return
     }
     try { serve_database(path, options, plan, info)? } catch {
