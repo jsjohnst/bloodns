@@ -1,0 +1,128 @@
+# Get started
+
+At the end of this page you have a server with a zone of your own, which you can edit in the browser. It takes about ten minutes, most of which is the build.
+
+There is no download yet, so you build bloodns from its source: [in a container](#in-a-container), where you need nothing else, or [directly on your machine](#directly-on-your-machine).
+
+> **Early software.** Blood, the language, says that it is [not ready for production](https://github.com/anomalyco/blood#readme), and bloodns is young too. Use it to learn, at home or in a lab, and not yet for a domain that you depend on.
+
+## In a container
+
+This uses [Apple's `container`](https://github.com/apple/container), on a Mac with Apple silicon and [Homebrew](https://brew.sh).
+
+1. Install it, and get the source:
+
+   ```sh
+   brew install container
+   container system start          # the first time, accept the Linux kernel it offers
+   git clone https://github.com/jsjohnst/bloodns.git
+   cd bloodns
+   ```
+
+2. Build the image. Compiling needs more memory than a build gets by default:
+
+   ```sh
+   container build --memory 6g -t bloodns -f Containerfile .
+   ```
+
+3. Make a volume for the database. A new volume belongs to root, so give it to the server's user once:
+
+   ```sh
+   container volume create bloodns-data
+   container run --rm --user root --entrypoint /bin/chown \
+     -v bloodns-data:/var/lib/bloodns bloodns bloodns /var/lib/bloodns
+   ```
+
+4. Start the server:
+
+   ```sh
+   container run -d --name bloodns \
+     -v bloodns-data:/var/lib/bloodns \
+     -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
+     -p 127.0.0.1:8053:8053/tcp \
+     bloodns --db /var/lib/bloodns/bloodns.db
+   ```
+
+Go on with [your first zone](#your-first-zone).
+
+## Directly on your machine
+
+This has been tested on macOS. The container runs the arm64 Linux build.
+
+1. Install Blood 0.0.25 or newer, following its [installation steps](https://github.com/anomalyco/blood#get-started). `package.blood` names the compiler version that bloodns needs, and Blood downloads that one if yours differs.
+2. Build bloodns and start it:
+
+   ```sh
+   git clone https://github.com/jsjohnst/bloodns.git
+   cd bloodns
+   mkdir -p build
+   blood build -o build/bloodns
+   ./build/bloodns --db bloodns.db
+   ```
+
+Ctrl-C stops the server.
+
+## Your first zone
+
+Open <http://127.0.0.1:8053>. The overview says that there are no zones yet.
+
+1. Choose **Zones**, then **New zone**.
+2. Enter `example.com`, or a domain that you own. Leave the name of the server at `ns1`, and give it the address `192.0.2.1`. For a real domain, this is the public address of your server.
+
+   ![The form for a new zone, with its name, the name of the server and its addresses](images/new-zone.webp)
+3. Choose **Make zone**. You are now on the page of the zone.
+4. Choose **Add record**, enter the name `www` and the data `192.0.2.80`, and save.
+
+The server answers for it at once:
+
+```sh
+dig @127.0.0.1 -p 5300 +short www.example.com      # 192.0.2.80
+```
+
+Each change is listed under **Changes** at the bottom of the page. Choose **Undo** there, and the record is gone again.
+
+![The list of changes to a zone, each with an Undo button](images/changes.webp)
+
+## Start from zone files
+
+If you have zone files already, or want to keep your zones in Git, start the server with the directory they are in. Try it with the examples:
+
+```sh
+./build/bloodns --zones examples/zones
+```
+
+In a container, mount the directory where the image expects it, and leave out `--db`:
+
+```sh
+container run -d --name bloodns \
+  -v "$PWD/examples/zones:/etc/bloodns/zones" \
+  -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
+  -p 127.0.0.1:8053:8053/tcp \
+  bloodns
+```
+
+After you edit a file, reload with **Reload zone files** on the admin page, or with a signal:
+
+```sh
+kill -HUP "$(pgrep bloodns)"
+container kill --signal HUP bloodns         # in a container
+```
+
+To have both, files to begin with and editing in the browser, add `--db` and `--seed`. See [Database and editing](database.md).
+
+## Everyday container commands
+
+```sh
+container logs bloodns
+container stop bloodns
+container start bloodns
+container rm bloodns           # once it is stopped; the volume with the database stays
+```
+
+To update, build the image again, remove the container and run it again as before.
+
+## Where to go next
+
+- [Add a login](admin.md#login). Without one, whoever reaches the admin page can change your zones.
+- [Back up the zones](backups.md).
+- [Going public](security.md), before you point a real domain at the server.

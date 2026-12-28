@@ -1,0 +1,5 @@
+---
+layout: null
+permalink: /search.json
+---
+[{% for group in site.data.nav %}{% assign last_group = forloop.last %}{% for p in group.pages %}{% assign doc = site.pages | where: "name", p.file | first %}{"title": {{ p.title | jsonify }}, "url": {{ p.url | relative_url | jsonify }}, "text": {{ doc.content | markdownify | replace: "<h2", "§<h2" | replace: "<h3", "§<h3" | replace: "</h2>", "¶" | replace: "</h3>", "¶" | strip_html | normalize_whitespace | jsonify }}}{% unless last_group and forloop.last %},{% endunless %}{% endfor %}{% endfor %}]
