@@ -214,7 +214,7 @@ pub fn Zone.warnings(z: Zone) -> Vec<str> {
 
 /// The highest zone cut at or above `name`, whose servers must be asked instead. The parent side
 /// answers `DS` at the cut itself.
-priv fn Zone.delegation(z: Zone, name: Name, record_type: RecordType) -> Option<Name> {
+pub fn Zone.delegation(z: Zone, name: Name, record_type: RecordType) -> Option<Name> {
     let cut: Option<Name> = .None
     let at = name.clone()
     while at != z.origin {

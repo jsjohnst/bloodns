@@ -29,6 +29,16 @@ pub enum EditError {
     Storage { message: str },
 }
 
+pub fn EditError.text(e: EditError) -> str {
+    match e {
+        .ReadOnly => "the zones are only read",
+        .NoZone => "there is no such zone",
+        .Missing { record } => "this record is no longer there: $record",
+        .Unmet(code) => code.text(),
+        .Invalid { message } | .Storage { message } => message.clone(),
+    }
+}
+
 /// What an edit did, or with a dry run would do.
 @derive(std.Json, Eq, Show)
 pub struct EditSummary {
@@ -37,6 +47,8 @@ pub struct EditSummary {
     /// The zone's serial afterwards, 0 if it was dropped.
     pub serial: u32,
     pub warnings: Vec<str>,
+    /// Reverse zones that changed with it.
+    pub reverse: Vec<ReverseSummary>,
 }
 
 /// Works out the zone that `edit` leaves, or `None` if it drops the zone. `old` is the zone now.

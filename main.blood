@@ -12,6 +12,8 @@ pub struct Options {
     seed: bool,
     @cli.Command(help: "at startup, copy every zone file into the database, replacing zones it already has")
     overwrite: bool,
+    @cli.Command(help: "leave PTR records alone when addresses in the database change")
+    no_reverse: bool,
     @cli.Command(value_name: "FILE", help: "accept dynamic updates signed with the TSIG keys in this file")
     update_keys: Option<str>,
     @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
@@ -74,7 +76,7 @@ priv fn serve_database(path: str, options: Options, info: ServerInfo)
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { Zones.Database, Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { Zones.Database(!options.no_reverse), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
     }
 }
 

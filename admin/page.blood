@@ -257,7 +257,8 @@ const count = (n, what) => `${number(n)} ${what}${n === 1 ? "" : "s"}`;
 function outcome(s, verb) {
   const warnings = s.warnings.map(w => "\nWarning: " + w).join("");
   if (!s.added && !s.removed) return "Nothing to change." + warnings;
-  return `${verb} ${count(s.added, "record")} in, ${count(s.removed, "record")} out, serial ${s.serial}.${warnings}`;
+  const reverse = s.reverse.map(r => `\nReverse zone ${r.zone}: ${count(r.added, "record")} in, ${count(r.removed, "record")} out.`).join("");
+  return `${verb} ${count(s.added, "record")} in, ${count(s.removed, "record")} out, serial ${s.serial}.${reverse}${warnings}`;
 }
 function duration(ms) {
   const s = Math.floor(ms / 1000), d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;

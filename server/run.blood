@@ -64,6 +64,9 @@ pub fn edit_zone(origin: Name, edit: ZoneEdit, dry_run: bool, reason: str) -> Ed
         .Str("zone", zone), .Str("reason", reason), .Uint("added", summary.added), .Uint("removed", summary.removed),
         .Uint("serial", summary.serial.to_u64()),
     ])
+    for r in summary.reverse {
+        std.Log.info("reverse zone changed with it", [.Str("zone", r.zone), .Uint("added", r.added), .Uint("removed", r.removed), .Uint("serial", r.serial.to_u64())])
+    }
     summary
 }
 
