@@ -107,7 +107,7 @@ The page itself signs in with `POST /api/sign-in`, which sets a cookie, and `POS
 
 ## Errors
 
-An error has a status and says what is wrong. A request that is not understood at all has `title` and `detail` instead of `code` and `message`:
+An error has a status and says what is wrong. A request that is not understood at all has `title` and mostly `detail` instead of `code` and `message`:
 
 ```json
 {"code": "bad_lines", "message": "Nothing was imported, because some lines are wrong",
@@ -116,7 +116,7 @@ An error has a status and says what is wrong. A request that is not understood a
 
 | Status | Meaning |
 | --- | --- |
-| 400 | a parameter or `X-Requested-By` is missing |
+| 400 | `X-Requested-By` or a parameter is missing, or a parameter makes no sense |
 | 401 | sign in, or send a token |
 | 403 | the token may only read, or the password is wrong |
 | 404 | no such zone or change |

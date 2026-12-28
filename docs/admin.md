@@ -49,6 +49,8 @@ A program sends a token instead of a password. Add one to the same file:
 ./build/bloodns --new-token prometheus --read-only >> admin-login    # can change nothing
 ```
 
+[The same in a container](getting-started.md#more-options-in-a-container).
+
 Each command shows the token once, and the file gets only its hash. After a reload, the program sends it with every request:
 
 ```sh

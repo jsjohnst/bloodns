@@ -123,24 +123,44 @@ To update, build the image again, remove the container and run it again as befor
 
 ## More options in a container
 
-The manual shows commands for a server that runs directly on your machine. In a container, options go after the name of the image, and files that must last go on the volume, under `/var/lib/bloodns`. This starts a server with a [login](admin.md#login), [backups](backups.md) and [updates from routers](dynamic-dns.md#routers):
+The manual shows commands for a server that runs directly on your machine. In a container, options go after the name of the image, and files that must last go on the volume, under `/var/lib/bloodns`. To start a server with a [login](admin.md#login), [backups](backups.md) and [updates from routers](dynamic-dns.md#routers):
+
+1. Stop and remove the container you have. The volume with the database stays:
+
+   ```sh
+   container stop bloodns
+   container rm bloodns
+   ```
+
+2. Make the login file, on the volume:
+
+   ```sh
+   container run --rm -it --entrypoint /bin/sh -v bloodns-data:/var/lib/bloodns bloodns \
+     -c 'umask 077; bloodns --hash-password > /var/lib/bloodns/admin-login'
+   ```
+
+3. Start the server:
+
+   ```sh
+   container run -d --name bloodns \
+     -v bloodns-data:/var/lib/bloodns \
+     -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
+     -p 127.0.0.1:8053:8053/tcp -p 8054:8054/tcp \
+     bloodns --db /var/lib/bloodns/bloodns.db \
+     --admin-login /var/lib/bloodns/admin-login \
+     --backup-dir /var/lib/bloodns/backups \
+     --dyndns 0.0.0.0:8054
+   ```
+
+While it runs, `container exec` changes the login file. Reload afterwards, on the **Server** page or with `container kill --signal HUP bloodns`:
 
 ```sh
-container run -d --name bloodns \
-  -v bloodns-data:/var/lib/bloodns \
-  -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
-  -p 127.0.0.1:8053:8053/tcp -p 8054:8054/tcp \
-  bloodns --db /var/lib/bloodns/bloodns.db \
-  --admin-login /var/lib/bloodns/admin-login \
-  --backup-dir /var/lib/bloodns/backups \
-  --dyndns 0.0.0.0:8054
-```
+# add a token for a program
+container exec bloodns /bin/sh -c 'bloodns --new-token deploy >> /var/lib/bloodns/admin-login'
 
-Make the login file first, on the volume:
-
-```sh
-container run --rm -it --entrypoint /bin/sh -v bloodns-data:/var/lib/bloodns bloodns \
-  -c 'umask 077; bloodns --hash-password > /var/lib/bloodns/admin-login'
+# change the password and keep the tokens
+container exec -it bloodns /bin/sh -c 'cd /var/lib/bloodns; umask 077
+  bloodns --hash-password > new && sed "/^user /d" admin-login >> new && mv new admin-login; rm -f new'
 ```
 
 To do one thing and exit, use a container that removes itself. For anything with `--db`, stop the server before:
