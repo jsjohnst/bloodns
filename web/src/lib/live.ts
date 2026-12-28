@@ -1,6 +1,6 @@
-import { createEffect, createStore, onSettled, reconcile, type Store } from "solid-js";
+import { createEffect, createStore, flush, onSettled, reconcile, untrack, type Store } from "solid-js";
 import { usePage } from "blood-solidjs";
-import { setConnection, setOutdated, setShell, setSignedOut } from "./session";
+import { notify, setConnection, setOutdated, setShell, setSignedOut } from "./session";
 import type { Shell } from "./types";
 
 const EVERY_MS = 2000;
@@ -24,6 +24,18 @@ export interface Live<P> {
   data: Store<P>;
   /** Asks now instead of at the next turn. */
   refresh: () => Promise<void>;
+  /**
+   * Shows this page with other parameters, such as a filter. `navigate` would load the document when the server
+   * does not answer, and lose what is typed.
+   */
+  look: (url: string) => Promise<void>;
+}
+
+/** Keeps the focus on the page when the element that had it is gone, such as a row that was deleted. */
+function keepFocus(change: () => void): void {
+  const focused = document.activeElement;
+  change();
+  if (focused && focused !== document.body && !focused.isConnected) document.getElementById("content")?.focus({ preventScroll: true });
 }
 
 /**
@@ -35,38 +47,60 @@ export function useLive<P extends { shell: Shell }>(props: P): Live<P> {
   const [data, setData] = createStore<P>(() => JSON.parse(JSON.stringify(props)) as P, {} as any, { key: identity });
   createEffect(() => JSON.stringify(data.shell), text => { setShell(JSON.parse(text)); });
   let turn = 0;
+  let isGone = false;
+  /** The address of what is on show. */
+  let shown = untrack(() => page().url);
+  /** What `look` put in the place of the address that the router knows. */
+  let looking: string | undefined;
+  createEffect(() => page().url, () => { looking = undefined; }, { defer: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const refresh = async (): Promise<void> => {
+  /** Whether the server answered with this page. */
+  const load = async (): Promise<boolean> => {
+    if (isGone) return false;
     const mine = ++turn;
     clearTimeout(timer);
-    const url = page().url;
+    const base = page().url, url = looking ?? base;
     const headers: Record<string, string> = { Accept: "application/json", "X-Blood-Solid": "true" };
     const revision = (data as { revision?: string }).revision;
-    if (revision !== undefined) headers["X-Bloodns-Known"] = revision;
+    // Under another address there may be something else to see.
+    if (revision !== undefined && url === shown) headers["X-Bloodns-Known"] = revision;
     try {
       const reply = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
       // Something newer has been asked for, or another page is on show.
-      const isStale = () => mine !== turn || page().url !== url;
-      if (reply.status === 204) { if (!isStale()) setConnection("live"); return; }
+      const isStale = () => mine !== turn || page().url !== base;
+      if (reply.status === 204) { if (!isStale()) setConnection("live"); return true; }
       if (reply.headers.get("X-Blood-Solid") !== "true") throw new Error(`the server answered ${reply.status}`);
       const next = await reply.json() as { component: string; props: P; version: string };
-      if (isStale()) return;
+      if (isStale()) return true;
       setConnection("live");
-      if (next.version !== firstBuild()) { setOutdated(true); return; }
-      if (next.component === "SignIn") { setSignedOut(true); return; }
-      if (next.component === page().component) { setSignedOut(false); setData(draft => { reconcile(next.props, identity)(draft); }); }
+      // First, because a new build comes with a restart, which ends all sessions, and secrets on show must go.
+      if (next.component === "SignIn") { setSignedOut(true); return true; }
+      if (next.version !== firstBuild()) { setOutdated(true); return true; }
+      if (next.component === page().component) {
+        setSignedOut(false);
+        keepFocus(() => { setData(draft => { reconcile(next.props, identity)(draft); }); flush(); });
+        shown = url;
+      }
+      return true;
     } catch {
       if (mine === turn) setConnection("lost");
+      return mine !== turn;
     } finally {
-      if (mine === turn) timer = setTimeout(tick, EVERY_MS);
+      if (mine === turn && !isGone) timer = setTimeout(tick, EVERY_MS);
     }
+  };
+  const refresh = async () => { await load(); };
+  const look = async (url: string) => {
+    looking = url;
+    history.replaceState(history.state, "", url);
+    if (!(await load())) notify("The server does not respond, so this shows what was there before.", "bad");
   };
   const tick = () => { if (document.visibilityState === "visible") void refresh(); };
   onSettled(() => {
     timer = setTimeout(tick, EVERY_MS);
     document.addEventListener("visibilitychange", tick);
-    return () => { turn++; clearTimeout(timer); document.removeEventListener("visibilitychange", tick); };
+    return () => { isGone = true; turn++; clearTimeout(timer); document.removeEventListener("visibilitychange", tick); };
   });
-  return { data, refresh };
+  return { data, refresh, look };
 }

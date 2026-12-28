@@ -86,7 +86,7 @@ test "each page gets what it shows" {
         write_zone("example.com.zone", GOOD_ZONE)?
         provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login } {
             let overview: OverviewPage = page_props("/?minutes=99999999")?
-            assert overview.summary.zones == 1 && overview.minutes == 10_080 && overview.shell.problems.is_empty()
+            assert overview.summary.zones == 1 && overview.minutes == 10_080 && overview.problems.is_empty()
             assert !overview.shell.login && !overview.shell.editable && !overview.shell.has_database
 
             let zones: ZonesPage = page_props("/zones")?
@@ -98,6 +98,7 @@ test "each page gets what it shows" {
             assert some.matching == 1 && some.record_count == 4 && some.records[0].name.starts_with("www")
             // Nothing is sent again to someone who has the latest.
             assert http.call(.Get, "/zone?origin=example.com", "X-Blood-Solid: true\r\nX-Bloodns-Known: ${zone.revision}").status == 204
+            assert http.call(.Get, "/zones", "X-Blood-Solid: true\r\nX-Bloodns-Known: ${zones.revision}").status == 204
             let gone: ZonePage = page_props("/zone?origin=example.net", 404)?
             assert !gone.found && gone.records.is_empty()
 
@@ -114,7 +115,7 @@ test "each page gets what it shows" {
             write_zone("example.com.zone", "broken")?
             Zones.reload()?
             let broken: OverviewPage = page_props("/")?
-            assert broken.shell.problems.len() == 1 && broken.shell.problems[0].link == "/zone?origin=example.com."
+            assert broken.problems.len() == 1 && broken.problems[0].link == "/zone?origin=example.com."
         }
     }
 }
@@ -222,6 +223,23 @@ test "zones from files cannot be edited" {
         provide { Zones.Directory("zones"), DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App } {
             let body = std.json.encode(ZoneRequest { origin: "example.com" })
             assert http.call(.Post, "/api/delete-zone", POST_HEADERS, body).status == 409
+        }
+    }
+}
+
+test "a page says what the database would not give" {
+    provide { TestHost, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { Zones.Database(true), DynamicHosts.Stored, ZoneKeys.Stored, Telemetry.Live, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login } {
+            let fine: ZonesPage = page_props("/zones")?
+            assert fine.shell.faults.is_empty()
+            let _ = sql"DROP TABLE changes".exec()?
+            let _ = sql"DROP TABLE zone_keys".exec()?
+            let _ = sql"DROP TABLE dynamic_hosts".exec()?
+            let zones: ZonesPage = page_props("/zones")?
+            assert zones.shell.faults.len() == 2 && zones.revision != fine.revision
+            let access: AccessPage = page_props("/access")?
+            assert access.shell.faults.len() == 2
         }
     }
 }

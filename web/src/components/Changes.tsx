@@ -3,7 +3,7 @@ import { navigate } from "blood-solidjs";
 import type { ChangeDetail, EditSummary } from "../props";
 import type { Change } from "../lib/types";
 import { attempt, createBusy, get, post } from "../lib/api";
-import { count, dateTime, number, outcome } from "../lib/format";
+import { count, dateTime, number, report } from "../lib/format";
 import { ask, notify, setNotice } from "../lib/session";
 import { Action, Section, Table } from "./ui";
 
@@ -59,7 +59,7 @@ export default function Changes(props: { latest: Change[]; origin?: string; edit
     try { plan = await post<EditSummary>("/api/undo", { id: c.id, dry_run: true }); }
     catch (e) { notify(`Not undone: ${(e as Error).message}`, "bad"); return; }
     if (!(await ask({ title: "Undo this change?", text: describeUndo(c, plan), yes: "Undo", danger: c.kind === "created" }))) return;
-    const isDone = await attempt(async () => outcome(await post<EditSummary>("/api/undo", { id: c.id, dry_run: false }), "Undone:"), "Not undone");
+    const isDone = await attempt(async () => report(await post<EditSummary>("/api/undo", { id: c.id, dry_run: false }), "Undone:"), "Not undone");
     if (isDone && c.kind === "created" && props.origin) {
       // The zone of this page is gone.
       setNotice(n => n && { ...n, keep: true });

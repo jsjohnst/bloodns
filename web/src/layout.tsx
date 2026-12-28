@@ -1,9 +1,9 @@
-import { createEffect, createMemo, For, Show, type ParentProps } from "solid-js";
+import { createEffect, createMemo, For, onSettled, Show, untrack, type ParentProps } from "solid-js";
 import { Link, usePage, usePending } from "blood-solidjs";
 import SignInForm from "./components/SignInForm";
 import { ConfirmDialog } from "./components/ui";
 import { post } from "./lib/api";
-import { connection, isOutdated, isSignedOut, notice, notify, setNotice, setSignedOut, shell, signedOutHere } from "./lib/session";
+import { connection, isOutdated, isSignedOut, notice, notify, question, setNotice, setSignedOut, shell, signedOutHere } from "./lib/session";
 import "./app.css";
 
 /** The menu: an address, its title, and the pages that belong to it. */
@@ -24,6 +24,7 @@ export default function Layout(props: ParentProps) {
   const subject = createMemo(() => `${page().component} ${new URLSearchParams(page().url.split("?")[1]).get("origin")}`);
   // News about one page means nothing on the next.
   createEffect(subject, () => {
+    untrack(question)?.answer(false);
     setNotice(n => (n?.keep ? { ...n, keep: false } : null));
     // Where a new document would start for a keyboard or a screen reader.
     document.getElementById("content")?.focus({ preventScroll: true });
@@ -32,6 +33,17 @@ export default function Layout(props: ParentProps) {
     if (n?.tone !== "good") return;
     const timer = setTimeout(() => setNotice(null), GOOD_NEWS_MS);
     return () => clearTimeout(timer);
+  });
+  // The browser's own error page would take the place of this one, with all that is typed in it.
+  onSettled(() => {
+    const stay = (event: MouseEvent) => {
+      const link = (event.target as Element).closest?.("a");
+      if (connection() === "live" || !link || link.origin !== location.origin || link.hash || event.metaKey || event.ctrlKey || event.shiftKey) return;
+      event.preventDefault();
+      notify("The server does not respond, so this page stays open.", "bad");
+    };
+    document.addEventListener("click", stay, true);
+    return () => document.removeEventListener("click", stay, true);
   });
   const tabs = () => TABS.filter(([href]) => href !== "/access" || shell()?.has_access);
   const signOut = async () => {
@@ -59,10 +71,15 @@ export default function Layout(props: ParentProps) {
       <Show when={isSignedOut() && page().component !== "SignIn"}>
         <SignInForm hasEnded onSignedIn={async () => setSignedOut(false)} />
       </Show>
-      <div id="content" tabindex="-1" hidden={isSignedOut() && page().component !== "SignIn"}>{props.children}</div>
+      <div id="content" tabindex="-1" hidden={isSignedOut() && page().component !== "SignIn"}>
+        <Show when={isIn() && shell()?.faults.length}>
+          <div class="faults" role="alert"><For each={shell()?.faults}>{text => <p>{text}</p>}</For></div>
+        </Show>
+        {props.children}
+      </div>
       <div class="notices" role="status" aria-live="polite">
         <Show when={isIn() && notice()}>
-          {n => <div class={["notice", n().tone]}><p>{n().text}</p><button type="button" class="close" aria-label="Close this message" onClick={() => setNotice(null)}>×</button></div>}
+          {n => <div class={["notice", n().tone]} role={n().tone === "bad" ? "alert" : undefined}><p>{n().text}</p><button type="button" class="close" aria-label="Close this message" onClick={() => setNotice(null)}>×</button></div>}
         </Show>
       </div>
       <ConfirmDialog />

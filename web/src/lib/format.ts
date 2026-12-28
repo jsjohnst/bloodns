@@ -1,4 +1,5 @@
 import type { EditSummary } from "../props";
+import type { Tone } from "./session";
 
 export const number = (n: number) => n.toLocaleString();
 export const time = (ms: number) => new Date(ms).toLocaleTimeString();
@@ -23,6 +24,9 @@ export function outcome(s: EditSummary, verb: string): string {
   const reverse = s.reverse.map(r => `\nReverse zone ${r.zone}: ${count(r.added, "record")} in, ${count(r.removed, "record")} out.`).join("");
   return `${verb} ${count(s.added, "record")} in, ${count(s.removed, "record")} out, serial ${s.serial}.${reverse}${warnings}`;
 }
+
+/** The same with its tone. News with a warning stays until someone closes it. */
+export const report = (s: EditSummary, verb: string): [string, Tone] => [outcome(s, verb), s.warnings.length ? "warn" : "good"];
 
 /** An example of the data of each record type. */
 export const HINTS: Record<string, string> = {

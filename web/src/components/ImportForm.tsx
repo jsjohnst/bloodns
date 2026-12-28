@@ -1,7 +1,7 @@
 import { createSignal, For } from "solid-js";
 import type { EditSummary } from "../props";
 import { createBusy, post } from "../lib/api";
-import { outcome } from "../lib/format";
+import { report } from "../lib/format";
 import { ask, type Tone } from "../lib/session";
 import { autofocus } from "./ui";
 
@@ -27,7 +27,8 @@ export default function ImportForm(props: { origin?: string; zones: string[]; re
       }))) return;
       try {
         const s = await post<EditSummary>("/api/import", { origin, text: String(values.get("text")), replace: isReplacing, dry_run: isCheck });
-        setMessage({ text: outcome(s, isCheck ? "No mistakes. Importing would put" : "Imported:"), tone: s.warnings.length ? "warn" : "good" });
+        const [text, tone] = report(s, isCheck ? "No mistakes. Importing would put" : "Imported:");
+        setMessage({ text, tone });
         if (!isCheck) await props.refresh();
       } catch (e) { setMessage({ text: (e as Error).message, tone: "bad" }); }
     });

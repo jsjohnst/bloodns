@@ -65,6 +65,7 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); fon
 button.link + button.link { margin-left: .9rem; }
 input::placeholder, textarea::placeholder { color: var(--quiet); opacity: .8; }
 
+.faults { max-width: 74rem; margin: 1rem auto 0; padding: 0 1.25rem; color: var(--bad); }
 .problems { margin: 0; padding: .7rem .9rem .7rem 2rem; border: 1px solid var(--rule); border-left: 4px solid var(--bad); border-radius: 6px; background: var(--panel); }
 dl.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); margin: 0; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
 dl.facts div { padding: .7rem .9rem; box-shadow: 1px 1px 0 var(--rule); }

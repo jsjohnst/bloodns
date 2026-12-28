@@ -16,11 +16,13 @@ export type OverviewPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
-    "problems": Array<{
-      "text": string;
-      "link": string;
-    }>;
+    /** What the database would not give, so that nothing on the page passes for all there is. */
+    "faults": Array<string>;
   };
+  "problems": Array<{
+    "text": string;
+    "link": string;
+  }>;
   "started_at_ms": number;
   /** Counts for logs, metrics and the admin interface. */
   "summary": {
@@ -78,11 +80,11 @@ export type ZonesPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
-    "problems": Array<{
-      "text": string;
-      "link": string;
-    }>;
+    /** What the database would not give, so that nothing on the page passes for all there is. */
+    "faults": Array<string>;
   };
+  /** Changes whenever something else on the page does. */
+  "revision": string;
   "zones": Array<{
     "status": {
       /** Empty when the file has never loaded. */
@@ -159,10 +161,8 @@ export type ZonePage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
-    "problems": Array<{
-      "text": string;
-      "link": string;
-    }>;
+    /** What the database would not give, so that nothing on the page passes for all there is. */
+    "faults": Array<string>;
   };
   "origin": string;
   /** Whether the zone is here. If not, the rest is empty. */
@@ -221,10 +221,8 @@ export type QueriesPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
-    "problems": Array<{
-      "text": string;
-      "link": string;
-    }>;
+    /** What the database would not give, so that nothing on the page passes for all there is. */
+    "faults": Array<string>;
   };
   /** What was looked up, empty for nothing. */
   "name": string;
@@ -289,10 +287,8 @@ export type AccessPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
-    "problems": Array<{
-      "text": string;
-      "link": string;
-    }>;
+    /** What the database would not give, so that nothing on the page passes for all there is. */
+    "faults": Array<string>;
   };
   "keys": Array<{
     "name": string;
@@ -334,10 +330,8 @@ export type ServerPage = {
     /** Whether the zones come from a database. */
     "has_database": boolean;
     "zone_source": string;
-    "problems": Array<{
-      "text": string;
-      "link": string;
-    }>;
+    /** What the database would not give, so that nothing on the page passes for all there is. */
+    "faults": Array<string>;
   };
   "started_at_ms": number;
   "dns_address": string;

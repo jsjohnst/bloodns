@@ -1,5 +1,4 @@
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import { navigate } from "blood-solidjs";
 import type { QueriesPage } from "../props";
 import type { Query } from "../lib/types";
 import { Facts, Message, Section, Table, Title } from "../components/ui";
@@ -7,7 +6,7 @@ import { codeClass, number, time, TYPES } from "../lib/format";
 import { useLive } from "../lib/live";
 
 export default function Queries(props: QueriesPage) {
-  const { data } = useLive(props);
+  const { data, look } = useLive(props);
   const [isPaused, setPaused] = createSignal(false);
   const [filter, setFilter] = createSignal("");
   const [held, setHeld] = createSignal<Query[]>([]);
@@ -20,10 +19,10 @@ export default function Queries(props: QueriesPage) {
   const lookUp = (event: SubmitEvent) => {
     event.preventDefault();
     const values = new FormData(event.currentTarget as HTMLFormElement);
-    void navigate(`/queries?${new URLSearchParams({ name: String(values.get("name")).trim(), record_type: String(values.get("record_type")) })}`, { keepScroll: true });
+    void look(`/queries?${new URLSearchParams({ name: String(values.get("name")).trim(), record_type: String(values.get("record_type")) })}`);
   };
   let form!: HTMLFormElement;
-  // Back and forward go through earlier lookups.
+  // The address can ask for a lookup.
   createEffect(() => [data.name, data.record_type] as const, ([name, type]) => {
     (form.elements.namedItem("name") as HTMLInputElement).value = name;
     (form.elements.namedItem("record_type") as HTMLSelectElement).value = type;

@@ -51,10 +51,24 @@ export function Facts(props: { entries: Fact[]; setup?: boolean }) {
   );
 }
 
-/** Puts the focus on an element when it appears: `ref={autofocus()}`. */
+/**
+ * Puts the focus on an element when it appears: `ref={autofocus()}`. When it goes, as a form does that is closed, the
+ * focus goes back to where it was, or to the first button of the page if that is gone too.
+ */
 export function autofocus(when = () => true): (el: HTMLElement) => void {
   let element: HTMLElement | undefined;
-  onSettled(() => { if (when()) element?.focus(); });
+  onSettled(() => {
+    if (!when()) return;
+    const before = document.activeElement as HTMLElement | null;
+    element?.focus();
+    return () => {
+      requestAnimationFrame(() => {
+        if (document.activeElement && document.activeElement !== document.body) return;
+        const next = before?.isConnected && before !== document.body ? before : document.querySelector<HTMLElement>("main button") ?? document.getElementById("content");
+        next?.focus();
+      });
+    };
+  });
   return el => { element = el; };
 }
 

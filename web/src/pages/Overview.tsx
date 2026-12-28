@@ -1,4 +1,3 @@
-import { navigate } from "blood-solidjs";
 import type { OverviewPage } from "../props";
 import TrafficCharts from "../components/TrafficCharts";
 import { Facts, Problems, Title } from "../components/ui";
@@ -6,7 +5,7 @@ import { duration, number } from "../lib/format";
 import { useLive } from "../lib/live";
 
 export default function Overview(props: OverviewPage) {
-  const { data } = useLive(props);
+  const { data, look } = useLive(props);
   const facts = () => {
     const t = data.totals;
     return [
@@ -27,9 +26,9 @@ export default function Overview(props: OverviewPage) {
     <main>
       <Title text="Overview" />
       <h1>Overview</h1>
-      <Problems problems={data.shell.problems} />
+      <Problems problems={data.problems} />
       <section aria-label="Totals"><Facts entries={facts()} /></section>
-      <TrafficCharts traffic={data.traffic} minutes={data.minutes} onRange={minutes => void navigate(minutes === 60 ? "/" : `/?minutes=${minutes}`, { replace: true, keepScroll: true })} />
+      <TrafficCharts traffic={data.traffic} minutes={data.minutes} onRange={minutes => void look(minutes === 60 ? "/" : `/?minutes=${minutes}`)} />
     </main>
   );
 }

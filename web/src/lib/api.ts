@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import { notify, setSignedOut } from "./session";
+import { notify, setSignedOut, type Tone } from "./session";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -37,7 +37,11 @@ export function createBusy(): [() => boolean, (work: () => Promise<unknown>) => 
   }];
 }
 
-/** Does something and says how it went. */
-export async function attempt(work: () => Promise<string>, failed: string): Promise<boolean> {
-  try { notify(await work(), "good"); return true; } catch (e) { notify(`${failed}: ${(e as Error).message}`, "bad"); return false; }
+/** Does something and says how it went: `work` gives the words, and their tone unless it is good news. */
+export async function attempt(work: () => Promise<string | [string, Tone]>, failed: string): Promise<boolean> {
+  try {
+    const said = await work();
+    if (typeof said === "string") notify(said, "good"); else notify(...said);
+    return true;
+  } catch (e) { notify(`${failed}: ${(e as Error).message}`, "bad"); return false; }
 }

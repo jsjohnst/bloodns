@@ -1,12 +1,12 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
-import { Link, navigate, usePage } from "blood-solidjs";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { Link, navigate } from "blood-solidjs";
 import type { EditSummary, ZonePage } from "../props";
 import type { ZoneRecord } from "../lib/types";
 import Changes from "../components/Changes";
 import ImportForm from "../components/ImportForm";
 import { Action, autofocus, Message, Table, Title } from "../components/ui";
 import { attempt, createBusy, post } from "../lib/api";
-import { count, dateTime, HINTS, number, outcome, TYPES, zoneLink } from "../lib/format";
+import { count, dateTime, HINTS, number, report, TYPES, zoneLink } from "../lib/format";
 import { useLive } from "../lib/live";
 import { ask, notify } from "../lib/session";
 import { stopSigning } from "../lib/work";
@@ -14,27 +14,26 @@ import { stopSigning } from "../lib/work";
 const FILTER_WAIT_MS = 200;
 
 export default function Zone(props: ZonePage) {
-  const { data, refresh } = useLive(props);
-  const page = usePage();
+  const { data, refresh, look } = useLive(props);
   /** The record being changed, `null` for a new one, or nothing when the form is closed. */
   const [editing, setEditing] = createSignal<ZoneRecord | null | undefined>(undefined);
   const [isImporting, setImporting] = createSignal(false);
   const [busy, run] = createBusy();
-  createEffect(() => data.origin, () => { setEditing(undefined); setImporting(false); }, { defer: true });
+  createEffect(() => data.origin, () => { clearTimeout(waiting); setEditing(undefined); setImporting(false); }, { defer: true });
+  onCleanup(() => clearTimeout(waiting));
   /** A copied zone changes only at its primary. */
   const canEdit = createMemo(() => data.found && data.shell.editable && !data.copied_from);
 
   let waiting: ReturnType<typeof setTimeout> | undefined;
   const filter = (text: string) => {
     clearTimeout(waiting);
-    const origin = data.origin;
-    waiting = setTimeout(() => {
-      if (page().component === "Zone" && data.origin === origin) void navigate(zoneLink(origin) + (text.trim() ? `&${new URLSearchParams({ filter: text })}` : ""), { replace: true, keepScroll: true });
-    }, FILTER_WAIT_MS);
+    const url = zoneLink(data.origin) + (text ? `&${new URLSearchParams({ filter: text })}` : "");
+    waiting = setTimeout(() => void look(url), FILTER_WAIT_MS);
   };
   const remove = async (r: ZoneRecord) => {
+    const origin = data.origin;
     if (!(await ask({ title: "Delete this record?", text: `${r.name} ${r.record_type} ${r.data}`, yes: "Delete record", danger: true }))) return;
-    await attempt(async () => outcome(await post<EditSummary>("/api/records", { origin: data.origin, remove: [r], add: [], dry_run: false }), "Deleted:"), "Not deleted");
+    await attempt(async () => report(await post<EditSummary>("/api/records", { origin, remove: [r], add: [], dry_run: false }), "Deleted:"), "Not deleted");
     await refresh();
   };
   const deleteZone = () => run(async () => {
@@ -96,7 +95,7 @@ export default function Zone(props: ZonePage) {
           <section id="signing">
             <div class="row"><h2>DNSSEC</h2><span class="grow" />
               <Show when={data.shell.editable}>
-                <Show when={data.signing} fallback={<button type="button" disabled={busy()} onClick={sign}>Sign this zone</button>}>
+                <Show when={data.signing} fallback={<button type="button" disabled={busy() || !!data.shell.faults.length} onClick={sign}>Sign this zone</button>}>
                   <button type="button" class="danger" disabled={busy()} onClick={() => run(async () => { await stopSigning(data.origin); await refresh(); })}>Stop signing</button>
                 </Show>
               </Show>
@@ -133,10 +132,11 @@ function RecordFields(props: { origin: string; record: ZoneRecord | null; refres
     void run(async () => {
       try {
         const s = await post<EditSummary>("/api/records", { origin: props.origin, remove: props.record ? [props.record] : [], add: [record], dry_run: false });
-        notify(outcome(s, "Saved:"), s.warnings.length ? "warn" : "good");
+        notify(...report(s, "Saved:"));
       } catch (e) { setMessage(`Not saved: ${(e as Error).message}`); return; }
-      props.onClose();
+      // Before the form goes, so that the focus finds a row that stays.
       await props.refresh();
+      props.onClose();
     });
   };
   return (

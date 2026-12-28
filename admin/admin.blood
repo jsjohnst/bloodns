@@ -227,8 +227,8 @@ pub service Admin {
     fn overview(authorization: Option<str>, cookie: Option<str>, minutes: Option<i64>) -> http.Response
 
     @http.get(path: "/zones")
-    @http.headers(authorization: "Authorization", cookie: "Cookie")
-    fn zones_page(authorization: Option<str>, cookie: Option<str>) -> http.Response
+    @http.headers(authorization: "Authorization", cookie: "Cookie", known: "X-Bloodns-Known")
+    fn zones_page(authorization: Option<str>, cookie: Option<str>, known: Option<str>) -> http.Response
 
     /// `known` is the revision that the caller has. If it is still the latest, the answer has no content.
     @http.get(path: "/zone")
@@ -402,19 +402,22 @@ priv fn dyndns_text(info: ServerInfo) -> str { if info.addresses.dyndns is .Some
 
 pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, ZoneKeys, Aliases, AdminAccess, std.Log, std.sys.Clock } {
     fn overview(authorization: Option<str>, cookie: Option<str>, minutes: Option<i64>) -> http.Response {
-        solid.page("Overview", overview_page(info, shell_for(zone_facts(), info, authorization, cookie), std.num.clamp(minutes ?? 60, 1, 10_080)))
+        let facts = zone_facts()
+        solid.page("Overview", overview_page(info, facts, shell_for(facts, info, authorization, cookie), std.num.clamp(minutes ?? 60, 1, 10_080)))
     }
 
-    fn zones_page(authorization: Option<str>, cookie: Option<str>) -> http.Response {
+    fn zones_page(authorization: Option<str>, cookie: Option<str>, known: Option<str>) -> http.Response {
         let facts = zone_facts()
-        solid.page("Zones", zones_page(facts, shell_for(facts, info, authorization, cookie)))
+        let page = zones_page(facts, shell_for(facts, info, authorization, cookie))
+        if known is .Some(revision) && revision == page.revision { return http.Response.no_content() }
+        solid.page("Zones", page)
     }
 
     fn zone_page(origin: str, authorization: Option<str>, cookie: Option<str>, known: Option<str>, filter: Option<str>) -> http.Response {
         let name = Name.parse(origin, Name.root()) ?? return http.Response.error_json(404, "no_zone", "there can be no zone of that name")
         let facts = zone_facts()
         if known is .Some(revision) && revision == zone_revision(facts, name.text()) { return http.Response.no_content() }
-        let page = zone_page(facts, shell_for(facts, info, authorization, cookie), name, std.text.trim(filter ?? ""))
+        let page = zone_page(facts, shell_for(facts, info, authorization, cookie), name, filter ?? "")
         solid.page("Zone", page, if page.found { 200 } else { 404 })
     }
 
