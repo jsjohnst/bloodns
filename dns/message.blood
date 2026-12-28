@@ -21,11 +21,21 @@ pub fn Transport.text(t: Transport) -> str {
 }
 
 @derive(Copy, Eq, Show)
-pub enum ResponseCode { NoError, FormatError, ServerFailure, NameError, NotImplemented, Refused, BadVersion }
+pub enum ResponseCode {
+    NoError,
+    FormatError,
+    ServerFailure,
+    NameError,
+    NotImplemented,
+    Refused,
+    /// A DNAME made a name too long (RFC 6672).
+    NameExists,
+    BadVersion,
+}
 
 /// Every code, for reports that list them all.
-pub const RESPONSE_CODES: [ResponseCode; 7] = [
-    .NoError, .FormatError, .ServerFailure, .NameError, .NotImplemented, .Refused, .BadVersion,
+pub const RESPONSE_CODES: [ResponseCode; 8] = [
+    .NoError, .FormatError, .ServerFailure, .NameError, .NotImplemented, .Refused, .NameExists, .BadVersion,
 ]
 
 pub fn ResponseCode.code(c: ResponseCode) -> u16 {
@@ -36,6 +46,7 @@ pub fn ResponseCode.code(c: ResponseCode) -> u16 {
         .NameError => 3,
         .NotImplemented => 4,
         .Refused => 5,
+        .NameExists => 6,
         .BadVersion => 16,
     }
 }
@@ -48,6 +59,7 @@ pub fn ResponseCode.text(c: ResponseCode) -> str {
         .NameError => "NXDOMAIN",
         .NotImplemented => "NOTIMP",
         .Refused => "REFUSED",
+        .NameExists => "YXDOMAIN",
         .BadVersion => "BADVERS",
     }
 }
@@ -215,6 +227,8 @@ priv fn Writer.data(mut w: Writer, data: RecordData) {
             // RFC 2782 forbids compressing the target.
             w.out.push_bytes(target.as_wire())
         },
+        // So does RFC 6672.
+        .Dname(target) => w.out.push_bytes(target.as_wire()),
         .Caa { flags, tag, value } => {
             w.out.push_byte(flags)
             w.out.push_byte(tag.len().to_u8())

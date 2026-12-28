@@ -14,6 +14,7 @@ pub enum RecordType {
     Txt,
     Aaaa,
     Srv,
+    Dname,
     Ds,
     Opt,
     Ixfr,
@@ -30,7 +31,7 @@ priv struct TypeRow {
 }
 
 /// Every named type once: its number and its mnemonic.
-priv const TYPES: [TypeRow; 16] = [
+priv const TYPES: [TypeRow; 17] = [
     TypeRow { record_type: .A, code: 1, name: "A" },
     TypeRow { record_type: .Ns, code: 2, name: "NS" },
     TypeRow { record_type: .Cname, code: 5, name: "CNAME" },
@@ -41,6 +42,7 @@ priv const TYPES: [TypeRow; 16] = [
     TypeRow { record_type: .Txt, code: 16, name: "TXT" },
     TypeRow { record_type: .Aaaa, code: 28, name: "AAAA" },
     TypeRow { record_type: .Srv, code: 33, name: "SRV" },
+    TypeRow { record_type: .Dname, code: 39, name: "DNAME" },
     TypeRow { record_type: .Opt, code: 41, name: "OPT" },
     TypeRow { record_type: .Ds, code: 43, name: "DS" },
     TypeRow { record_type: .Ixfr, code: 251, name: "IXFR" },
@@ -101,6 +103,8 @@ pub enum RecordData {
     Ns(Name),
     Cname(Name),
     Ptr(Name),
+    /// Sends every name below the owner to the same name below the target (RFC 6672).
+    Dname(Name),
     Soa(Soa),
     Mx { preference: u16, exchange: Name },
     Txt(Vec<Vec<u8>>),
@@ -117,6 +121,7 @@ pub fn RecordData.record_type(d: RecordData) -> RecordType {
         .Ns(_) => .Ns,
         .Cname(_) => .Cname,
         .Ptr(_) => .Ptr,
+        .Dname(_) => .Dname,
         .Soa(_) => .Soa,
         .Mx { .. } => .Mx,
         .Txt(_) => .Txt,
@@ -149,7 +154,7 @@ pub fn RecordData.text(d: RecordData) -> str {
     match d {
         .A(ip) => ip.text(),
         .Aaaa(ip) => ip.text(),
-        .Ns(name) | .Cname(name) | .Ptr(name) => name.text(),
+        .Ns(name) | .Cname(name) | .Ptr(name) | .Dname(name) => name.text(),
         .Soa(soa) => "${soa.primary} ${soa.contact} ${soa.serial} ${soa.refresh} ${soa.retry} ${soa.expire} ${soa.minimum}",
         .Mx { preference, exchange } => "$preference $exchange",
         .Txt(strings) => std.text.join([quoted(s) for s in strings], " "),

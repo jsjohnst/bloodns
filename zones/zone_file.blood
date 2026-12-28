@@ -2,8 +2,6 @@
 namespace bloodns
 
 priv const MAX_INCLUDE_DEPTH: u64 = 8
-/// `DNAME` (RFC 6672) changes how a whole subtree is answered, so serving it as plain data would be wrong.
-priv const DNAME: u16 = 39
 priv const MAX_TTL: u64 = 2_147_483_647
 
 /// One field: its text with escapes still in place, and whether it was quoted.
@@ -298,6 +296,7 @@ priv fn read_data(mut f: Fields, record_type: RecordType, origin: Name) -> Recor
         .Ns => .Ns(f.name("name server", origin)?),
         .Cname => .Cname(f.name("target", origin)?),
         .Ptr => .Ptr(f.name("target", origin)?),
+        .Dname => .Dname(f.name("target", origin)?),
         .Mx => {
             let preference = f.number("preference", 65535)?.to_u16()
             .Mx { preference, exchange: f.name("mail exchange", origin)? }
@@ -336,7 +335,6 @@ priv fn read_data(mut f: Fields, record_type: RecordType, origin: Name) -> Recor
 /// Keeps `bytes` as they are, unless this server must understand the type to serve it correctly.
 priv fn parse_raw(record_type: RecordType, move bytes: Vec<u8>) -> RecordData fails { Fault } {
     match record_type {
-        .Other(DNAME) => fail Fault { message: "DNAME records are not supported" },
         .Hinfo | .Ds | .Other(_) => .Raw { record_type, bytes },
         _ => fail Fault { message: "write ${record_type.text()} data in its usual form" },
     }

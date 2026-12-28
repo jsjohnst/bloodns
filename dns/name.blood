@@ -151,6 +151,14 @@ pub fn Name.parent(n: Name) -> Option<Name> {
     .Some(Name { wire: n.wire.slice(start, n.wire.len()) })
 }
 
+/// `n` with its ending `from` replaced by `to` (RFC 6672 §2.2), or `None` if the result is too long.
+/// `n` must lie within `from`.
+pub fn Name.rebase(n: Name, from: Name, to: Name) -> Option<Name> {
+    let wire = n.wire.slice(0, n.wire.len() - from.wire.len())
+    for byte in to.wire { wire.push(byte) }
+    if wire.len() > MAX_NAME_BYTES { .None } else { .Some(Name { wire }) }
+}
+
 /// Whether `n` is `zone` or lies below it.
 pub fn Name.is_within(n: Name, zone: Name) -> bool {
     let at: u64 = 0
