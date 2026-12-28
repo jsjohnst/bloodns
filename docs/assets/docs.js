@@ -29,19 +29,6 @@ const matchShots = () => { for (const img of main.querySelectorAll('img[src$=".w
 matchShots();
 dark.onchange = matchShots;
 
-for (const pre of main.querySelectorAll("pre")) {
-  const box = document.createElement("div"), button = document.createElement("button");
-  box.className = "pre";
-  button.textContent = "Copy";
-  button.onclick = async () => {
-    await navigator.clipboard.writeText(pre.innerText.replace(/\n$/, ""));
-    button.textContent = "Copied";
-    setTimeout(() => button.textContent = "Copy", 1500);
-  };
-  pre.replaceWith(box);
-  box.append(pre, button);
-}
-
 /* Search: every word must be in a section. Headings count for more. */
 let sections = null;
 async function loadSections() {
