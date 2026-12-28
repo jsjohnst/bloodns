@@ -28,7 +28,7 @@ container system start          # the first time, accept the Linux kernel it off
 
 git clone https://github.com/jsjohnst/bloodns.git
 cd bloodns
-container build --memory 6g -t bloodns -f Containerfile .
+container build --memory 8g -t bloodns -f Containerfile .
 container run -d --name bloodns \
   -v "$PWD/examples/zones:/etc/bloodns/zones" \
   -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \

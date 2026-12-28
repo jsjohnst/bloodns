@@ -22,7 +22,7 @@ This uses [Apple's `container`](https://github.com/apple/container), on a Mac wi
 2. Build the image. Compiling needs more memory than a build gets by default:
 
    ```sh
-   container build --memory 6g -t bloodns -f Containerfile .
+   container build --memory 8g -t bloodns -f Containerfile .
    ```
 
 3. Make a volume for the database. A new volume belongs to root, so give it to the server's user once:

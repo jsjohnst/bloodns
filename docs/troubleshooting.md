@@ -16,7 +16,7 @@ macOS is probably blocking Apple's port forwarder, and `container system logs` s
 
 ## The image build ends with `Killed` or `cannot allocate memory`
 
-Compiling needs more than the 2 GB that the builder gets by default: add `--memory 6g` to `container build`.
+Compiling needs more than the 2 GB that the builder gets by default: add `--memory 8g` to `container build`.
 
 ## Queries get `REFUSED`
 
