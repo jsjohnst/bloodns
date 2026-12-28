@@ -1,0 +1,214 @@
+/// Copies every zone to zone files now and then, and keeps the latest copies.
+///
+/// Each backup is a directory named after the time it was made, in UTC, such as `2026-12-28T030000Z`.
+/// `--zones DIR --overwrite` puts one back.
+namespace bloodns
+
+/// Where a backup is put together before it gets its name.
+priv const PARTIAL: str = ".partial"
+priv const RETRY_MS: i64 = 300_000
+
+pub struct BackupPlan {
+    pub dir: str,
+    pub every_seconds: u32,
+    pub keep: u32,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BackupStatus {
+    /// Empty when there are no backups.
+    pub dir: str,
+    pub every_seconds: u32,
+    pub keep: u32,
+    /// Names of the backups there are, newest first.
+    pub copies: Vec<str>,
+    /// When the zones were last found to be backed up, 0 if not since the server started.
+    pub checked_at_ms: i64,
+    /// Why the latest try failed.
+    pub error: Option<str>,
+}
+
+pub service Backups {
+    /// Makes a backup now: its name. If nothing changed since the last one, that one stands.
+    fn make() -> str fails { StoreError }
+    /// Makes a backup if it is time.
+    fn make_if_due()
+    fn status() -> BackupStatus
+}
+
+pub layer Backups.Off: Backups {
+    fn make() -> str fails { StoreError } { fail StoreError { message: "backups are off; start the server with --backup-dir" } }
+    fn make_if_due() {}
+    fn status() -> BackupStatus { BackupStatus { dir: "", every_seconds: 0, keep: 0, copies: [], checked_at_ms: 0, error: .None } }
+}
+
+priv struct BackupState {
+    checked_at_ms: i64,
+    tried_at_ms: i64,
+    error: Option<str>,
+}
+
+/// Follows `plan`, or without one makes no backups.
+pub layer Backups.Scheduled(plan: Option<BackupPlan>): Backups needs { Zones, Telemetry, std.sys.Fs, std.sys.Clock, std.Log } {
+    let state: Mutex<BackupState> = Mutex.new(BackupState { checked_at_ms: 0, tried_at_ms: 0, error: .None })
+    /// Held while a backup is made.
+    let making: Mutex<()> = Mutex.new(())
+
+    fn make() -> str fails { StoreError } {
+        let .Some(p) = plan else { fail StoreError { message: "backups are off; start the server with --backup-dir" } }
+        try_backup(p, state, making)?
+    }
+
+    fn make_if_due() {
+        let .Some(p) = plan else { return }
+        let now_ms = std.time.wall_ns() / 1_000_000
+        let (checked, retry_at) = state.with { s => (s.checked_at_ms, if s.error is .Some(_) { s.tried_at_ms + RETRY_MS } else { 0 }) }
+        let since = now_ms - p.every_seconds.to_i64() * 1000
+        if checked != 0 && checked > since || now_ms < retry_at { return }
+        // The newest name tells when that one was made, even by an earlier run of the server.
+        let names: Vec<str> = list_backups(p.dir) ?? []
+        if checked == 0 && !names.is_empty() && names[0] > backup_name(since) { return }
+        // A failure is in the log already, and another try follows.
+        let _ = try_backup(p, state, making) catch { StoreError { .. } => return }
+    }
+
+    fn status() -> BackupStatus {
+        let .Some(p) = plan else { return BackupStatus { dir: "", every_seconds: 0, keep: 0, copies: [], checked_at_ms: 0, error: .None } }
+        let copies: Vec<str> = list_backups(p.dir) ?? []
+        state.with { s =>
+            BackupStatus {
+                dir: p.dir.clone(), every_seconds: p.every_seconds, keep: p.keep, copies: copies.clone(), checked_at_ms: s.checked_at_ms,
+                error: s.error.clone(),
+            }
+        }
+    }
+}
+
+/// Makes a backup, and reports how that went.
+priv fn try_backup(p: BackupPlan, state: Mutex<BackupState>, making: Mutex<()>) -> str
+    needs { Zones, Telemetry, std.sys.Fs, std.sys.Clock, std.Log }
+    fails { StoreError }
+{
+    making.with { _ =>
+        let now_ms = std.time.wall_ns() / 1_000_000
+        state.with { mut s => s.tried_at_ms = now_ms }
+        let name = make_backup(p, now_ms) catch {
+            e => {
+                let error = e.message.clone()
+                Telemetry.backed_up(.None)
+                std.Log.error("backup failed", [.Str("dir", p.dir), .Str("error", error)])
+                state.with { mut s => s.error = .Some(e.message.clone()) }
+                fail e
+            },
+        }
+        Telemetry.backed_up(.Some(now_ms / 1000))
+        state.with { mut s => {
+            s.checked_at_ms = now_ms
+            s.error = .None
+        } }
+        name
+    }
+}
+
+priv fn backup_name(at_ms: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: at_ms * 1_000_000 }), "%Y-%m-%dT%H%M%SZ")
+}
+
+/// Whether this looks like one of our names. Nothing else in the directory is ever touched.
+priv fn is_backup_name(name: str) -> bool {
+    let shape = "0000-00-00T000000Z"
+    if name.len() != shape.len() { return false }
+    for i in 0..shape.len() {
+        let is_right = if shape.byte(i) == '0' { std.text.is_ascii_digit(name.byte(i)) } else { name.byte(i) == shape.byte(i) }
+        if !is_right { return false }
+    }
+    true
+}
+
+/// The backups in `dir`, newest first.
+priv fn list_backups(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return [] }
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir)? if is_backup_name(e.name)]
+    names.sort()
+    names.reverse()
+    names
+}
+
+priv fn make_backup(plan: BackupPlan, now_ms: i64) -> str
+    needs { Zones, std.sys.Fs, std.sys.Clock, std.Log }
+    fails { StoreError }
+{
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let files = catalog.with { c => [(zone_file_name(z.origin), std.text.join(zone_lines(z), "\n")) for f in c.files if f.zone() is .Some(z)] }
+    let broken = catalog.with { c => c.summary().broken }
+    let records = catalog.with { c => c.summary().records }
+    try { save_backup(plan, now_ms, files, records, broken)? } catch {
+        std.sys.IoError { path, kind } => fail StoreError { message: "$path: $kind" },
+        StoreError { message } => fail StoreError { message },
+    }
+}
+
+priv fn save_backup(plan: BackupPlan, now_ms: i64, files: Vec<(str, str)>, records: u64, broken: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.Log }
+    fails { StoreError, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(plan.dir)?
+    let old = list_backups(plan.dir)?
+    if !old.is_empty() && holds_same(std.path.join(plan.dir, old[0]), files) { return old[0].clone() }
+
+    let partial = std.path.join(plan.dir, PARTIAL)
+    if std.sys.Fs.exists(partial)? { std.sys.Fs.remove_tree(partial)? }
+    std.sys.Fs.make_dir_all(partial)?
+    for (file, text) in files { std.sys.write_text(std.path.join(partial, file), text)? }
+    // A backup that cannot be read is none.
+    let back = Catalog.load(partial, Catalog.empty())?.summary()
+    if back.broken != 0 || back.zones != files.len() || back.records != records {
+        fail StoreError { message: "the backup does not read back as it was written; it is in $partial" }
+    }
+    let name = backup_name(now_ms)
+    std.sys.Fs.rename(partial, std.path.join(plan.dir, name))?
+    if broken > 0 { std.Log.warn("some zones did not load, so the backup has their last good version or none", [.Uint("broken", broken)]) }
+    std.Log.info("zones backed up", [.Str("dir", plan.dir), .Str("name", name), .Uint("zones", files.len()), .Uint("records", records)])
+
+    let kept: u64 = 1
+    for stale in old {
+        kept += 1
+        if kept > plan.keep.to_u64() { std.sys.Fs.remove_tree(std.path.join(plan.dir, stale))? }
+    }
+    name
+}
+
+/// Whether the backup at `dir` holds just these files.
+priv fn holds_same(dir: str, files: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.list(dir) ?? return false
+    if there.len() != files.len() { return false }
+    for (file, text) in files {
+        let held = std.sys.Fs.read_text(std.path.join(dir, file)) ?? return false
+        if held != text { return false }
+    }
+    true
+}
+
+/// A file name for the zone. The file says itself which zone it is, so one with characters that do not
+/// belong in file names gets a name made of its hash.
+priv fn zone_file_name(origin: Name) -> str {
+    let text = origin.text()
+    let stem = text[..text.len() - 1].clone()
+    let is_plain = stem.len() <= 200 && !stem.starts_with(".")
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { is_plain = false }
+    }
+    if is_plain { "$stem.zone" } else { "zone-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))[..16])}.zone" }
+}
+
+/// The zone as zone file text, the SOA first.
+pub fn zone_lines(zone: Zone) -> Vec<str> {
+    let lines: Vec<str> = ["$$ORIGIN ${zone.origin}"]
+    let records = zone.records()
+    for r in records { if r.data is .Soa(_) { lines.push(r.text()) } }
+    for r in records { if !(r.data is .Soa(_)) { lines.push(r.text()) } }
+    lines.push("")
+    lines
+}

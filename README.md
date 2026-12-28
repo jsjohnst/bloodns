@@ -14,7 +14,7 @@ It does not resolve other people's names (no recursion), and offers no zone tran
 > [!WARNING]
 > This is a basic server, and Blood itself is [early pre-alpha](https://github.com/anomalyco/blood#readme) and says not to use it in production. Use this to learn and experiment, and read [Limits](#limits) before exposing it to a network.
 
-**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Dynamic DNS](#dynamic-dns) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
+**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Backups](#backups) · [Dynamic DNS](#dynamic-dns) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
 
 ## Quick start
 
@@ -82,6 +82,9 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--seed` | | at startup, copy in zone files for zones the database lacks |
 | `--overwrite` | | at startup, copy in every zone file, replacing zones the database has |
 | `--no-reverse` | | leave [reverse records](#reverse-records) alone when addresses change |
+| `--backup-dir DIR` | | [back up](#backups) every zone to zone files in this directory |
+| `--backup-every TIME` | `1d` | time between backups, such as `12h` |
+| `--backup-keep N` | `14` | how many backups to keep |
 | `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns) signed with these keys; needs `--db` |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
 | `--rate-limit N` | `20` | send each client network at most this many of the same UDP reply a second, `0` for no limit; see [Limits](#limits) |
@@ -130,7 +133,7 @@ Zone files are read only at startup, and only if you ask:
 
 A broken zone file is logged and skipped. `--seed` is safe to leave on, but it brings back a zone that you deleted if its file is still there. Use `--overwrite` for one start, not permanently. A zone it replaces gets a serial newer than the one in the database.
 
-Each change moves the zone's serial forward, unless you set a newer one yourself. The [history](#history) keeps what every change did, so that you can undo it. If this server also holds the reverse zone of an address, such as `2.0.192.in-addr.arpa`, [reverse records](#reverse-records) follow by themselves. To back up, export zones from the admin page, or stop the server and copy the database.
+Each change moves the zone's serial forward, unless you set a newer one yourself. The [history](#history) keeps what every change did, so that you can undo it. If this server also holds the reverse zone of an address, such as `2.0.192.in-addr.arpa`, [reverse records](#reverse-records) follow by themselves. See [Backups](#backups) for copies of the zones as files.
 
 In a container, keep the database on a volume. A new volume belongs to root, so give it to the server's user once:
 
@@ -158,6 +161,22 @@ When an A or AAAA record comes or goes, whether through the admin interface, an 
 A dry run shows these changes too, and each is in the history of the reverse zone. Undoing a change also takes back what it did to reverse zones, as long as nobody has changed those records since. A reverse zone that does not load is left alone. Copying in zone files at startup changes nothing else. `--no-reverse` turns this off.
 
 A dynamic update key can cause PTR changes this way, but only for addresses that its own hosts gain or lose.
+
+## Backups
+
+With `--backup-dir DIR` the server writes every zone to zone files once a day, reads them back to make sure they are good, and keeps the last 14 backups. Each is a directory named after the time in UTC:
+
+```
+backups/2026-12-28T030000Z/example.com.zone
+```
+
+If nothing changed since the last backup, no new one is made, so old states are not pushed out by copies of the same one. **Back up now** on the admin page, or `POST /api/backup`, makes one at once. To go back to a backup, start the server with it and `--overwrite`; zones that are not in it stay as they are:
+
+```sh
+./build/bloodns --db bloodns.db --zones backups/2026-12-28T030000Z --overwrite
+```
+
+A backup holds the zones, and not their history, the login file or the update keys. Keep the directory on another disk, or copy it elsewhere. A backup that fails is logged, shown on the admin page and counted in `bloodns_backups_total`, and tried again after five minutes.
 
 ## Dynamic DNS
 
@@ -216,6 +235,7 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `/api/changes` | the last 50 changes; `?origin=example.com` for one zone, `?before=ID` for older ones |
 | `/api/change?id=ID` | the records a change put in and took out, up to 1000 |
 | `POST /api/reload` | reload the zones |
+| `POST /api/backup` | back up the zones now, with `--backup-dir` |
 | `POST /api/records` | remove and add records as one change |
 | `POST /api/import` | add records in zone file format to a zone, replace the zone or create it |
 | `POST /api/delete-zone` | delete a zone |
