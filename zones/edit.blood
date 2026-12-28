@@ -11,10 +11,10 @@ pub enum ZoneEdit {
     Update(UpdateRequest),
     /// Drops the zone.
     Delete,
-    /// The whole zone, as the server it is copied from has it. Only for copied zones, as is `Expire`.
-    Copy { records: Vec<Record> },
+    /// The whole zone, as the server it is copied from has it. Only for the copied zone with this id, as is `Expire`.
+    Copy { records: Vec<Record>, id: i64 },
     /// Drops the copy, because the server it came from has been silent for too long.
-    Expire,
+    Expire { id: i64 },
     /// Takes back an earlier change.
     Undo(ChangeRecords),
 }
@@ -61,7 +61,7 @@ pub struct EditSummary {
 /// Works out the zone that `edit` leaves, or `None` if it drops the zone. `old` is the zone now.
 pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option<Zone> fails { EditError } {
     let next: Zone = match edit {
-        .Delete | .Expire => {
+        .Delete | .Expire { .. } => {
             if old is .None { fail .NoZone }
             return .None
         },
@@ -88,7 +88,8 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
                 build(origin, move all)?
             },
         },
-        .Copy { records } => build(origin, records.clone())?,
+        // Under the serial it came with: the next look at the primary compares that.
+        .Copy { records, .. } => return .Some(build(origin, records.clone())?),
         .Change { remove, add } => {
             let .Some(zone) = old else { fail .NoZone }
             let next = zone.clone()

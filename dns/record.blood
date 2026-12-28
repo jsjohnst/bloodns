@@ -253,6 +253,18 @@ pub fn RecordData.least_bytes(d: RecordData) -> u64 {
     }
 }
 
+/// The bytes of the data as they are kept, with whole names.
+pub fn RecordData.held_bytes(d: RecordData) -> u64 {
+    match d {
+        .Ns(name) | .Cname(name) | .Ptr(name) => name.as_wire().len(),
+        .Mx { exchange, .. } => exchange.as_wire().len(),
+        .Soa(soa) => soa.primary.as_wire().len() + soa.contact.as_wire().len() + 20,
+        // Each string is a list of its own.
+        .Txt(strings) => d.least_bytes() + 24 * strings.len(),
+        _ => d.least_bytes(),
+    }
+}
+
 /// The host this record sends clients to, whose addresses belong in the additional section.
 pub fn RecordData.target(d: RecordData) -> Option<Name> {
     match d {

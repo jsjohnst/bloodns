@@ -101,48 +101,98 @@ test "a copy changes only from its primary, and is dropped when that is gone" {
         provide { UpdateTurn.Live, UpdateKeys.None, Zones.Database(true), CopiedZones.Stored } {
             let copy = CopiedZone { origin: origin.clone(), primary: std.sys.SocketAddr.parse("192.0.2.1:53")?, key: .Some(key.name.clone()), good_at_ms: 0 }
             // A copy of a zone that nobody asked for.
-            assert (try Zones.edit(origin, .Copy { records: all.clone() }, false, "test")) == .Err(EditError.NoZone)
+            assert (try Zones.edit(origin, .Copy { records: all.clone(), id: 1 }, false, "test")) == .Err(EditError.NoZone)
             CopiedZones.add(copy)?
             assert !is_addable(copy)
-            assert Zones.edit(origin, .Copy { records: all.clone() }, false, "test")?.added == all.len()
+            let first = (CopiedZones.find(origin) ?? fail std.NotFound {}).id
+            assert Zones.edit(origin, .Copy { records: all.clone(), id: first }, false, "test")?.added == all.len()
             assert (try Zones.edit(origin, .Delete, false, "test")) == .Err(EditError.Copied)
             assert (try Zones.edit(origin, .Change { remove: [], add: [all[1].clone()] }, false, "test")) == .Err(EditError.Copied)
             // Nor does a zone file replace it.
             assert seed_store("zones", true)?.kept == 1
-            assert Zones.edit(origin, .Expire, false, "test")?.removed == all.len()
-            let _ = Zones.edit(origin, .Copy { records: all.clone() }, false, "test")?
+            // It has the serial that the primary gave it, whatever that is.
+            let older = [with_serial(r, 7) for r in all]
+            assert Zones.edit(origin, .Copy { records: older, id: first }, false, "test")?.serial == 7
+            assert Zones.edit(origin, .Expire { id: first }, false, "test")?.removed == all.len()
             CopiedZones.remove(origin)?
-            assert (try Zones.edit(origin, .Copy { records: all.clone() }, false, "test")) == .Err(EditError.NoZone)
-            // Now it is a zone of our own, which a copy must not replace.
+            CopiedZones.add(copy)?
+            // What was still on the way from the time before.
+            assert (try Zones.edit(origin, .Copy { records: all.clone(), id: first }, false, "test")) == .Err(EditError.NoZone)
+            let second = (CopiedZones.find(origin) ?? fail std.NotFound {}).id
+            assert second != first
+            let _ = Zones.edit(origin, .Copy { records: all.clone(), id: second }, false, "test")?
+            CopiedZones.remove(origin)?
+            assert (try Zones.edit(origin, .Copy { records: all.clone(), id: second }, false, "test")) == .Err(EditError.NoZone)
+            // Now it is a zone of our own, which a copy must not replace, however its name is spelled.
+            assert !is_addable(copy)
+            let _ = sql"UPDATE zones SET name = 'Example.COM'".exec()?
             assert !is_addable(copy)
             assert Zones.edit(origin, .Delete, false, "test")?.removed == all.len()
         }
     }
 }
 
+priv fn with_serial(r: Record, serial: u32) -> Record {
+    let .Soa(soa) = r.data else { return r.clone() }
+    let next = soa.clone()
+    next.serial = serial
+    Record { owner: r.owner.clone(), ttl: r.ttl, data: .Soa(next) }
+}
+
+priv fn wait_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
 test "a zone is looked at when due, by one task at a time, and again after a notice" {
     provide { TestHost, sql.sqlite.Memory } {
         prepare_store()?
+        wait_ms(1000)
         provide { UpdateKeys.None, CopiedZones.Stored } {
             let origin = Name.parse("example.com.", Name.root())?
             CopiedZones.add(CopiedZone { origin: origin.clone(), primary: std.sys.SocketAddr.parse("192.0.2.1:53")?, key: .None, good_at_ms: 0 })?
-            assert CopiedZones.take_due(1000) is .Some(_) && CopiedZones.take_due(1000) is .None
-            assert CopiedZones.finish(origin, 1000, "", 3600)
-            assert CopiedZones.take_due(3_600_999) is .None
-            let from = std.sys.SocketAddr.parse("192.0.2.1:9999")?
+            let zone = CopiedZones.take_due() ?? fail std.NotFound {}
+            assert CopiedZones.take_due() is .None
+            assert CopiedZones.finish(zone, "", 3600)
+            let from = std.sys.SocketAddr.parse("[::ffff:192.0.2.1]:9999")?
             let stranger = std.sys.SocketAddr.parse("192.0.2.9:53")?
             let notice = write_notify(5, origin)
-            assert answer_notify(notice, .Some(stranger), .Udp).1 == .Refused && CopiedZones.take_due(2000) is .None
-            assert answer_notify(notice, .None, .Tcp).1 == .Refused
+            assert answer_notify(notice, .Some(stranger), .Udp).1 == .Refused && answer_notify(notice, .None, .Tcp).1 == .Refused
+            wait_ms(10_000)
+            assert CopiedZones.take_due() is .None
             assert answer_notify(notice, .Some(from), .Udp).1 == .NoError
-            assert CopiedZones.take_due(2000) is .Some(_)
-            // One that comes during the look is not lost.
-            assert answer_notify(notice, .Some(from), .Udp).1 == .NoError
-            assert !CopiedZones.finish(origin, 2000, "", 3600)
-            assert CopiedZones.take_due(2000) is .Some(_)
-            assert CopiedZones.finish(origin, 3000, "silent", 1) && !CopiedZones.finish(origin, 3000, "silent", 1)
-            // Never more often than twice a minute.
-            assert CopiedZones.take_due(32_999) is .None && CopiedZones.take_due(33_000) is .Some(_)
+            assert CopiedZones.take_due() is .Some(_)
+            // One that comes during the look is not lost, but many cause one look, and not at once.
+            assert CopiedZones.notice(origin) && !CopiedZones.notice(origin)
+            assert !CopiedZones.finish(zone, "", 3600)
+            assert CopiedZones.take_due() is .None && !CopiedZones.notice(origin)
+            wait_ms(5000)
+            assert CopiedZones.take_due() is .Some(_)
+            assert CopiedZones.finish(zone, "silent", 1) && !CopiedZones.finish(zone, "silent", 1)
+            // Never more often than twice a minute without a notice.
+            wait_ms(29_000)
+            assert CopiedZones.take_due() is .None
+            wait_ms(1000)
+            assert CopiedZones.take_due() is .Some(_)
+            // A look at a zone that was stopped and added again says nothing about the new one.
+            CopiedZones.remove(origin)?
+            CopiedZones.add(zone)?
+            let _ = CopiedZones.finish(zone, "", 3600)
+            assert CopiedZones.take_due() is .Some(_)
+        }
+    }
+}
+
+test "the zone that has waited longest comes first" {
+    provide { TestHost, sql.sqlite.Memory } {
+        prepare_store()?
+        provide { CopiedZones.Stored } {
+            for name in ["a.example.", "b.example."] { CopiedZones.add(CopiedZone { origin: Name.parse(name, Name.root())?, primary: std.sys.SocketAddr.parse("192.0.2.1:53")?, key: .None, good_at_ms: 0 })? }
+            let a = CopiedZones.take_due() ?? fail std.NotFound {}
+            let b = CopiedZones.take_due() ?? fail std.NotFound {}
+            let _ = CopiedZones.finish(b, "", 30)
+            wait_ms(10)
+            let _ = CopiedZones.finish(a, "", 30)
+            wait_ms(40_000)
+            let next = CopiedZones.take_due() ?? fail std.NotFound {}
+            assert next.origin == b.origin
         }
     }
 }

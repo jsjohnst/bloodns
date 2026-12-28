@@ -6,6 +6,8 @@ pub struct ReplyMessage {
     /// Not an extended one.
     pub code: u16,
     pub truncated: bool,
+    /// Whether the server answers for the zone itself.
+    pub authoritative: bool,
     pub answers: Vec<Record>,
     pub tsig: Option<Tsig>,
 }
@@ -44,7 +46,7 @@ pub fn read_reply(packet: [u8]) -> ReplyMessage fails { NameError } {
         }
         at += length
     }
-    ReplyMessage { id, code: flags & 15, truncated: flags & 0x0200 != 0, answers, tsig }
+    ReplyMessage { id, code: flags & 15, truncated: flags & 0x0200 != 0, authoritative: flags & 0x0400 != 0, answers, tsig }
 }
 
 /// Asks for records of one kind at `name`, without recursion.

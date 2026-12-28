@@ -147,7 +147,7 @@ priv fn ask_tcp(client: std.os.Fd, packet: [u8]) -> Vec<Vec<u8>> needs { std.sys
 }
 
 test "UDP and TCP answer over real sockets, and stop when told" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
         write_zone("example.com.zone", GOOD_ZONE)?
         provide { Zones.Directory("zones"), Telemetry.Live, UpdateTurn.Live, UpdateKeys.None, CopiedZones.None, SeenUpdates.Live, ReplyLimit.Off } {
             let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
@@ -176,7 +176,7 @@ test "UDP and TCP answer over real sockets, and stop when told" {
             assert over_tcp == [over_udp.clone(), over_udp.clone()]
             let totals = Telemetry.totals()
             assert totals.udp == 1 && totals.tcp == 2
-            assert Telemetry.recent().len() == 3
+            assert Telemetry.recent().len() == 3 && Telemetry.recent().all({ q => (q.client ?? "").starts_with("127.0.0.1") })
         }
     }
 }

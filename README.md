@@ -26,8 +26,7 @@ container system start          # the first time, accept the Linux kernel it off
 
 git clone https://github.com/jsjohnst/bloodns.git
 cd bloodns
-container builder start --memory 4g      # compiling needs more than the usual 2 GB
-container build -t bloodns -f Containerfile .
+container build --memory 6g -t bloodns -f Containerfile .
 container run -d --name bloodns \
   -v "$PWD/examples/zones:/etc/bloodns/zones" \
   -p 127.0.0.1:5300:5300/udp -p 127.0.0.1:5300:5300/tcp \
@@ -285,9 +284,9 @@ key "ns2" {
 ```
 
 - The server looks at the primary as often as the zone's SOA record says (the refresh time, or the retry time after a failure), and at once when the primary sends a notice. It copies the zone when the serial there is newer.
-- With a key, every reply and notice must carry its signature. Without one, a notice is believed if it comes from the address of the primary, and anyone on the path could change the copy.
+- With a key, every reply and notice must carry its signature. Without one, a notice is believed if it comes from the address of the primary (over TCP only if that is an IPv4 address), and anyone on the path could change the copy.
 - A copy cannot be edited here, whether on the admin page, by a dynamic update or by a zone file. It is in the history and in backups like any other zone.
-- If the primary stays silent for longer than the expire time of the SOA record, the copy is dropped, and comes back when the primary does.
+- If no look at the primary has gone well for longer than the expire time of the SOA record, the copy is dropped, and comes back after the next good one.
 - **Stop** ends the copying and leaves the zone as one that you can edit, for example when the primary is gone for good.
 - Zones signed with DNSSEC are refused, because this server could not serve them correctly.
 
@@ -318,6 +317,7 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `/api/change?id=ID` | the records a change put in and took out, up to 1000 |
 | `POST /api/reload` | reload the zones |
 | `/api/copied-zones` | the zones copied from another server, and how the last look at it went |
+| `POST /api/new-copied-zone`, `/api/check-copied-zone`, `/api/remove-copied-zone` | copy a zone, look at its primary now, or stop copying, with `--db` |
 | `/api/update-keys` | the update keys, without their secrets |
 | `POST /api/new-update-key`, `/api/limit-update-key`, `/api/revoke-update-key` | make, limit or revoke one, with `--db` |
 | `/api/dynamic-hosts` | the names that routers may set |
@@ -394,7 +394,7 @@ TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 w
 ## Troubleshooting
 
 - **The published ports reset or time out, but the container's own address works.** macOS is probably blocking Apple's port forwarder, and `container system logs` shows `No route to host`. Look for `container` under System Settings > Privacy & Security > Local Network. Meanwhile, use the address in the IP column of `container list`, for example `dig @192.168.64.4 -p 5300 www.example.com`.
-- **The image build ends with `Killed` or `cannot allocate memory`.** The builder has too little memory: run `container builder stop`, then `container builder start --memory 4g`, and build again.
+- **The image build ends with `Killed` or `cannot allocate memory`.** Compiling needs more than the 2 GB that the builder gets by default: add `--memory 6g` to `container build`.
 - **Queries get `REFUSED`.** No loaded zone holds that name. The admin page lists the zones and any file that did not load.
 - **The admin page answers `wrong_host`.** Open it by IP address or as `localhost`.
 - **The admin API answers `sign_in`.** The server runs with `--admin-login`: sign in on the page, or send a token.

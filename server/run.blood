@@ -155,7 +155,7 @@ pub fn run(addresses: Addresses)
 /// Answers DNS on both sockets until `stop` is cancelled. Updates that came over UDP have a worker of
 /// their own, because each waits for the one before to be saved, and queries must not.
 priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     let updates: std.sync.Channel<WaitingUpdate> = std.sync.Channel.new(MAX_WAITING_UPDATES)
     defer std.sync.Channel.release(move updates)
@@ -171,7 +171,7 @@ priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
 
 /// Several readers of one socket keep up better than one.
 priv fn serve_all_udp(udp: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -181,7 +181,7 @@ priv fn serve_all_udp(udp: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, 
 }
 
 priv fn serve_all_tcp(tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
