@@ -1,0 +1,109 @@
+namespace bloodns
+
+/// A query for `name` with an optional OPT record.
+pub fn test_query(name: str, record_type: RecordType, edns: Option<Edns> = .None) -> Vec<u8> fails { NameError } {
+    let out: Vec<u8> = []
+    for field in [0x1234u16, 0x0100, 1, 0, 0, if edns is .Some(_) { 1 } else { 0 }] { out.push_u16_be(field) }
+    for b in Name.parse(name, Name.root())?.as_wire() { out.push(b) }
+    out.push_u16_be(record_type.code())
+    out.push_u16_be(CLASS_IN)
+    if edns is .Some(e) {
+        out.push(0)
+        out.push_u16_be(RecordType.Opt.code())
+        out.push_u16_be(e.udp_bytes)
+        out.push_u16_be(e.version.to_u16())
+        out.push_u16_be(0)
+        out.push_u16_be(0)
+    }
+    out
+}
+
+priv fn word(bytes: [u8], i: u64) -> u16 { (bytes[i * 2].to_u16() << 8) | bytes[i * 2 + 1].to_u16() }
+
+priv fn addresses(count: u64) -> Vec<Record> fails { NameError } {
+    let owner = Name.parse("a.example.", Name.root())?
+    [Record { owner: owner.clone(), ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(i.to_u32())) } for i in 0..count]
+}
+
+test "record types round trip through numbers and text" {
+    for code in [1u16, 28, 257, 999, 65535] {
+        let t = RecordType.from_code(code)
+        assert t.code() == code
+        assert RecordType.parse(t.text()) == .Some(t)
+    }
+    assert RecordType.parse("aaaa") == .Some(RecordType.Aaaa)
+    assert RecordType.parse("type28") == .Some(RecordType.Aaaa)
+    assert RecordType.parse("TYPE65536") == .None && RecordType.parse("NOPE") == .None
+}
+
+test "a query is read with its EDNS size" {
+    let query = read_query(test_query("Www.Example.", .Mx, .Some(Edns { udp_bytes: 4096, version: 0 }))?)?
+    assert query.header == QueryHeader { id: 0x1234, opcode: 0, recursion_desired: true }
+    assert query.question.name.text() == "www.example." && query.question.record_type == .Mx
+    assert query.edns == .Some(Edns { udp_bytes: 4096, version: 0 })
+}
+
+test "replies are never answered, and bad queries get an error" {
+    let good = test_query("a.example.", .A)?
+    let reply = good.clone()
+    reply[2] = reply[2] | 0x80
+    assert (try read_query(reply)).err() == .Some(Rejected.Ignore)
+    assert (try read_query(good.view_of()[..11])).err() == .Some(Rejected.Ignore)
+    let header = QueryHeader { id: 0x1234, opcode: 0, recursion_desired: true }
+    assert (try read_query(good.view_of()[..good.len() - 1])).err() == .Some(Rejected.Refuse { header, code: .FormatError })
+    let notify = good.clone()
+    notify[2] = 0x21
+    assert (try read_query(notify)).err() == .Some(Rejected.Refuse { header: QueryHeader { opcode: 4, ..header }, code: .NotImplemented })
+}
+
+test "names are compressed against the question" {
+    let query = read_query(test_query("a.example.", .A)?)?
+    let reply = write_reply(query, Answer { code: .NoError, authoritative: true, sections: Sections { answers: addresses(1)? } }, .Udp)
+    let question = HEADER_BYTES + query.question.wire.len()
+    assert reply.bytes.len() == question + 16
+    assert reply.bytes[question] == 0xc0 && reply.bytes[question + 1] == 12
+    assert word(reply.bytes, 1) == 0x8500
+    assert word(reply.bytes, 3) == 1
+}
+
+test "a reply over the limit is truncated on UDP and whole on TCP" {
+    let small = read_query(test_query("a.example.", .A)?)?
+    let large = read_query(test_query("a.example.", .A, .Some(Edns { udp_bytes: 65535, version: 0 }))?)?
+    let answer = Answer { code: .NoError, authoritative: true, sections: Sections { answers: addresses(60)? } }
+    let cut = write_reply(small, answer, .Udp)
+    assert cut.truncated && word(cut.bytes, 1) & 0x0200 != 0 && word(cut.bytes, 3) == 0
+    assert cut.bytes.len() <= CLASSIC_UDP_BYTES
+    let fits = write_reply(large, answer, .Udp)
+    assert !fits.truncated && word(fits.bytes, 3) == 60 && fits.bytes.len() <= MAX_UDP_BYTES
+    let too_many = Answer { code: .NoError, authoritative: true, sections: Sections { answers: addresses(100)? } }
+    assert write_reply(large, too_many, .Udp).truncated
+    assert !write_reply(small, too_many, .Tcp).truncated
+}
+
+test "extra addresses that do not fit are left out, but missing glue is truncation" {
+    let query = read_query(test_query("a.example.", .Ns)?)?
+    let sections = Sections { additional: addresses(60)? }
+    let extra = write_reply(query, Answer { code: .NoError, authoritative: true, sections: sections.clone() }, .Udp)
+    assert !extra.truncated && word(extra.bytes, 5) > 0 && word(extra.bytes, 5) < 60
+    let referral = write_reply(query, Answer { code: .NoError, sections }, .Udp)
+    assert referral.truncated && word(referral.bytes, 5) == 0
+}
+
+test "BADVERS is split between the header and OPT" {
+    let query = read_query(test_query("a.example.", .A, .Some(Edns { udp_bytes: 1232, version: 1 }))?)?
+    let reply = write_reply(query, Answer { code: .BadVersion }, .Udp)
+    assert word(reply.bytes, 1) & 15 == 0
+    assert reply.bytes[reply.bytes.len() - 6] == 1
+}
+
+test "a long chain of compression pointers is refused" {
+    let packet: Vec<u8> = [0]
+    for i in 0..200u64 {
+        let target = if i == 0 { 0 } else { i * 2 - 1 }
+        packet.push_u16_be((0xc000 | target).to_u16())
+    }
+    let near = 2 * 126 + 1
+    assert Name.read(packet, mut near)?.is_root()
+    let far = 2 * 127 + 1
+    assert (try Name.read(packet, mut far)).err() == .Some(NameError.Truncated)
+}

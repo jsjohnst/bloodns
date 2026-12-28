@@ -1,0 +1,40 @@
+namespace bloodns
+
+priv fn event(name: str, record_type: str) -> QueryEvent {
+    QueryEvent { at_ms: 0, client: .None, transport: "udp", name: name.clone(), record_type: record_type.clone(), code: "NOERROR", truncated: false, bytes: 40, micros: 20 }
+}
+
+test "totals and metrics count what was answered" {
+    provide { Telemetry.Live } {
+        Telemetry.replied(event("a.", "A"))
+        Telemetry.replied(event("b.", "TYPE999"))
+        Telemetry.replied(event("", ""))
+        Telemetry.ignored()
+        Telemetry.reloaded(.Some(CatalogSummary { zones: 2, records: 9, broken: 1 }))
+        Telemetry.reloaded(.None)
+        let totals = Telemetry.totals()
+        assert totals.udp == 3 && totals.tcp == 0 && totals.ignored == 1
+        assert totals.reloads == 1 && totals.failed_reloads == 1
+        assert totals.codes[0] == CodeCount { code: "NOERROR", count: 3 }
+        let text = Telemetry.prometheus()
+        for line in [
+            r#"bloodns_queries_total{transport="udp",type="A"} 1"#,
+            r#"bloodns_queries_total{transport="udp",type="OTHER"} 1"#,
+            r#"bloodns_queries_total{transport="udp",type="NONE"} 1"#,
+            "bloodns_zones 2",
+            "bloodns_broken_zone_files 1",
+        ] {
+            assert text.contains(line)
+        }
+    }
+}
+
+test "the query log keeps the newest entries" {
+    provide { Telemetry.Live } {
+        assert Telemetry.recent().is_empty()
+        for i in 0..RECENT_QUERIES + 5 { Telemetry.replied(event("$i.", "A")) }
+        let recent = Telemetry.recent()
+        assert recent.len() == RECENT_QUERIES
+        assert recent[0].name == "204." && recent[RECENT_QUERIES - 1].name == "5."
+    }
+}

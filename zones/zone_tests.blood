@@ -1,0 +1,186 @@
+namespace bloodns
+
+priv const EXAMPLE: str = r#"$ORIGIN example.com.
+$TTL 1h
+@   IN SOA ns1 hostmaster (
+        2026122701 ; serial
+        2h 30m 2w 5m )
+    IN NS  ns1
+       NS  ns2.example.net.
+    300 MX 10 mail
+ns1    A     192.0.2.1
+       AAAA  2001:db8::1
+mail   A     192.0.2.25
+www    CNAME web
+web    A     192.0.2.80
+       A     192.0.2.81
+       A     192.0.2.80
+txt    TXT   "a; \"quoted\"" plain
+deep.er.name A 192.0.2.9
+*.wild A     192.0.2.77
+sub    NS    ns.sub
+ns.sub A     192.0.2.53
+loop   CNAME pool
+pool   CNAME loop
+out    CNAME elsewhere.net.
+gone   CNAME missing
+_sip._tcp SRV 1 2 5060 mail
+@      CAA   0 issue "ca.example"
+odd    TYPE999 \# 3 0a0B 0c
+"#
+
+/// Loads `text` as the zone file `db`, with `origin` as its starting origin.
+priv fn load(text: str, origin: str = "example.com.") -> Zone fails { ZoneError, NameError, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("db", text)?
+        Zone.load("db", name(origin)?)?
+    }
+}
+
+/// Why `text` does not load as a zone.
+priv fn load_error(text: str) -> ZoneError fails { NameError, std.sys.IoError, std.NotFound } {
+    try {
+        let _ = load(text)?
+    } catch {
+        ZoneError { at, message } => return ZoneError { at, message },
+        _ => ?,
+    }
+    fail std.NotFound {}
+}
+
+priv fn texts(records: Vec<Record>) -> Vec<str> {
+    ["${r.owner} ${r.ttl} ${r.data.record_type().text()} ${r.data.text()}" for r in records]
+}
+
+test "a zone file is read into records" {
+    let zone = load(EXAMPLE)?
+    assert zone.origin.text() == "example.com."
+    assert zone.soa.serial == 2026122701
+    assert zone.soa.refresh == 7200 && zone.soa.expire == 1209600 && zone.soa.minimum == 300
+    let all = texts(zone.records())
+    assert all.contains("example.com. 300 MX 10 mail.example.com.")
+    assert all.contains(r#"txt.example.com. 3600 TXT "a; \"quoted\"" "plain""#)
+    assert all.contains("_sip._tcp.example.com. 3600 SRV 1 2 5060 mail.example.com.")
+    assert all.contains(r#"example.com. 3600 CAA 0 issue "ca.example""#)
+    assert all.contains(r"odd.example.com. 3600 TYPE999 \# 3 0a0b0c")
+    assert all.len() == zone.record_count
+}
+
+test "a direct match answers with authority" {
+    let answer = load(EXAMPLE)?.answer(name("web.example.com.")?, .A)
+    assert answer.code == .NoError && answer.authoritative
+    assert texts(answer.sections.answers) == ["web.example.com. 3600 A 192.0.2.80", "web.example.com. 3600 A 192.0.2.81"]
+}
+
+test "mail and name servers bring their addresses" {
+    let zone = load(EXAMPLE)?
+    assert texts(zone.answer(zone.origin, .Mx).sections.additional) == ["mail.example.com. 3600 A 192.0.2.25"]
+    assert texts(zone.answer(zone.origin, .Ns).sections.additional)
+        == ["ns1.example.com. 3600 A 192.0.2.1", "ns1.example.com. 3600 AAAA 2001:db8::1"]
+}
+
+test "aliases are followed inside the zone and stop at its edge" {
+    let zone = load(EXAMPLE)?
+    let inside = zone.answer(name("www.example.com.")?, .A)
+    assert texts(inside.sections.answers)[0] == "www.example.com. 3600 CNAME web.example.com."
+    assert inside.sections.answers.len() == 3
+    assert zone.answer(name("www.example.com.")?, .Cname).sections.answers.len() == 1
+    assert zone.answer(name("out.example.com.")?, .A).sections.answers.len() == 1
+    let dangling = zone.answer(name("gone.example.com.")?, .A)
+    assert dangling.code == .NameError && dangling.sections.answers.len() == 1
+    assert zone.answer(name("loop.example.com.")?, .A).sections.answers.len() == 2
+}
+
+test "missing names and missing types both carry the SOA" {
+    let zone = load(EXAMPLE)?
+    let missing = zone.answer(name("nope.example.com.")?, .A)
+    assert missing.code == .NameError && missing.authoritative
+    assert missing.sections.authority.len() == 1 && missing.sections.authority[0].ttl == 300
+    let no_type = zone.answer(name("web.example.com.")?, .Mx)
+    assert no_type.code == .NoError && no_type.sections.answers.is_empty() && no_type.sections.authority.len() == 1
+}
+
+test "a name that only has names below it exists" {
+    let answer = load(EXAMPLE)?.answer(name("er.name.example.com.")?, .A)
+    assert answer.code == .NoError && answer.sections.answers.is_empty()
+}
+
+test "a wildcard answers under the name that was asked" {
+    let zone = load(EXAMPLE)?
+    assert texts(zone.answer(name("a.b.wild.example.com.")?, .A).sections.answers) == ["a.b.wild.example.com. 3600 A 192.0.2.77"]
+    assert zone.answer(name("wild.example.com.")?, .A).code == .NoError
+    assert zone.answer(name("a.web.example.com.")?, .A).code == .NameError
+}
+
+test "a delegated name is referred with glue" {
+    let answer = load(EXAMPLE)?.answer(name("host.sub.example.com.")?, .A)
+    assert answer.code == .NoError && !answer.authoritative && answer.sections.answers.is_empty()
+    assert texts(answer.sections.authority) == ["sub.example.com. 3600 NS ns.sub.example.com."]
+    assert texts(answer.sections.additional) == ["ns.sub.example.com. 3600 A 192.0.2.53"]
+}
+
+test "ANY gets a small fixed answer" {
+    assert texts(load(EXAMPLE)?.answer(name("example.com.")?, .Any).sections.answers) == [r"example.com. 3600 HINFO \# 9 075246433834383200"]
+}
+
+test "zone file mistakes name their line" {
+    let head = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\n"
+    for (body, at, message) in [
+        ("a A 1.2.3\n", "db:4", "bad IPv4 address `1.2.3`"),
+        ("a A 1.2.3.4 extra\n", "db:4", "unexpected `extra`"),
+        ("\na WAT x\n", "db:5", "unknown record type `WAT`"),
+        ("a TXT \"open\n", "db:4", "unterminated string"),
+        ("a ( A\n1.2.3.4\n", "db:4", "`(` without `)`"),
+        ("a MX 70000 b\n", "db:4", "preference 70000 is over 65535"),
+        ("$$GENERATE 1-2 a A 1.2.3.4\n", "db:4", "unknown directive `$$GENERATE`"),
+        ("a CH A 1.2.3.4\n", "db:4", "class CH is not supported"),
+        ("a..b A 1.2.3.4\n", "db:4", "bad name `a..b`: empty label"),
+        ("a.other. A 1.2.3.4\n", "db", "a.other. is outside the zone example.com."),
+        ("a CNAME b\na A 1.2.3.4\n", "db", "a.example.com. has a CNAME beside other records"),
+        ("a SOA ns . 1 2 3 4 5\n", "db", "more than one SOA record"),
+    ] {
+        let error = load_error("$head$body")?
+        assert error.at == at
+        assert error.message == message
+    }
+}
+
+test "a zone needs an SOA and an NS" {
+    for (text, message) in [("$$TTL 60\n@ NS ns\n", "no SOA record"), ("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n", "no NS record at example.com.")] {
+        assert load_error(text)?.message == message
+    }
+}
+
+test "$INCLUDE reads another file and restores the origin" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("z")?
+        std.sys.write_text("z/db", "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\n$$INCLUDE hosts lab\nlast A 192.0.2.3\n")?
+        std.sys.write_text("z/hosts", "a A 192.0.2.1\nb A 192.0.2.2\n")?
+        let all = texts(Zone.load("z/db", name("example.com.")?)?.records())
+        assert all.contains("b.lab.example.com. 60 A 192.0.2.2")
+        assert all.contains("last.example.com. 60 A 192.0.2.3")
+        std.sys.write_text("z/hosts", "$$INCLUDE hosts\n")?
+        assert (try Zone.load("z/db", name("example.com.")?)).is_err()
+    }
+}
+
+test "TTLs accept units" {
+    assert parse_ttl("90") == .Some(90)
+    assert parse_ttl("1h30m") == .Some(5400)
+    assert parse_ttl("2W") == .Some(1209600)
+    assert parse_ttl("1x") == .None && parse_ttl("h") == .None && parse_ttl("") == .None
+    assert parse_ttl("2147483648") == .None
+}
+
+test "a CNAME loop is answered once round" {
+    let zone = load("$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nself CNAME self\na CNAME b\nb CNAME a\n")?
+    assert zone.answer(Name.parse("self.example.com.", Name.root())?, .A).sections.answers.len() == 1
+    assert zone.answer(Name.parse("a.example.com.", Name.root())?, .A).sections.answers.len() == 2
+}
+
+test "quoted text is never RFC 3597 syntax, and DNAME is refused" {
+    let head = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\n"
+    let zone = load("${head}t TXT \"\\#\" \"x\"\n")?
+    assert zone.answer(Name.parse("t.example.com.", Name.root())?, .Txt).sections.answers[0].data == .Txt([[35], [120]])
+    assert load_error("${head}d TYPE39 \\# 3 016100\n")?.message == "DNAME records are not supported"
+}

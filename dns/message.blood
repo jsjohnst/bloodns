@@ -1,0 +1,334 @@
+/// DNS messages (RFC 1035 §4) with EDNS(0) (RFC 6891): reads queries and writes replies.
+namespace bloodns
+
+pub const HEADER_BYTES: u64 = 12
+/// The largest reply a client without EDNS accepts over UDP.
+pub const CLASSIC_UDP_BYTES: u64 = 512
+/// The largest UDP reply this server sends: it fits every common path without IP fragments.
+pub const MAX_UDP_BYTES: u64 = 1232
+pub const MAX_TCP_BYTES: u64 = 65535
+pub const CLASS_IN: u16 = 1
+priv const OPT_BYTES: u64 = 11
+
+@derive(Copy, Eq, Show)
+pub enum Transport { Udp, Tcp }
+
+pub fn Transport.text(t: Transport) -> str {
+    match t {
+        .Udp => "udp",
+        .Tcp => "tcp",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResponseCode { NoError, FormatError, ServerFailure, NameError, NotImplemented, Refused, BadVersion }
+
+/// Every code, for reports that list them all.
+pub const RESPONSE_CODES: [ResponseCode; 7] = [
+    .NoError, .FormatError, .ServerFailure, .NameError, .NotImplemented, .Refused, .BadVersion,
+]
+
+pub fn ResponseCode.code(c: ResponseCode) -> u16 {
+    match c {
+        .NoError => 0,
+        .FormatError => 1,
+        .ServerFailure => 2,
+        .NameError => 3,
+        .NotImplemented => 4,
+        .Refused => 5,
+        .BadVersion => 16,
+    }
+}
+
+pub fn ResponseCode.text(c: ResponseCode) -> str {
+    match c {
+        .NoError => "NOERROR",
+        .FormatError => "FORMERR",
+        .ServerFailure => "SERVFAIL",
+        .NameError => "NXDOMAIN",
+        .NotImplemented => "NOTIMP",
+        .Refused => "REFUSED",
+        .BadVersion => "BADVERS",
+    }
+}
+
+pub struct Question {
+    pub name: Name,
+    pub record_type: RecordType,
+    pub class: u16,
+    /// The question as the client wrote it, echoed byte for byte so its letter case survives.
+    pub wire: Vec<u8>,
+}
+
+/// What a client's OPT record says.
+@derive(Copy, Eq, Show)
+pub struct Edns {
+    pub udp_bytes: u16,
+    pub version: u8,
+}
+
+/// The header fields a reply repeats.
+@derive(Copy, Eq, Show)
+pub struct QueryHeader {
+    pub id: u16,
+    pub opcode: u8,
+    pub recursion_desired: bool,
+}
+
+pub struct Query {
+    pub header: QueryHeader,
+    pub question: Question,
+    pub edns: Option<Edns>,
+}
+
+/// Why a packet has no [[Query]] to answer.
+@derive(Copy, Eq, Show)
+pub enum Rejected {
+    /// Not a query at all. Answering could start a loop between two servers, so stay silent.
+    Ignore,
+    /// A query to refuse with `code`.
+    Refuse { header: QueryHeader, code: ResponseCode },
+}
+
+/// Reads one query, or says how to turn it down.
+pub fn read_query(packet: [u8]) -> Query fails { Rejected } {
+    let r = std.bytes.Reader.new(packet)
+    let id = r.u16_be() ?? fail .Ignore
+    let flags = r.u16_be() ?? fail .Ignore
+    let questions = r.u16_be() ?? fail .Ignore
+    let answers = r.u16_be() ?? fail .Ignore
+    let authorities = r.u16_be() ?? fail .Ignore
+    let additionals = r.u16_be() ?? fail .Ignore
+    if flags & 0x8000 != 0 { fail .Ignore }
+    let header = QueryHeader { id, opcode: ((flags >> 11) & 15).to_u8(), recursion_desired: flags & 0x0100 != 0 }
+    if header.opcode != 0 { fail .Refuse { header, code: .NotImplemented } }
+    if questions != 1 { fail .Refuse { header, code: .FormatError } }
+    try {
+        let at = HEADER_BYTES
+        let name = Name.read(packet, mut at)?
+        let record_type = RecordType.from_code(read_u16(packet, mut at)?)
+        let class = read_u16(packet, mut at)?
+        let wire = packet[HEADER_BYTES..at].to_vec()
+        let edns: Option<Edns> = .None
+        let count = answers.to_u64() + authorities.to_u64() + additionals.to_u64()
+        for i in 0..count {
+            let owner = Name.read(packet, mut at)?
+            let kind = RecordType.from_code(read_u16(packet, mut at)?)
+            let udp_bytes = read_u16(packet, mut at)?
+            let extended = read_u16(packet, mut at)?
+            let _ = read_u16(packet, mut at)?
+            let length = read_u16(packet, mut at)?.to_u64()
+            if length > packet.len() - at { fail NameError.Truncated }
+            at += length
+            if kind is .Opt {
+                let additional = i >= answers.to_u64() + authorities.to_u64()
+                if !additional || edns is .Some(_) || !owner.is_root() { fail NameError.Truncated }
+                edns = .Some(Edns { udp_bytes, version: (extended & 255).to_u8() })
+            }
+        }
+        Query { header, question: Question { name, record_type, class, wire }, edns }
+    } catch {
+        NameError.EmptyLabel | NameError.LabelTooLong | NameError.NameTooLong | NameError.BadEscape | NameError.Truncated =>
+            fail .Refuse { header, code: .FormatError },
+    }
+}
+
+priv fn read_u16(packet: [u8], mut at: u64) -> u16 fails { NameError } {
+    if packet.len() - at < 2 { fail .Truncated }
+    let value = (packet[at].to_u16() << 8) | packet[at + 1].to_u16()
+    at += 2
+    value
+}
+
+/// The records of a reply, by section.
+pub struct Sections {
+    pub answers: Vec<Record> = [],
+    pub authority: Vec<Record> = [],
+    pub additional: Vec<Record> = [],
+}
+
+/// What a reply says, before it is written for one client.
+pub struct Answer {
+    pub code: ResponseCode,
+    pub authoritative: bool = false,
+    pub sections: Sections = Sections {},
+}
+
+/// Writes one message, remembering where each name went so later ones can point at it.
+priv struct Writer {
+    out: std.bytes.Bytes,
+    /// Offsets of the names written so far, by their uncompressed wire form.
+    names: Map<Vec<u8>, u16>,
+}
+
+/// Points already-written names at `at`, where the uncompressed `name` starts.
+priv fn Writer.remember(mut w: Writer, name: Name, at: u64) {
+    let wire = name.as_wire()
+    let label: u64 = 0
+    while wire[label] != 0 {
+        w.names.insert(wire[label..].to_vec(), (at + label).to_u16())
+        label += 1 + wire[label].to_u64()
+    }
+}
+
+priv fn Writer.name(mut w: Writer, name: Name) {
+    let wire = name.as_wire()
+    let label: u64 = 0
+    while wire[label] != 0 {
+        let suffix: Vec<u8> = wire[label..].to_vec()
+        if w.names.get_cloned(suffix) is .Some(at) {
+            w.out.push_u16_be(0xc000 | at)
+            return
+        }
+        if w.out.len() < 0x4000 { w.names.insert(move suffix, w.out.len().to_u16()) }
+        let next = label + 1 + wire[label].to_u64()
+        w.out.push_bytes(wire[label..next])
+        label = next
+    }
+    w.out.push_byte(0)
+}
+
+priv fn Writer.data(mut w: Writer, data: RecordData) {
+    match data {
+        .A(ip) => w.out.push_bytes(ip.octets()),
+        .Aaaa(ip) => w.out.push_bytes(ip.octets()),
+        .Ns(name) | .Cname(name) | .Ptr(name) => w.name(name),
+        .Soa(soa) => {
+            w.name(soa.primary)
+            w.name(soa.contact)
+            for field in [soa.serial, soa.refresh, soa.retry, soa.expire, soa.minimum] { w.out.push_u32_be(field) }
+        },
+        .Mx { preference, exchange } => {
+            w.out.push_u16_be(preference)
+            w.name(exchange)
+        },
+        .Txt(strings) => {
+            for s in strings {
+                w.out.push_byte(s.len().to_u8())
+                w.out.push_bytes(s)
+            }
+        },
+        .Srv { priority, weight, port, target } => {
+            w.out.push_u16_be(priority)
+            w.out.push_u16_be(weight)
+            w.out.push_u16_be(port)
+            // RFC 2782 forbids compressing the target.
+            w.out.push_bytes(target.as_wire())
+        },
+        .Caa { flags, tag, value } => {
+            w.out.push_byte(flags)
+            w.out.push_byte(tag.len().to_u8())
+            w.out.push_str(tag)
+            w.out.push_bytes(value)
+        },
+        .Raw { bytes, .. } => w.out.push_bytes(bytes),
+    }
+}
+
+/// Writes `record` if it ends within `limit`, else leaves the message as it was.
+priv fn Writer.record(mut w: Writer, record: Record, limit: u64) -> bool {
+    let start = w.out.len()
+    w.name(record.owner)
+    w.out.push_u16_be(record.data.record_type().code())
+    w.out.push_u16_be(CLASS_IN)
+    w.out.push_u32_be(record.ttl)
+    let length_at = w.out.len()
+    w.out.push_u16_be(0)
+    w.data(record.data)
+    let length = w.out.len() - length_at - 2
+    if w.out.len() > limit || length > 65535 {
+        w.out.truncate(start)
+        return false
+    }
+    w.out.put_u16_be(length_at, length.to_u16())
+    true
+}
+
+/// Writes every record or none: how many were written.
+priv fn Writer.section(mut w: Writer, records: Vec<Record>, limit: u64) -> Option<u16> {
+    for record in records { if !w.record(record, limit) { return .None } }
+    .Some(records.len().to_u16())
+}
+
+/// A finished reply.
+pub struct Reply {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// The most bytes a reply to `query` may take over `transport`.
+priv fn reply_limit(edns: Option<Edns>, transport: Transport) -> u64 {
+    match (transport, edns) {
+        (.Tcp, _) => MAX_TCP_BYTES,
+        (.Udp, .Some(e)) => std.num.clamp(e.udp_bytes.to_u64(), CLASSIC_UDP_BYTES, MAX_UDP_BYTES),
+        (.Udp, .None) => CLASSIC_UDP_BYTES,
+    }
+}
+
+/// Writes `answer` to `query`. A reply too big for `transport` goes out empty with `TC` set, so the
+/// client asks again over TCP. Additional records are a courtesy and only fill what room is left,
+/// except in a referral, which is useless without its glue (RFC 9471).
+pub fn write_reply(query: Query, answer: Answer, transport: Transport) -> Reply {
+    let limit = reply_limit(query.edns, transport)
+    let room = if query.edns is .Some(_) { limit - OPT_BYTES } else { limit }
+    let w = Writer { out: std.bytes.Bytes.with_capacity(CLASSIC_UDP_BYTES), names: Map.new() }
+    w.out.resize(HEADER_BYTES, 0)
+    w.remember(query.question.name, HEADER_BYTES)
+    w.out.push_bytes(query.question.wire)
+    let question_end = w.out.len()
+
+    let sections = answer.sections
+    let answers = w.section(sections.answers, room)
+    let authority: Option<u16> = if answers is .Some(_) { w.section(sections.authority, room) } else { .None }
+    let truncated = authority is .None
+    let additional: u16 = 0
+    if !truncated {
+        for record in sections.additional {
+            if !w.record(record, room) {
+                truncated = !answer.authoritative
+                break
+            }
+            additional += 1
+        }
+    }
+    if truncated {
+        w.out.truncate(question_end)
+        additional = 0
+    }
+    if query.edns is .Some(_) {
+        w.out.push_byte(0)
+        w.out.push_u16_be(RecordType.Opt.code())
+        w.out.push_u16_be(MAX_UDP_BYTES.to_u16())
+        w.out.push_u16_be((answer.code.code() >> 4) << 8)
+        w.out.push_u16_be(0)
+        w.out.push_u16_be(0)
+        additional += 1
+    }
+    let flags = header_flags(query.header, answer.code)
+    if answer.authoritative { flags |= 0x0400 }
+    if truncated { flags |= 0x0200 }
+    let counts: [u16; 6] = [
+        query.header.id,
+        flags,
+        1,
+        if truncated { 0 } else { answers ?? 0 },
+        if truncated { 0 } else { authority ?? 0 },
+        additional,
+    ]
+    for i in 0..counts.len() { w.out.put_u16_be(i * 2, counts[i]) }
+    Reply { bytes: w.out.into_vec(), truncated }
+}
+
+priv fn header_flags(header: QueryHeader, code: ResponseCode) -> u16 {
+    let recursion: u16 = if header.recursion_desired { 0x0100 } else { 0 }
+    0x8000 | (header.opcode.to_u16() << 11) | recursion | (code.code() & 15)
+}
+
+/// A bare header that turns down a packet whose question could not be read.
+pub fn write_refusal(header: QueryHeader, code: ResponseCode) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(header.id)
+    out.push_u16_be(header_flags(header, code))
+    for _ in 0..4 { out.push_u16_be(0) }
+    out
+}

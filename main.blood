@@ -1,13 +1,69 @@
+/// The command line: reads options, wires the services together and starts the server.
 namespace bloodns
 
-pub fn greet() -> str {
-    "hello from bloodns\n"
+@derive(cli.Command)
+@cli.Command(name: "bloodns", about: "An authoritative DNS server.")
+pub struct Options {
+    @cli.Command(default: "zones", value_name: "DIR", help: "directory of ORIGIN.zone files")
+    zones: str,
+    @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
+    listen: str,
+    @cli.Command(default: "127.0.0.1:8053", value_name: "ADDR", help: "address for the admin interface, which has no login")
+    admin: str,
+    @cli.Command(help: "check the zone files, report problems and exit")
+    check: bool,
+    @cli.Command(help: "also log client-level detail")
+    verbose: bool,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// The parts of the operating system this program touches, and no others.
+priv bundle HostServices = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio,
 }
 
-test "greets" {
-    assert greet() == "hello from bloodns\n"
+/// Why the server could not start.
+priv struct Stop {
+    message: str,
+}
+
+priv fn read_address(option: str, text: str) -> std.sys.SocketAddr fails { Stop } {
+    std.sys.SocketAddr.parse(text) ?? fail Stop { message: "--$option needs an address such as 127.0.0.1:53, not `$text`" }
+}
+
+/// Loads every zone file and reports the broken ones: whether all of them are good.
+priv fn check_zones(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let catalog = Catalog.load(dir, Catalog.empty())?
+    for f in catalog.files {
+        if f.error() is .Some(error) { std.sys.Stdio.eprintln("${error.at}: ${error.message}") }
+        if f.zone() is .Some(zone) { std.sys.Stdio.write_out("${f.file}: ${zone.origin} serial ${zone.soa.serial}, ${zone.record_count} records\n")? }
+    }
+    catalog.summary().broken == 0
+}
+
+priv fn start(options: Options) -> u8 needs { HostServices, std.tasks.Tasks } fails { Stop, std.sys.IoError, metrics.Error } {
+    if options.check { return if check_zones(options.zones)? { 0 } else { 1 } }
+    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)? }
+    let info = ServerInfo {
+        addresses,
+        zone_dir: options.zones.clone(),
+        started_at_ms: std.time.wall_ns() / 1_000_000,
+    }
+    let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
+    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, Zones.Directory(options.zones), Admin.Live(info), Admin.Http.App, Admin.HostCheck } {
+        run(addresses)?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { HostServices } {
+    provide { std.tasks.PoolTasks } {
+        let options = cli.parse<Options>(std.os.args()) catch { usage => return cli.report(usage) }
+        let problem: str = try { return start(options)? } catch {
+            Stop { message } => message,
+            std.sys.IoError { path, kind } => "$path: $kind",
+            e => "$e",
+        }
+        std.sys.Stdio.eprintln("bloodns: $problem")
+        2
+    }
 }

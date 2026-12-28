@@ -1,0 +1,261 @@
+/// The admin page. It is self-contained, and fills every table with text nodes because names, record
+/// data and queries come from other people.
+namespace bloodns
+
+priv const PAGE: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodns</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f7f8f8, #14181a);
+  --panel: light-dark(#ffffff, #1c2224);
+  --ink: light-dark(#1b2326, #e3e9ea);
+  --quiet: light-dark(#5a676c, #94a3a8);
+  --rule: light-dark(#d9dfe1, #30393c);
+  --accent: light-dark(#a3202c, #f0808a);
+  --good: light-dark(#1d6b45, #74c69d);
+  --warn: light-dark(#8a5a00, #e9b949);
+  --bad: light-dark(#a3202c, #f0808a);
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+main, header { max-width: 72rem; margin: 0 auto; padding: 0 1.25rem; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding-top: 1.5rem; padding-bottom: 1rem; }
+h1 { font-size: 1.35rem; margin: 0; }
+h2 { font-size: 1.05rem; margin: 0 0 .6rem; }
+section { margin: 0 0 2rem; }
+.grow { flex: 1; }
+.quiet { color: var(--quiet); }
+button, input, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--rule); border-radius: 5px; padding: .35rem .7rem; }
+button { cursor: pointer; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--paper); font-weight: 600; }
+button:disabled { opacity: .6; cursor: default; }
+button.link { background: none; border: 0; padding: 0; color: var(--accent); font-family: var(--mono); text-decoration: underline; text-underline-offset: 3px; text-align: left; white-space: nowrap; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#notice { padding: .6rem .8rem; border: 1px solid var(--rule); border-radius: 5px; background: var(--panel); margin-bottom: 1.5rem; }
+#notice[hidden] { display: none; }
+dl.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); margin: 0; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
+dl.facts div { padding: .7rem .9rem; box-shadow: 1px 1px 0 var(--rule); }
+dt { color: var(--quiet); font-size: .85rem; }
+dd { margin: 0; font-size: 1.3rem; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+dl.setup dd { font: .9rem/1.6 var(--mono); }
+.scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; }
+.tall { max-height: 26rem; overflow-y: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .4rem .8rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { color: var(--quiet); font-weight: 500; font-size: .85rem; position: sticky; top: 0; background: var(--panel); white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td { font-family: var(--mono); font-size: .85rem; }
+td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+form { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .8rem; }
+form input { flex: 1 1 16rem; font-family: var(--mono); }
+.row { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>bloodns</h1>
+  <span id="link" class="quiet" role="status">Connecting</span>
+  <span class="grow"></span>
+  <a class="quiet" href="/metrics">Prometheus metrics</a>
+  <button id="reload" class="main">Reload zones</button>
+</header>
+<main>
+  <div id="notice" role="alert" hidden></div>
+  <section aria-label="Totals"><dl class="facts" id="totals"></dl></section>
+  <section>
+    <h2>Zones</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Zone</th><th>File</th><th>State</th><th class="n">Serial</th><th class="n">Records</th><th>Loaded</th></tr></thead>
+      <tbody id="zones"></tbody>
+    </table></div>
+  </section>
+  <section id="records-section" hidden>
+    <div class="row"><h2 id="records-title"></h2><span class="grow"></span><button id="records-close">Close</button></div>
+    <div class="scroll tall"><table>
+      <thead><tr><th>Name</th><th class="n">TTL</th><th>Type</th><th>Data</th></tr></thead>
+      <tbody id="records"></tbody>
+    </table></div>
+  </section>
+  <section>
+    <h2>Look up a name</h2>
+    <form id="lookup">
+      <input name="name" aria-label="Name" placeholder="www.example.com" required autocomplete="off" spellcheck="false">
+      <select name="record_type" aria-label="Record type"></select>
+      <button>Look up</button>
+    </form>
+    <div id="lookup-result" hidden>
+      <p id="lookup-code"></p>
+      <div class="scroll"><table>
+        <thead><tr><th>Section</th><th>Name</th><th class="n">TTL</th><th>Type</th><th>Data</th></tr></thead>
+        <tbody id="lookup-records"></tbody>
+      </table></div>
+    </div>
+  </section>
+  <section>
+    <h2>Replies by code</h2>
+    <dl class="facts" id="codes"></dl>
+  </section>
+  <section>
+    <div class="row"><h2>Recent queries</h2><span class="grow"></span>
+      <label class="quiet"><input type="checkbox" id="pause"> Pause</label>
+      <input id="filter" aria-label="Filter queries" placeholder="Filter" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="scroll tall"><table>
+      <thead><tr><th>Time</th><th>Client</th><th>Via</th><th>Name</th><th>Type</th><th>Reply</th><th class="n">Bytes</th><th class="n">µs</th></tr></thead>
+      <tbody id="queries"></tbody>
+    </table></div>
+  </section>
+  <section><h2>Setup</h2><dl class="facts setup" id="setup"></dl></section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const number = n => n.toLocaleString();
+const time = ms => new Date(ms).toLocaleTimeString();
+const TYPES = ["A", "AAAA", "NS", "CNAME", "SOA", "MX", "TXT", "SRV", "CAA", "PTR", "DS", "ANY"];
+const CODE_CLASS = { NOERROR: "good", NXDOMAIN: "warn", REFUSED: "warn" };
+let queries = [];
+
+function cell(value, className) {
+  const td = document.createElement("td");
+  if (value instanceof Node) td.append(value); else td.textContent = value;
+  if (className) td.className = className;
+  return td;
+}
+function row(...cells) {
+  const tr = document.createElement("tr");
+  tr.append(...cells);
+  return tr;
+}
+function fill(body, rows, columns, empty) {
+  if (!rows.length) {
+    const td = cell(empty, "quiet");
+    td.colSpan = columns;
+    rows = [row(td)];
+  }
+  body.replaceChildren(...rows);
+}
+function facts(list, entries) {
+  list.replaceChildren(...entries.map(([label, value, className]) => {
+    const div = document.createElement("div"), dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = label;
+    dd.textContent = value;
+    if (className) dd.className = className;
+    div.append(dt, dd);
+    return div;
+  }));
+}
+function notify(text, className) {
+  $("notice").textContent = text;
+  $("notice").className = className || "";
+  $("notice").hidden = !text;
+}
+async function get(path, options) {
+  const reply = await fetch(path, options);
+  const text = await reply.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* an error page, reported by status below */ }
+  if (!reply.ok) throw new Error((body && (body.message || body.detail)) || `The server answered ${reply.status}`);
+  return body;
+}
+function duration(ms) {
+  const s = Math.floor(ms / 1000), d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+}
+
+function showStatus(s) {
+  const t = s.totals;
+  facts($("totals"), [
+    ["Queries", number(t.udp + t.tcp)],
+    ["UDP", number(t.udp)],
+    ["TCP", number(t.tcp)],
+    ["Truncated", number(t.truncated)],
+    ["Ignored packets", number(t.ignored)],
+    ["Zones", number(s.summary.zones)],
+    ["Records", number(s.summary.records)],
+    ["Broken files", number(s.summary.broken), s.summary.broken ? "bad" : ""],
+    ["Reloads", t.failed_reloads ? `${t.reloads}, ${t.failed_reloads} failed` : number(t.reloads)],
+    ["Uptime", duration(s.now_ms - s.started_at_ms)],
+  ]);
+  facts($("codes"), t.codes.map(c => [c.code, number(c.count)]));
+  facts($("setup"), [["DNS", s.dns_address], ["Admin", s.admin_address], ["Zone directory", s.zone_dir], ["Started", new Date(s.started_at_ms).toLocaleString()]]);
+  fill($("zones"), s.zones.map(z => {
+    let name = "not loaded";
+    if (z.origin) {
+      name = document.createElement("button");
+      name.className = "link";
+      name.textContent = z.origin;
+      name.onclick = () => showZone(z.origin);
+    }
+    const state = document.createElement("span");
+    state.className = { current: "good", stale: "warn", failed: "bad" }[z.state];
+    state.textContent = z.error ? `${z.state}: ${z.error}` : z.state;
+    return row(cell(name), cell(z.file), cell(state), cell(z.origin ? z.serial : "", "n"), cell(number(z.records), "n"), cell(time(z.loaded_at_ms)));
+  }), 6, "No .zone files in the zone directory");
+}
+async function showZone(origin) {
+  try {
+    const zone = await get("/api/zone?origin=" + encodeURIComponent(origin));
+    $("records-title").textContent = "Records in " + zone.origin;
+    fill($("records"), zone.records.map(r => row(cell(r.name), cell(r.ttl, "n"), cell(r.record_type), cell(r.data))), 4, "No records");
+    $("records-section").hidden = false;
+    $("records-section").scrollIntoView({ block: "nearest" });
+  } catch (e) { notify(e.message, "bad"); }
+}
+function showQueries() {
+  const want = $("filter").value.toLowerCase();
+  const shown = queries.filter(q => !want || [q.name, q.record_type, q.code, q.client, q.transport].join(" ").toLowerCase().includes(want));
+  fill($("queries"), shown.map(q => row(
+    cell(time(q.at_ms)), cell(q.client || "unknown", q.client ? "" : "quiet"), cell(q.transport), cell(q.name || "unreadable", q.name ? "" : "quiet"),
+    cell(q.record_type), cell(q.truncated ? q.code + ", truncated" : q.code, CODE_CLASS[q.code] || "bad"), cell(number(q.bytes), "n"), cell(number(q.micros), "n"),
+  )), 8, want ? "No recent query matches the filter" : "No queries yet");
+}
+
+async function refresh() {
+  try {
+    showStatus(await get("/api/status"));
+    if (!$("pause").checked) { queries = await get("/api/queries"); showQueries(); }
+    $("link").textContent = "Live";
+    $("link").className = "good";
+  } catch {
+    $("link").textContent = "Not responding";
+    $("link").className = "bad";
+  }
+}
+$("reload").onclick = async () => {
+  $("reload").disabled = true;
+  try {
+    const s = await get("/api/reload", { method: "POST", headers: { "X-Requested-By": "admin-page" } });
+    notify(s.broken ? `Reloaded ${s.zones} zones. Files that did not load: ${s.broken}, listed below.` : `Reloaded ${s.zones} zones with ${s.records} records.`, s.broken ? "warn" : "good");
+  } catch (e) { notify("Reload failed: " + e.message + ". The zones loaded before are still served.", "bad"); }
+  $("reload").disabled = false;
+  refresh();
+};
+$("records-close").onclick = () => { $("records-section").hidden = true; };
+$("filter").oninput = showQueries;
+$("lookup").elements.record_type.append(...TYPES.map(t => new Option(t)));
+$("lookup").onsubmit = async event => {
+  event.preventDefault();
+  try {
+    const r = await get("/api/lookup?" + new URLSearchParams(new FormData(event.target)));
+    $("lookup-code").textContent = r.code + (r.authoritative ? ", authoritative" : "");
+    $("lookup-code").className = CODE_CLASS[r.code] || "bad";
+    fill($("lookup-records"), ["answers", "authority", "additional"].flatMap(section => r[section].map(x =>
+      row(cell(section), cell(x.name), cell(x.ttl, "n"), cell(x.record_type), cell(x.data)))), 5, "The reply holds no records");
+    $("lookup-result").hidden = false;
+    notify("");
+  } catch (e) { notify(e.message, "bad"); }
+};
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"##

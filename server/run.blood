@@ -1,0 +1,139 @@
+/// Runs the server: opens its sockets, starts its workers and obeys signals.
+namespace bloodns
+
+/// TCP clients served at once: the most `for_n_bounded` runs. Each gives way within seconds.
+priv const TCP_WORKERS: u64 = 64
+/// More readers than this only queue behind each other on the one UDP socket.
+priv const MAX_UDP_WORKERS: u64 = 4
+
+@derive(Copy)
+pub struct Addresses {
+    pub dns: std.sys.SocketAddr,
+    pub admin: std.sys.SocketAddr,
+}
+
+/// Reloads the zones, and reports the result to the log and the metrics.
+pub fn reload_zones(reason: str) -> CatalogSummary needs { Zones, Telemetry, std.Log } fails { std.sys.IoError } {
+    let before = served_origins()
+    let summary = Zones.reload() catch {
+        e => {
+            Telemetry.reloaded(.None)
+            let error = "$e"
+            std.Log.error("reload failed; serving the zones already loaded", [.Str("reason", reason), .Str("error", error)])
+            fail e
+        },
+    }
+    Telemetry.reloaded(.Some(summary))
+    std.Log.info("reloaded zones", [.Str("reason", reason), .Uint("zones", summary.zones), .Uint("records", summary.records), .Uint("broken", summary.broken)])
+    log_broken_files()
+    let after = served_origins()
+    for origin in before {
+        if !after.contains(origin) { std.Log.warn("zone no longer served", [.Str("zone", origin)]) }
+    }
+    summary
+}
+
+priv fn served_origins() -> Vec<str> needs { Zones } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c => [zone.origin.text() for f in c.files if f.zone() is .Some(zone)] }
+}
+
+/// Logs each zone file whose last load failed.
+pub fn log_broken_files() needs { Zones, std.Log } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    for error in catalog.with({ c => broken_files(c) }) {
+        std.Log.error("zone file not loaded", [.Str("at", error.at), .Str("error", error.message)])
+    }
+}
+
+priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
+    let out: Vec<ZoneError> = []
+    for f in catalog.files { if f.error() is .Some(error) { out.push(error.to_owned()) } }
+    out
+}
+
+/// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
+pub fn run(addresses: Addresses)
+    needs {
+        Zones, Telemetry, http.App, std.Log, std.tasks.Tasks,
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    }
+    fails { std.sys.IoError }
+{
+    // Threads inherit the signal mask, so the watcher must be open before the first worker starts.
+    let signals = std.sys.Signals.open([.Hup, .Usr1, .Int, .Term])?
+    defer signals.close() ?? ()
+    let udp = std.sys.bind_udp(addresses.dns)?
+    defer std.sys.Net.close_quiet(move udp)
+    let tcp = std.sys.Net.listen(addresses.dns, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move tcp)
+    let admin = std.sys.Net.listen(addresses.admin, std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move admin)
+
+    let catalog = Zones.current()
+    let summary = catalog.with { c => c.summary() }
+    Shared.release(move catalog)
+    Telemetry.serving(summary)
+    std.Log.info("serving", [
+        .Str("dns", addresses.dns.text()),
+        .Str("admin", addresses.admin.text()),
+        .Uint("zones", summary.zones),
+        .Uint("records", summary.records),
+    ])
+    log_broken_files()
+
+    scope {
+        let stop = std.tasks.scope_token()
+        let udp_workers = std.num.clamp(std.tasks.Tasks.width(), 1, MAX_UDP_WORKERS)
+        let udp_task = fork { std.tasks.for_n_bounded(udp_workers, udp_workers) { _ => serve_udp(udp, stop) } }
+        let tcp_task = fork { std.tasks.for_n_bounded(TCP_WORKERS, TCP_WORKERS) { _ => serve_tcp(tcp, stop) } }
+        let admin_task = fork { serve_admin(admin) }
+        obey_signals(signals) catch {
+            e => {
+                let error = "$e"
+                std.Log.error("cannot wait for signals", [.Str("error", error)])
+            },
+        }
+        stop.cancel()
+        udp_task.join_ok()
+        tcp_task.join_ok()
+        admin_task.join_ok()
+    }
+    std.Log.info("stopped")
+}
+
+/// Runs the admin interface. DNS keeps working if it fails.
+priv fn serve_admin(listener: std.os.Fd) needs { http.App, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try { http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })? } catch {
+        std.sys.IoError { kind, .. } => {
+            let error = "$kind"
+            std.Log.error("admin interface stopped", [.Str("error", error)])
+        },
+        _ => std.Log.error("admin interface has conflicting routes"),
+    }
+}
+
+/// Acts on signals until one asks the server to stop.
+priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, std.Log, std.sys.Signals } fails { std.sys.IoError } {
+    loop {
+        match std.sys.Signals.wait(signals, .None)? {
+            .Some(.Hup) => {
+                let _ = reload_zones("SIGHUP") catch {
+                    // Already logged, and the old zones are still served.
+                    std.sys.IoError { .. } => continue,
+                }
+            },
+            .Some(.Usr1) => {
+                let t = Telemetry.totals()
+                std.Log.info("totals", [
+                    .Uint("udp", t.udp), .Uint("tcp", t.tcp), .Uint("ignored", t.ignored),
+                    .Uint("truncated", t.truncated), .Uint("reloads", t.reloads),
+                ])
+            },
+            .Some(_) => return,
+            .None => {},
+        }
+    }
+}

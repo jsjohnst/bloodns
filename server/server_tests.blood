@@ -1,0 +1,173 @@
+namespace bloodns
+
+priv const GOOD_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\n"
+
+/// Runs `body` over an in-memory zone directory `zones` that holds `example.com.zone`.
+priv bundle TestHost = { std.sys.MemFs, std.sys.Clock.Test, std.Log.Null }
+
+priv fn write_zone(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("zones")?
+    std.sys.write_text("zones/$file", text)?
+}
+
+priv fn address_of(name: str) -> str needs { Zones } fails { NameError } {
+    let owner = Name.parse(name, Name.root())?
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let answer = catalog.with { c => answer_question(c, owner, .A, CLASS_IN) }
+    if answer.sections.answers.is_empty() { answer.code.text() } else { answer.sections.answers[0].data.text() }
+}
+
+test "a reload serves new data" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live } {
+            assert address_of("www.example.com.")? == "192.0.2.80"
+            assert address_of("www.example.net.")? == "REFUSED"
+            write_zone("example.com.zone", "${GOOD_ZONE}new A 192.0.2.81\n")?
+            write_zone("example.net.zone", GOOD_ZONE)?
+            assert reload_zones("test")? == CatalogSummary { zones: 2, records: 9, broken: 0 }
+            assert address_of("new.example.com.")? == "192.0.2.81"
+            assert address_of("www.example.net.")? == "192.0.2.80"
+            assert Telemetry.totals().reloads == 1
+        }
+    }
+}
+
+test "a broken zone file keeps its last good version until it is fixed or removed" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live } {
+            write_zone("example.com.zone", "${GOOD_ZONE}bad A nope\n")?
+            for _ in 0..2 {
+                assert reload_zones("test")? == CatalogSummary { zones: 1, records: 4, broken: 1 }
+                assert address_of("www.example.com.")? == "192.0.2.80"
+            }
+            std.sys.Fs.remove("zones/example.com.zone")?
+            assert reload_zones("test")? == CatalogSummary { zones: 0, records: 0, broken: 0 }
+            assert address_of("www.example.com.")? == "REFUSED"
+        }
+    }
+}
+
+test "the most specific zone answers, and one origin loads once" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        write_zone("sub.example.com.zone", "${GOOD_ZONE}host A 192.0.2.7\n")?
+        write_zone("zz.zone", "$$ORIGIN example.com.\n$GOOD_ZONE")?
+        provide { Zones.Directory("zones") } {
+            assert address_of("host.sub.example.com.")? == "192.0.2.7"
+            let catalog = Zones.current()
+            defer Shared.release(move catalog)
+            assert catalog.with({ c => c.summary() }) == CatalogSummary { zones: 2, records: 9, broken: 1 }
+        }
+    }
+}
+
+test "random and damaged packets never trap or get an oversized reply" (seed: u64) {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let catalog = Catalog.load("zones", Catalog.empty())?
+        let rng = std.rand.seeded(seed)
+        let good = test_query("www.example.com.", .A, .Some(Edns { udp_bytes: 1232, version: 0 }))?
+        for _ in 0..2000 {
+            let packet = good.clone()
+            for _ in 0..rng.below(6) + 1 {
+                let at = rng.below(packet.len())
+                packet[at] = rng.below(256).to_u8()
+            }
+            packet.truncate(rng.below(packet.len() + 1))
+            match respond(catalog, packet, .Udp) {
+                .Ignored => {},
+                .Replied { bytes, .. } => { assert bytes.len() >= HEADER_BYTES && bytes.len() <= MAX_UDP_BYTES },
+            }
+        }
+    }
+}
+
+/// Asks for `www.example.com` once over UDP and returns the reply.
+priv fn ask_udp(port: u16, packet: [u8]) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let _ = std.sys.Net.send_to(socket, std.sys.SocketAddr.localhost(port), packet)?
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_from(socket, mut reply, 512)?
+    reply.into_vec()
+}
+
+/// Asks twice on one connection, the second time in two pieces, and returns both replies.
+priv fn ask_tcp(client: std.os.Fd, packet: [u8]) -> Vec<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError, Hangup } {
+    let framed: std.bytes.Bytes = std.bytes.Bytes.new()
+    framed.push_u16_be(packet.len().to_u16())
+    framed.push_bytes(packet)
+    let replies: Vec<Vec<u8>> = []
+    for split in [framed.len(), 7] {
+        std.sys.Net.send(client, framed.view_of()[..split])?
+        std.sys.Net.send(client, framed.view_of()[split..])?
+        let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+        read_exactly(client, mut reply, 2)?
+        let length = reply.view_of()[1].to_u64()
+        reply.clear()
+        read_exactly(client, mut reply, length)?
+        replies.push(reply.into_vec())
+    }
+    replies
+}
+
+test "UDP and TCP answer over real sockets, and stop when told" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live } {
+            let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move udp)
+            let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move tcp)
+            let udp_port = std.sys.Net.local_port(udp)?
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(tcp)?), .None)?
+            defer std.sys.Net.close_quiet(move client)
+            let packet = test_query("www.example.com.", .A)?
+            let (over_udp, over_tcp) = scope {
+                let stop = std.tasks.scope_token()
+                let udp_task = fork { serve_udp(udp, stop) }
+                let tcp_task = fork { serve_tcp(tcp, stop) }
+                let over_udp = ask_udp(udp_port, packet) ?? []
+                let over_tcp = ask_tcp(client, packet) ?? []
+                // The client is still connected, so stopping has to interrupt its worker.
+                stop.cancel()
+                udp_task.join_ok()
+                tcp_task.join_ok()
+                (over_udp, over_tcp)
+            }
+            assert over_udp.len() > 4 && over_udp.view_of()[over_udp.len() - 4..].eq([192, 0, 2, 80])
+            assert over_tcp == [over_udp.clone(), over_udp.clone()]
+            let totals = Telemetry.totals()
+            assert totals.udp == 1 && totals.tcp == 2
+            assert Telemetry.recent().len() == 3
+        }
+    }
+}
+
+test "DS at a cut comes from the parent zone when both are served" {
+    provide { TestHost } {
+        write_zone("example.com.zone", "${GOOD_ZONE}sub NS ns.sub\nsub DS \\# 4 01020304\n")?
+        write_zone("sub.example.com.zone", GOOD_ZONE)?
+        let catalog = Catalog.load("zones", Catalog.empty())?
+        let cut = Name.parse("sub.example.com.", Name.root())?
+        assert answer_question(catalog, cut, .Ds, CLASS_IN).sections.answers.len() == 1
+        assert answer_question(catalog, cut, .Soa, CLASS_IN).sections.answers[0].owner == cut
+        let top = Name.parse("example.com.", Name.root())?
+        assert answer_question(catalog, top, .Ds, CLASS_IN).code == .NoError
+    }
+}
+
+test "an answer too large even for TCP is a failure, not a truncation" {
+    provide { TestHost } {
+        let text = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\n"
+        for i in 0..400 { text = "${text}big TXT \"$i${"x".repeat(200)}\"\n" }
+        write_zone("example.com.zone", text)?
+        let catalog = Catalog.load("zones", Catalog.empty())?
+        let packet = test_query("big.example.com.", .Txt)?
+        assert respond(catalog, packet, .Tcp) is .Replied { code: .ServerFailure, truncated: false, .. }
+        assert respond(catalog, packet, .Udp) is .Replied { code: .NoError, truncated: true, .. }
+    }
+}

@@ -1,0 +1,187 @@
+/// Counters for Prometheus and the admin interface, and a short log of recent queries.
+namespace bloodns
+
+/// How many queries [[Telemetry.recent]] remembers.
+priv const RECENT_QUERIES: u64 = 200
+/// Upper bounds in seconds. Answers come from memory, so most take microseconds.
+priv const LATENCY_BUCKETS: [f64; 8] = [0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1]
+
+/// One answered query.
+@derive(std.Json, Eq, Show)
+pub struct QueryEvent {
+    pub at_ms: i64,
+    /// `None` over TCP: `std.sys.Net` does not say who connected.
+    pub client: Option<str>,
+    pub transport: str,
+    /// Empty when the packet held no readable question.
+    pub name: str,
+    pub record_type: str,
+    pub code: str,
+    pub truncated: bool,
+    pub bytes: u64,
+    pub micros: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CodeCount {
+    pub code: str,
+    pub count: u64,
+}
+
+/// Totals since the server started.
+@derive(std.Json, Eq, Show)
+pub struct Totals {
+    pub udp: u64,
+    pub tcp: u64,
+    pub ignored: u64,
+    pub truncated: u64,
+    pub reloads: u64,
+    pub failed_reloads: u64,
+    pub codes: Vec<CodeCount>,
+}
+
+pub shareable service Telemetry {
+    fn replied(event: QueryEvent)
+    fn ignored()
+    /// A reload finished, or with `None` could not read the zone directory at all.
+    fn reloaded(summary: Option<CatalogSummary>)
+    /// The zones in force changed without a reload: the first load.
+    fn serving(summary: CatalogSummary)
+    fn totals() -> Totals
+    /// The latest queries, newest first.
+    fn recent() -> Vec<QueryEvent>
+    /// Everything in the Prometheus text format.
+    fn prometheus() -> str
+}
+
+/// A ring of the latest queries: `next` is where the following one goes once `events` is full.
+priv struct Recent {
+    events: Vec<QueryEvent>,
+    next: u64,
+}
+
+priv fn Recent.push(mut r: Recent, event: QueryEvent) {
+    if r.events.len() < RECENT_QUERIES {
+        r.events.push(event.clone())
+    } else {
+        r.events[r.next] = event.clone()
+    }
+    r.next = (r.next + 1) % RECENT_QUERIES
+}
+
+priv fn Recent.newest_first(r: Recent) -> Vec<QueryEvent> {
+    let n = r.events.len()
+    [r.events[(r.next + n - 1 - i) % n].clone() for i in 0..n]
+}
+
+/// The type as a metric label. Clients choose type numbers, so unnamed ones share a label: 65,536
+/// separate series would be theirs to create.
+priv fn type_label(record_type: str) -> str { if record_type.starts_with("TYPE") { "OTHER" } else { record_type.clone() } }
+
+/// Every metric, and the registry that exports them. `transports` stays out of the registry: it
+/// repeats what `queries` says, summed for [[Telemetry.totals]].
+priv struct Meters {
+    registry: metrics.Registry,
+    queries: metrics.CounterVec,
+    transports: metrics.CounterVec,
+    responses: metrics.CounterVec,
+    ignored: metrics.Counter,
+    truncated: metrics.Counter,
+    latency: metrics.Histogram,
+    reloads: metrics.CounterVec,
+    zones: metrics.Gauge,
+    records: metrics.Gauge,
+    broken: metrics.Gauge,
+}
+
+priv fn Meters.open() -> Meters fails { metrics.Error } {
+    let registry = metrics.Registry.with_prefix("bloodns")?
+    errdefer metrics.Registry.close(move registry)
+    let queries = registry.counter_vec("queries_total", "Queries answered, by transport and type.", ["transport", "type"])?
+    errdefer metrics.CounterVec.close(move queries)
+    let transports = metrics.CounterVec.new(["transport"])?
+    errdefer metrics.CounterVec.close(move transports)
+    let responses = registry.counter_vec("responses_total", "Replies sent, by response code.", ["code"])?
+    errdefer metrics.CounterVec.close(move responses)
+    let ignored = registry.counter("ignored_packets_total", "Packets that were not queries and got no reply.")?
+    errdefer metrics.Counter.close(move ignored)
+    let truncated = registry.counter("truncated_responses_total", "UDP replies cut short so the client retries over TCP.")?
+    errdefer metrics.Counter.close(move truncated)
+    let latency = registry.histogram("response_seconds", "Time to build a reply.", LATENCY_BUCKETS)?
+    errdefer metrics.Histogram.close(move latency)
+    let reloads = registry.counter_vec("reloads_total", "Zone reloads, by result.", ["result"])?
+    errdefer metrics.CounterVec.close(move reloads)
+    let zones = registry.gauge("zones", "Zones being served.")?
+    errdefer metrics.Gauge.close(move zones)
+    let records = registry.gauge("records", "Records being served.")?
+    errdefer metrics.Gauge.close(move records)
+    let broken = registry.gauge("broken_zone_files", "Zone files that failed their last load.")?
+    Meters { registry, queries, transports, responses, ignored, truncated, latency, reloads, zones, records, broken }
+}
+
+priv fn Meters.close(move m: Meters) {
+    let Meters { registry, queries, transports, responses, ignored, truncated, latency, reloads, zones, records, broken } = move m
+    queries.close()
+    transports.close()
+    responses.close()
+    ignored.close()
+    truncated.close()
+    latency.close()
+    reloads.close()
+    zones.close()
+    records.close()
+    broken.close()
+    registry.close()
+}
+
+priv fn Meters.show_serving(m: Meters, summary: CatalogSummary) {
+    m.zones.set(summary.zones.to_i64())
+    m.records.set(summary.records.to_i64())
+    m.broken.set(summary.broken.to_i64())
+}
+
+/// Adds one to a series. This fails only when the number of labels is wrong, which tests rule out.
+priv fn count(family: metrics.CounterVec, labels: [str]) { family.inc(labels) ?? () }
+
+priv fn read_count(family: metrics.CounterVec, label: str) -> u64 { (family.get([label.clone()]) ?? .None) ?? 0 }
+
+pub layer Telemetry.Live: Telemetry fails { metrics.Error } {
+    let meters: Meters = Meters.open()?
+    defer Meters.close(move meters)
+    let log: Mutex<Recent> = Mutex.new(Recent { events: [], next: 0 })
+
+    fn replied(event: QueryEvent) {
+        let record_type = if event.record_type.is_empty() { "NONE" } else { type_label(event.record_type) }
+        count(meters.queries, [event.transport.clone(), record_type])
+        count(meters.transports, [event.transport.clone()])
+        count(meters.responses, [event.code.clone()])
+        if event.truncated { meters.truncated.inc() }
+        meters.latency.observe(event.micros.to_f64() / 1_000_000.0)
+        log.with { mut recent => recent.push(event) }
+    }
+
+    fn ignored() { meters.ignored.inc() }
+
+    fn reloaded(summary: Option<CatalogSummary>) {
+        count(meters.reloads, [if summary is .Some(_) { "ok" } else { "failed" }])
+        if summary is .Some(s) { meters.show_serving(s) }
+    }
+
+    fn serving(summary: CatalogSummary) { meters.show_serving(summary) }
+
+    fn totals() -> Totals {
+        Totals {
+            udp: read_count(meters.transports, Transport.Udp.text()),
+            tcp: read_count(meters.transports, Transport.Tcp.text()),
+            ignored: meters.ignored.get(),
+            truncated: meters.truncated.get(),
+            reloads: read_count(meters.reloads, "ok"),
+            failed_reloads: read_count(meters.reloads, "failed"),
+            codes: [CodeCount { code: code.text(), count: read_count(meters.responses, code.text()) } for code in RESPONSE_CODES],
+        }
+    }
+
+    fn recent() -> Vec<QueryEvent> { log.with { held => held.newest_first() } }
+
+    fn prometheus() -> str { meters.registry.export_prometheus() }
+}

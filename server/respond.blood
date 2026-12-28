@@ -1,0 +1,79 @@
+/// Turns one query packet into one reply packet, the same way for every transport.
+namespace bloodns
+
+/// What became of a packet.
+pub enum Outcome {
+    /// Nothing was sent back.
+    Ignored,
+    Replied {
+        bytes: Vec<u8>,
+        code: ResponseCode,
+        truncated: bool,
+        /// The question, unless the packet was too broken to hold one.
+        asked: Option<(Name, RecordType)>,
+    },
+}
+
+pub fn respond(catalog: Catalog, packet: [u8], transport: Transport) -> Outcome {
+    let query = read_query(packet) catch {
+        Rejected.Ignore => return .Ignored,
+        Rejected.Refuse { header, code } =>
+            return .Replied { bytes: write_refusal(header, code), code, truncated: false, asked: .None },
+    }
+    let answer = answer_query(catalog, query)
+    let code = answer.code
+    let Reply { bytes, truncated } = write_reply(query, answer, transport)
+    if truncated && transport is .Tcp {
+        // Truncation tells a client to try TCP, which would get it no further here.
+        let failure = write_reply(query, Answer { code: .ServerFailure }, transport)
+        return .Replied { bytes: failure.bytes, code: .ServerFailure, truncated: false, asked: .Some((query.question.name.clone(), query.question.record_type)) }
+    }
+    .Replied { bytes, code, truncated, asked: .Some((query.question.name.clone(), query.question.record_type)) }
+}
+
+priv fn answer_query(catalog: Catalog, query: Query) -> Answer {
+    if query.edns is .Some(edns) && edns.version != 0 { return Answer { code: .BadVersion } }
+    answer_question(catalog, query.question.name, query.question.record_type, query.question.class)
+}
+
+pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, class: u16) -> Answer {
+    // Zone transfers are not offered, and neither are classes other than IN.
+    if class != CLASS_IN || record_type is .Axfr | .Ixfr { return Answer { code: .Refused } }
+    match catalog.zone_answering(name, record_type) {
+        .Some(zone) => zone.answer(name, record_type),
+        .None => Answer { code: .Refused },
+    }
+}
+
+/// Answers `packet` from the current zones and records it for the admin interface.
+pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Option<Vec<u8>>
+    needs { Zones, Telemetry, std.sys.Clock }
+{
+    let started = std.sys.Clock.now()
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    match move catalog.with({ c => respond(c, packet, transport) }) {
+        .Ignored => {
+            Telemetry.ignored()
+            .None
+        },
+        .Replied { bytes, code, truncated, asked } => {
+            let (name, record_type) = match asked {
+                .Some((name, record_type)) => (name.text(), record_type.text()),
+                .None => ("", ""),
+            }
+            Telemetry.replied(QueryEvent {
+                at_ms: std.time.wall_ns() / 1_000_000,
+                client: if client is .Some(address) { .Some(address.text()) } else { .None },
+                transport: transport.text(),
+                name,
+                record_type,
+                code: code.text(),
+                truncated,
+                bytes: bytes.len(),
+                micros: (std.sys.Clock.now() - started) / 1000,
+            })
+            .Some(bytes)
+        },
+    }
+}

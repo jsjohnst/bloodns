@@ -1,0 +1,23 @@
+; A sample zone. Its names and addresses are reserved for documentation (RFC 2606, RFC 5737, RFC 3849).
+$TTL 1h
+@       IN SOA  ns1 hostmaster (
+                2026122701 ; serial: raise it with every change
+                2h         ; refresh
+                30m        ; retry
+                2w         ; expire
+                5m )       ; how long "no such name" may be remembered
+        IN NS   ns1
+        IN NS   ns2
+        IN MX   10 mail
+        IN TXT  "v=spf1 mx -all"
+        IN CAA  0 issue "ca.example.net"
+        IN A    192.0.2.80
+ns1     IN A    192.0.2.1
+        IN AAAA 2001:db8::1
+ns2     IN A    192.0.2.2
+mail    IN A    192.0.2.25
+www     IN CNAME @
+*.apps  300 IN A 192.0.2.90
+_imaps._tcp IN SRV 0 1 993 mail
+lab     IN NS   ns.lab          ; a delegated zone, with glue
+ns.lab  IN A    192.0.2.53

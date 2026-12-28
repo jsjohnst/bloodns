@@ -1,0 +1,208 @@
+/// The admin interface: a page, the JSON it reads, and Prometheus metrics.
+///
+/// There is no login, so bind it to an address only operators can reach.
+namespace bloodns
+
+/// Lets the page's own script and style run and nothing else, wherever they came from.
+priv const PAGE_POLICY: str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+@derive(std.Json, Eq, Show)
+pub struct ZoneStatus {
+    /// Empty when the file has never loaded.
+    pub origin: str,
+    pub file: str,
+    /// `current`, `stale` (broken file, earlier version served) or `failed`.
+    pub state: str,
+    pub serial: u32,
+    pub records: u64,
+    pub loaded_at_ms: i64,
+    pub error: Option<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ServerStatus {
+    pub started_at_ms: i64,
+    pub now_ms: i64,
+    pub dns_address: str,
+    pub admin_address: str,
+    pub zone_dir: str,
+    pub summary: CatalogSummary,
+    pub totals: Totals,
+    pub zones: Vec<ZoneStatus>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RecordView {
+    pub name: str,
+    pub ttl: u32,
+    pub record_type: str,
+    pub data: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ZoneView {
+    pub origin: str,
+    pub records: Vec<RecordView>,
+}
+
+/// What a client asking this question would be told.
+@derive(std.Json, Eq, Show)
+pub struct LookupView {
+    pub code: str,
+    pub authoritative: bool,
+    pub answers: Vec<RecordView>,
+    pub authority: Vec<RecordView>,
+    pub additional: Vec<RecordView>,
+}
+
+@derive(http.Api)
+pub service Admin {
+    @http.get(path: "/")
+    fn page() -> http.Response
+
+    @http.get(path: "/healthz")
+    fn health() -> str
+
+    @http.get(path: "/metrics")
+    fn prometheus() -> http.Response
+
+    @http.get(path: "/api/status")
+    fn status() -> ServerStatus
+
+    /// The origin is a query parameter because `http` refuses path segments that end in a dot.
+    @http.get(path: "/api/zone")
+    fn zone(origin: str) -> ZoneView fails { std.NotFound }
+
+    @http.get(path: "/api/queries")
+    fn queries() -> Vec<QueryEvent>
+
+    @http.get(path: "/api/lookup")
+    fn lookup(name: str, record_type: str) -> LookupView fails { http.Answered }
+
+    /// Another site's page cannot send the header without a CORS preflight, which this server never
+    /// grants. [[Admin.HostCheck]] stops a site that passes itself off as this one.
+    @http.post(path: "/api/reload")
+    @http.headers(_requested_by: "X-Requested-By")
+    fn reload(_requested_by: str) -> CatalogSummary fails { std.sys.IoError }
+}
+
+/// What the server was started with, for the status page.
+pub struct ServerInfo {
+    pub addresses: Addresses,
+    pub zone_dir: str,
+    pub started_at_ms: i64,
+}
+
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, std.Log, std.sys.Clock } {
+    fn page() -> http.Response {
+        http.Response.text(200, PAGE.clone())
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Security-Policy", PAGE_POLICY)
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Cache-Control", "no-store")
+    }
+
+    fn health() -> str { "ok\n" }
+
+    fn prometheus() -> http.Response {
+        http.Response.text(200, Telemetry.prometheus()).with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
+    }
+
+    fn status() -> ServerStatus {
+        let catalog = Zones.current()
+        defer Shared.release(move catalog)
+        ServerStatus {
+            started_at_ms: info.started_at_ms,
+            now_ms: std.time.wall_ns() / 1_000_000,
+            dns_address: info.addresses.dns.text(),
+            admin_address: info.addresses.admin.text(),
+            zone_dir: info.zone_dir.clone(),
+            summary: catalog.with({ c => c.summary() }),
+            totals: Telemetry.totals(),
+            zones: catalog.with({ c => c.files.map { f => zone_status(f) } }),
+        }
+    }
+
+    fn zone(origin: str) -> ZoneView fails { std.NotFound } {
+        let name = Name.parse(origin, Name.root()) ?? fail std.NotFound {}
+        let catalog = Zones.current()
+        defer Shared.release(move catalog)
+        catalog.with({ c => zone_view(c, name) }) ?? fail std.NotFound {}
+    }
+
+    fn queries() -> Vec<QueryEvent> { Telemetry.recent() }
+
+    fn lookup(name: str, record_type: str) -> LookupView fails { http.Answered } {
+        let owner = Name.parse(name, Name.root()) catch {
+            e => fail bad_request("bad name: $e"),
+        }
+        let wanted = RecordType.parse(record_type) ?? fail bad_request("unknown record type")
+        let catalog = Zones.current()
+        defer Shared.release(move catalog)
+        catalog.with { c => lookup_view(answer_question(c, owner, wanted, CLASS_IN)) }
+    }
+
+    fn reload(_requested_by: str) -> CatalogSummary fails { std.sys.IoError } { reload_zones("admin")? }
+}
+
+/// Refuses requests addressed to a host name other than `localhost`. Without this, a hostile site
+/// could point its own name at this server and read it through an operator's browser (DNS rebinding).
+pub layer Admin.HostCheck: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !is_safe_host(req.header("Host") ?? "") {
+            return http.Response.error_json(421, "wrong_host", "use the server's IP address or localhost")
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// Whether `host`, with or without a port, is `localhost` or an IP address.
+priv fn is_safe_host(host: str) -> bool {
+    host == "localhost" || host.starts_with("localhost:")
+        || (try std.sys.SocketAddr.parse(host)) is .Ok(_)
+        || (try std.sys.SocketAddr.parse("$host:80")) is .Ok(_)
+}
+
+priv fn bad_request(message: str) -> http.Answered {
+    http.Answered { answer: http.Response.error_json(400, "bad_request", message) }
+}
+
+priv fn zone_status(f: ZoneFile) -> ZoneStatus {
+    let state = match f.state {
+        .Current { .. } => "current",
+        .Stale { .. } => "stale",
+        .Failed { .. } => "failed",
+    }
+    let error: Option<str> = if f.error() is .Some(e) { .Some("${e.at}: ${e.message}") } else { .None }
+    let (origin, serial, records): (str, u32, u64) = if f.zone() is .Some(zone) {
+        (zone.origin.text(), zone.soa.serial, zone.record_count)
+    } else {
+        ("", 0, 0)
+    }
+    ZoneStatus { origin, file: f.file.clone(), state, serial, records, loaded_at_ms: f.loaded_at_ms, error }
+}
+
+priv fn zone_view(catalog: Catalog, origin: Name) -> Option<ZoneView> {
+    match catalog.zone(origin) {
+        .Some(zone) => .Some(ZoneView { origin: origin.text(), records: record_views(zone.records()) }),
+        .None => .None,
+    }
+}
+
+priv fn lookup_view(answer: Answer) -> LookupView {
+    LookupView {
+        code: answer.code.text(),
+        authoritative: answer.authoritative,
+        answers: record_views(answer.sections.answers),
+        authority: record_views(answer.sections.authority),
+        additional: record_views(answer.sections.additional),
+    }
+}
+
+priv fn record_views(records: Vec<Record>) -> Vec<RecordView> {
+    records.map { r =>
+        RecordView { name: r.owner.text(), ttl: r.ttl, record_type: r.data.record_type().text(), data: r.data.text() }
+    }
+}

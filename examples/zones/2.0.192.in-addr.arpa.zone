@@ -1,0 +1,8 @@
+; Reverse names for 192.0.2.0/24.
+$TTL 1h
+@   IN SOA ns1.example.com. hostmaster.example.com. 2026122701 2h 30m 2w 5m
+    IN NS  ns1.example.com.
+1   IN PTR ns1.example.com.
+2   IN PTR ns2.example.com.
+25  IN PTR mail.example.com.
+80  IN PTR www.example.com.

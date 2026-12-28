@@ -1,0 +1,46 @@
+/// DNS over UDP: one datagram in, one datagram out.
+namespace bloodns
+
+/// How long to wait after a socket error that is likely to repeat, such as running out of buffers.
+priv const RETRY_DELAY_MS: i64 = 100
+
+/// Answers datagrams on `socket` until `stop` is cancelled. Several tasks may share one socket.
+pub fn serve_udp(socket: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { Zones, Telemetry, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+{
+    let packet: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_BYTES)
+    while !stop.is_cancelled() {
+        packet.clear()
+        try {
+            let info = std.sys.Net.recv_from(socket, mut packet, MAX_TCP_BYTES)?
+            answer_datagram(socket, info.addr, packet)
+        } catch {
+            e => report_socket_error("udp", e, stop),
+        }
+    }
+}
+
+/// Answers one datagram. A reply that cannot be sent is that client's loss alone: a forged source
+/// address must not slow the server down, so this neither fails nor pauses.
+priv fn answer_datagram(socket: std.os.Fd, client: std.sys.SocketAddr, packet: [u8])
+    needs { Zones, Telemetry, std.Log, std.sys.Net, std.sys.Clock }
+{
+    let reply = handle_packet(packet, .Some(client), .Udp) ?? return
+    let _ = std.sys.Net.send_to(socket, client, reply) catch {
+        std.sys.IoError { kind, .. } => {
+            let (to, error) = (client.text(), "$kind")
+            std.Log.debug("reply not sent", [.Str("client", to), .Str("error", error)])
+            return
+        },
+    }
+}
+
+/// Logs a socket error and pauses, unless it only says that the server is stopping.
+priv fn report_socket_error(transport: str, error: std.sys.IoError, stop: std.tasks.CancelToken)
+    needs { std.Log, std.tasks.Tasks }
+{
+    if stop.is_cancelled() { return }
+    let detail = "$error"
+    std.Log.warn("socket error", [.Str("transport", transport), .Str("error", detail)])
+    std.tasks.sleep(std.time.millis(RETRY_DELAY_MS)) ?? ()
+}
