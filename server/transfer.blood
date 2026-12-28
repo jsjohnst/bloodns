@@ -1,0 +1,223 @@
+/// Zone transfers: gives whole zones to the secondaries that hold a key for them (RFC 5936), over TCP.
+namespace bloodns
+
+/// Whether `packet` asks for a zone. A request for only the changes (RFC 1995) counts too: it may be
+/// answered with the whole zone.
+pub fn is_transfer(packet: [u8]) -> bool {
+    let query: Option<Query> = try read_query(packet)
+    query is .Some(q) && q.question.record_type is .Axfr | .Ixfr && q.edns_is_known()
+}
+
+priv fn Query.edns_is_known(q: Query) -> bool { if q.edns is .Some(e) { e.version == 0 } else { true } }
+
+/// For the client to take in one message of a zone.
+priv const MESSAGE_SECONDS: i64 = 30
+/// For it to take in a refusal, which anyone can ask for.
+priv const REFUSAL_SECONDS: i64 = 2
+
+/// Sends the zone that `packet` asks for, or says why not.
+pub fn send_zone(client: std.os.Fd, packet: [u8])
+    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.tasks.Timeout }
+{
+    let started = std.sys.Clock.now()
+    let query = read_query(packet) catch { Rejected.Ignore | Rejected.Refuse { .. } => return }
+    let zone = query.question.name.text()
+    let kind = query.question.record_type.text()
+    let now = unix_seconds()
+    let key: Option<UpdateKey> = if query.tsig is .Some(t) { UpdateKeys.find(t.key) } else { .None }
+    let fault: Option<TsigFault> = if query.tsig is .Some(t) { (try t.verify(packet, key, now)).err() } else { .None }
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let (code, records) = catalog.with { c => find_records(c, query, key, fault, packet) }
+    let total: u64 = 0
+    if code is .NoError {
+        let .Some(signer) = key else { return }
+        let .Some(tsig) = query.tsig else { return }
+        UpdateKeys.used(signer.name, std.time.wall_ns() / 1_000_000)
+        total = send_records(client, query, records, signer, tsig)?
+        std.Log.info("zone sent", [.Str("zone", zone), .Str("key", signer.name.text()), .Uint("records", records.len()), .Uint("bytes", total)])
+    } else {
+        let by = if query.tsig is .Some(t) { t.key.text() } else { "nobody" }
+        std.Log.warn("zone transfer refused", [.Str("zone", zone), .Str("key", by), .Str("code", code.text())])
+        let reply: std.bytes.Bytes = std.bytes.Bytes.from_vec(write_reply(query, Answer { code }, .Tcp).bytes.clone())
+        if query.tsig is .Some(t) { let _ = sign_reply(mut reply, t, key, fault, now) }
+        total = reply.len()
+        send_soon(client, reply, REFUSAL_SECONDS)?
+    }
+    Telemetry.replied(QueryEvent {
+        at_ms: std.time.wall_ns() / 1_000_000, client: .None, transport: Transport.Tcp.text(), name: zone, record_type: kind,
+        code: code.text(), truncated: false, bytes: total, micros: (std.sys.Clock.now() - started) / 1000,
+    })
+}
+
+/// The records to send, with the SOA record first and last, or why there are none.
+priv fn find_records(catalog: Catalog, query: Query, key: Option<UpdateKey>, fault: Option<TsigFault>, packet: [u8]) -> (ResponseCode, Vec<Record>) {
+    if fault is .Some(_) { return (.NotAuthoritative, []) }
+    let question = query.question
+    let .Some(k) = key else { return (.Refused, []) }
+    if question.class != CLASS_IN || !k.may_copy(question.name) { return (.Refused, []) }
+    let .Some(zone) = catalog.zone(question.name) else { return (.NotAuthoritative, []) }
+    let soa = zone.record_set(zone.origin, .Soa)
+    // A client that is up to date gets only the SOA record.
+    if question.record_type is .Ixfr && read_known_serial(packet) is .Some(serial) && !is_newer_serial(zone.soa.serial, serial) { return (.NoError, soa) }
+    let records = soa.clone()
+    for r in zone.records() { if r.data.record_type() != .Soa { records.push(r.clone()) } }
+    records.push(soa[0].clone())
+    (.NoError, records)
+}
+
+/// Sends `records` in as many messages as they need, each signed: the bytes sent.
+priv fn send_records(client: std.os.Fd, query: Query, records: Vec<Record>, key: UpdateKey, tsig: Tsig) -> u64
+    needs { UpdateKeys, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.tasks.Timeout }
+{
+    let next: u64 = 0
+    let total: u64 = 0
+    let mac: Vec<u8> = []
+    while next < records.len() {
+        // The key may be revoked meanwhile.
+        let may = if UpdateKeys.find(key.name) is .Some(k) { k.secret == key.secret && k.may_copy(query.question.name) } else { false }
+        if !may { fail std.sys.io(.Denied, "the key was revoked") }
+        let bytes = write_transfer(query, records, mut next) ?? fail std.sys.io(.Invalid, "a record too big for a message")
+        let message: std.bytes.Bytes = std.bytes.Bytes.from_vec(move bytes)
+        mac = if total == 0 { sign_reply(mut message, tsig, .Some(key.clone()), .None, unix_seconds()) } else { sign_following(mut message, tsig, key, mac, unix_seconds()) }
+        total += message.len()
+        send_soon(client, message, MESSAGE_SECONDS)?
+    }
+    total
+}
+
+priv fn send_soon(client: std.os.Fd, message: std.bytes.Bytes, seconds: i64) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Timeout } {
+    with_timeout(std.time.seconds(seconds)) { send_framed(client, message)? }
+}
+
+/// Sends a message after its length.
+pub fn send_framed(client: std.os.Fd, message: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(message.len() + 2)
+    framed.push_u16_be(message.len().to_u16())
+    framed.push_bytes(message)
+    std.sys.Net.send(client, framed)?
+}
+
+/// A server that keeps copies of zones, and wants to know when they change.
+pub struct Secondary {
+    pub address: std.sys.SocketAddr,
+    /// Signs what it is told. A key also limits that to the zones it may copy.
+    pub key: Option<Name>,
+}
+
+priv const NOTIFY_CHECK_MS: i64 = 500
+priv const NOTIFY_REPLY_SECONDS: i64 = 2
+/// Between tries while the secondary does not answer. Doubles up to the longest.
+priv const FIRST_RETRY_SECONDS: i64 = 2
+priv const LONGEST_RETRY_SECONDS: i64 = 300
+
+/// Zones that a secondary does not answer about in a row before it counts as gone for a while.
+priv const MOST_SILENCES: u64 = 3
+
+/// When to tell of a zone again that the secondary did not answer about.
+@derive(Copy)
+priv struct NextTry {
+    due_ms: i64,
+    wait_seconds: i64,
+}
+
+/// Tells `secondary` of every zone at the start and whenever one changes, until `stop` is cancelled.
+pub fn keep_told(secondary: Secondary, stop: std.tasks.CancelToken)
+    needs { Zones, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let to = secondary.address.text()
+    // The serials it was told of.
+    let told: Map<str, u32> = Map.new()
+    let tries: Map<str, NextTry> = Map.new()
+    let is_warned = false
+    let retry = FIRST_RETRY_SECONDS
+    while !stop.is_cancelled() {
+        let pause = NOTIFY_CHECK_MS
+        let silences: u64 = 0
+        let key: Option<UpdateKey> = if secondary.key is .Some(name) { UpdateKeys.find(name) } else { .None }
+        let zones = served_serials()
+        let mine = [z.clone() for z in zones if secondary.key is .None || (if key is .Some(k) { k.may_copy(z.0) } else { false })]
+        if mine.is_empty() && !zones.is_empty() && !is_warned {
+            let name = if secondary.key is .Some(n) { n.text() } else { "" }
+            std.Log.warn("secondary is told nothing: its key is missing or may copy no zone here", [.Str("secondary", to), .Str("key", name)])
+        }
+        is_warned = mine.is_empty() && !zones.is_empty()
+        for (origin, serial) in mine {
+            let zone = origin.text()
+            if told.get_cloned(zone) is .Some(last) && last == serial { continue }
+            let before = tries.get_cloned(zone) ?? NextTry { due_ms: 0, wait_seconds: FIRST_RETRY_SECONDS }
+            if before.due_ms > steady_ms() { continue }
+            let answer = try tell(secondary.address, key, origin)
+            if stop.is_cancelled() { return }
+            let .Ok(code) = answer else {
+                // Once, and not for every try.
+                if before.due_ms == 0 && retry == FIRST_RETRY_SECONDS {
+                    let why = if answer is .Err(fault) { fault.message.clone() } else { "" }
+                    std.Log.warn("secondary not told of a zone; trying again until it answers", [.Str("secondary", to), .Str("zone", zone), .Str("error", why)])
+                }
+                let _ = tries.insert(zone.clone(), NextTry { due_ms: steady_ms() + before.wait_seconds * 1000, wait_seconds: std.num.min(before.wait_seconds * 2, LONGEST_RETRY_SECONDS) })
+                silences += 1
+                if silences < MOST_SILENCES { continue }
+                pause = retry * 1000
+                retry = std.num.min(retry * 2, LONGEST_RETRY_SECONDS)
+                break
+            }
+            silences = 0
+            retry = FIRST_RETRY_SECONDS
+            let _ = tries.remove(zone) ?? before
+            let _ = told.insert(zone.clone(), serial)
+            if code == 0 {
+                std.Log.info("secondary told of a zone", [.Str("secondary", to), .Str("zone", zone), .Uint("serial", serial.to_u64())])
+            } else {
+                std.Log.warn("secondary turned down a notice", [.Str("secondary", to), .Str("zone", zone), .Uint("rcode", code.to_u64())])
+            }
+        }
+        std.tasks.sleep(std.time.millis(pause)) ?? ()
+    }
+}
+
+/// Milliseconds on a clock that is never set.
+pub fn steady_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn served_serials() -> Vec<(Name, u32)> needs { Zones } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c => [(z.origin.clone(), z.soa.serial) for f in c.files if f.zone() is .Some(z)] }
+}
+
+/// Sends one notice: the response code of the answer.
+priv fn tell(address: std.sys.SocketAddr, key: Option<UpdateKey>, zone: Name) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Fault }
+{
+    try {
+        let random = std.sys.Random.bytes(2)?
+        let id = (random[0].to_u16() << 8) | random[1].to_u16()
+        let plain = write_notify(id, zone)
+        let packet = if key is .Some(k) { sign_request(plain, k, unix_seconds())? } else { plain.clone() }
+        // Connected, so that only its answers arrive.
+        let socket = std.sys.Net.socket(address.family(), .Datagram)?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.connect_fd(socket, address)?
+        std.sys.Net.send(socket, packet)?
+        with_timeout(std.time.seconds(NOTIFY_REPLY_SECONDS)) { await_answer(socket, id)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail Fault { message: "no answer" },
+        std.sys.IoError { kind, .. } => fail Fault { message: "$kind" },
+        std.os.Errno { .. } => fail Fault { message: "the system gives no random bytes" },
+        NameError.EmptyLabel | NameError.LabelTooLong | NameError.NameTooLong | NameError.BadEscape | NameError.Truncated => fail Fault { message: "bad name" },
+    }
+}
+
+priv fn await_answer(socket: std.os.Fd, id: u16) -> u8 needs { std.sys.Net } fails { std.sys.IoError } {
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        reply.clear()
+        let _ = std.sys.Net.recv_upto(socket, mut reply, MAX_UDP_BYTES)?
+        let r = reply.view_of()
+        let is_answer = r.len() >= HEADER_BYTES && ((r[0].to_u16() << 8) | r[1].to_u16()) == id && r[2] >> 3 == (16 | OPCODE_NOTIFY)
+        if is_answer { return r[3] & 15 }
+    }
+}

@@ -9,12 +9,12 @@ A small authoritative DNS server written in the [Blood](https://blood-lang.org) 
 - Has a web page for zone status, recent queries and test lookups, and for editing and importing records, with JSON and Prometheus endpoints.
 - Runs in an [Apple container](https://github.com/apple/container) or directly on your machine.
 
-It does not resolve other people's names (no recursion), and offers no zone transfers or DNSSEC signing.
+It does not resolve other people's names (no recursion), and does not sign zones with DNSSEC.
 
 > [!WARNING]
 > This is a basic server, and Blood itself is [early pre-alpha](https://github.com/anomalyco/blood#readme) and says not to use it in production. Use this to learn and experiment, and read [Limits](#limits) before exposing it to a network.
 
-**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Backups](#backups) · [Dynamic DNS](#dynamic-dns) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
+**Contents:** [Quick start](#quick-start) · [Run it directly](#run-it-directly) · [Zone files](#zone-files) · [Database](#database) · [Backups](#backups) · [Dynamic DNS](#dynamic-dns) · [Secondaries](#secondaries) · [Signals](#signals) · [Admin interface](#admin-interface) · [Limits](#limits) · [Troubleshooting](#troubleshooting) · [Development](#development) · [Learn Blood](#learn-blood)
 
 ## Quick start
 
@@ -85,9 +85,10 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--backup-dir DIR` | | [back up](#backups) every zone to zone files in this directory |
 | `--backup-every TIME` | `1d` | time between backups, such as `12h` |
 | `--backup-keep N` | `14` | how many backups to keep |
-| `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns) signed with these keys; needs `--db` |
+| `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns), which need `--db`, and [zone transfers](#secondaries) signed with these keys |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
 | `--rate-limit N` | `20` | send each client network at most this many of the same UDP reply a second, `0` for no limit; see [Limits](#limits) |
+| `--notify TARGETS` | | tell these [secondaries](#secondaries) when a zone changes, as `[KEY@]ADDR` with commas between |
 | `--dyndns ADDR` | | take addresses from [routers](#routers) over HTTP here; needs `--db` |
 | `--admin ADDR` | `127.0.0.1:8053` | admin interface address |
 | `--admin-login FILE` | | let only those whom this file lists into the admin interface; see [Login](#login) |
@@ -240,6 +241,37 @@ The replies are those of the protocol:
 
 A password works for its one name, and for the `PTR` records of the [addresses it sets](#reverse-records); the database keeps just a hash of it. The protocol sends it readable by anyone on the way, so use it within your own network, or put a proxy that speaks HTTPS in front and make sure the router sends `myip`. Strangers cannot change anything, but they can keep the port busy, so let a firewall admit only the networks your routers are in.
 
+## Secondaries
+
+A secondary is another name server with a copy of a zone, so that the zone survives the loss of this one. Any server that can fetch zones works: BIND, NSD, Knot or PowerDNS.
+
+1. Make a key that may copy the zone: on the admin page, with **Zones it may copy** filled in, or in the `--update-keys` file, which works without `--db` too:
+
+   ```
+   key "ns2" {
+       algorithm hmac-sha256;
+       secret "the secret from tsig-keygen";
+       transfer "example.com";
+   };
+   ```
+
+   A zone includes the zones below it, and `"."` stands for all.
+2. Start the server with `--notify ns2@192.0.2.53`, to tell the secondary there when a zone changes. The port is 53 unless you add another, several targets go with commas between, and the part before the `@` names the key to sign with. It may be left out, but then the secondary cannot tell a forged notice from a real one.
+3. Tell the secondary about this server. For BIND, with the key file from the admin page:
+
+   ```
+   include "ns2.key";
+   zone "example.com" {
+       type secondary;
+       primaries { 192.0.2.1 port 5300 key ns2; };
+       file "example.com.db";
+   };
+   ```
+
+4. Add the secondary to the zone's `NS` records.
+
+Transfers go over TCP (`AXFR`, RFC 5936) and are always signed. Without a key that may copy the zone, the answer is `REFUSED`, and with a wrong signature `NOTAUTH`. A client that asks for only the changes (`IXFR`) gets the whole zone, or a short answer if it is up to date. A secondary that does not answer a notice is tried again, ever less often, until it does; every zone is also announced when the server starts. The log names the key behind each transfer.
+
 ## Signals
 
 | Signal | Effect |
@@ -337,7 +369,7 @@ They expect the Prometheus job to be named `bloodns`.
 
 Anyone can send UDP queries with a forged address, so that the replies flood someone else. The server therefore counts its UDP replies to each client network (a /24 for IPv4, a /56 for IPv6): 20 a second of any one reply, and 200 replies in all. `--rate-limit` changes the 20, and with it the 200. Names count as one reply if none of them exists in the zone, or if one wildcard, `DNAME` or delegation covers them. Beyond a limit, half of the replies are dropped and half go out empty and marked as truncated, which makes a real client ask again over TCP. A signature does not lift the limit for queries, since a signed query can be captured and sent again; new updates with a good signature are not limited. The log, the admin page and `bloodns_limited_responses_total` show when this happens. Clients behind one address, such as those that reach a container through a published port, share a limit.
 
-TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. There is no limit per client address over TCP, because the socket library does not report one, so a determined client can still crowd out others there. Put a firewall in front of a public server.
+TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. Only a client that may copy a zone gets longer: 10 minutes, as long as it keeps reading. There is no limit per client address over TCP, because the socket library does not report one, so a determined client can still crowd out others there. Put a firewall in front of a public server.
 
 ## Troubleshooting
 

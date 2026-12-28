@@ -1,7 +1,7 @@
 namespace bloodns
 
 priv fn test_info() -> ServerInfo {
-    let addresses = Addresses { dns: std.sys.SocketAddr.localhost(53), admin: std.sys.SocketAddr.localhost(80), dyndns: .None }
+    let addresses = Addresses { dns: std.sys.SocketAddr.localhost(53), admin: std.sys.SocketAddr.localhost(80), dyndns: .None, secondaries: [] }
     ServerInfo { addresses, zone_source: "zones", started_at_ms: 0 }
 }
 

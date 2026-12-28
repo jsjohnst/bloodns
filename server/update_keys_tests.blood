@@ -3,12 +3,12 @@ namespace bloodns
 priv fn names_in(texts: Vec<str>) -> Vec<str> needs { UpdateKeys } { [k.name.clone() for k in UpdateKeys.list() if texts.contains(k.name)] }
 
 priv fn can_create(name: str, allowed: Vec<str>) -> bool needs { UpdateKeys } {
-    let made: Option<UpdateKey> = try UpdateKeys.create(name, .Sha256, allowed)
+    let made: Option<UpdateKey> = try UpdateKeys.create(name, .Sha256, allowed, [])
     made is .Some(_)
 }
 
 priv fn can_limit(name: str, allowed: Vec<str>) -> bool needs { UpdateKeys } {
-    let done: Option<()> = try UpdateKeys.limit(name, allowed)
+    let done: Option<()> = try UpdateKeys.limit(name, allowed, [])
     done is .Some(_)
 }
 
@@ -24,7 +24,7 @@ test "keys can be made, limited and revoked, and outlast a restart" {
         let _ = seed_store("zones", false)?
         let now = unix_seconds() + 1
         provide { UpdateTurn.Live, UpdateKeys.Stored(.None), Zones.Database(true) } {
-            let key = UpdateKeys.create("Laptop", .Sha384, ["home.example.com", "home.example.com."])?
+            let key = UpdateKeys.create("Laptop", .Sha384, ["home.example.com", "home.example.com."], [])?
             assert key.secret.len() == 48 && key.allowed.len() == 1
             // The client's file reads back as the same key.
             let text = std.text.replace(key.file_text(), "};\n", "allow \"x\"; };\n")
@@ -32,7 +32,7 @@ test "keys can be made, limited and revoked, and outlast a restart" {
             let (_, good, _) = answer_update(sign_request(update_packet("home")?, key, now)?, "test")
             assert good == .NoError && UpdateKeys.list()[0].used_at_ms >= 0
 
-            UpdateKeys.limit("laptop", ["other.example.com"])?
+            UpdateKeys.limit("laptop", ["other.example.com"], [])?
             let (_, elsewhere, _) = answer_update(sign_request(update_packet("home")?, key, now + 1)?, "test")
             assert elsewhere == .Refused
             assert !can_create("laptop.", ["x"])
@@ -62,7 +62,7 @@ test "keys from the file can only be changed there, and bad requests are refused
             for name in ["laptop", "", ".", "a b", "a\"b", "a;b", "a..b"] { assert !can_create(name, ["x."]) }
             let none: Vec<str> = []
             for allowed in [none, [""], ["a..b"]] { assert !can_create("new", allowed) }
-            let _ = UpdateKeys.create("phone", .Sha256, ["x."])?
+            let _ = UpdateKeys.create("phone", .Sha256, ["x."], [])?
             // The key in the database counts when the file has one of that name later on.
             std.sys.write_text("keys", std.text.replace(KEY_FILE, "Laptop", "phone"))?
             assert !can_create("laptop", ["x."])
@@ -71,7 +71,7 @@ test "keys from the file can only be changed there, and bad requests are refused
             // Nothing is stored when the file cannot be read, and what it says has no say in other changes.
             std.sys.write_text("keys", "key \"half")?
             assert !can_create("tablet", ["x."])
-            UpdateKeys.limit("phone", ["y."])?
+            UpdateKeys.limit("phone", ["y."], [])?
             assert UpdateKeys.list().any({ k => k.name == "phone" && k.allowed == ["y."] })
             let _ = sql"INSERT INTO update_keys(name, algorithm, secret, allowed, created_at_ms) VALUES('bad', 'hmac-sha256', 'c2hvcnQ=', 'x.', 0)".exec()?
             std.sys.write_text("keys", "")?

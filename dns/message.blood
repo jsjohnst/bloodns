@@ -171,7 +171,7 @@ pub fn read_query(packet: [u8]) -> Query fails { Rejected } {
 }
 
 pub fn read_u16(packet: [u8], mut at: u64) -> u16 fails { NameError } {
-    if packet.len() - at < 2 { fail .Truncated }
+    if at > packet.len() || packet.len() - at < 2 { fail .Truncated }
     let value = (packet[at].to_u16() << 8) | packet[at + 1].to_u16()
     at += 2
     value
@@ -317,6 +317,16 @@ pub fn write_reply(query: Query, answer: Answer, transport: Transport) -> Reply 
     write_within(query, answer, reply_limit(query.edns, transport))
 }
 
+/// Answers EDNS with the like (RFC 6891).
+priv fn Writer.push_opt(mut w: Writer, code: ResponseCode) {
+    w.out.push_byte(0)
+    w.out.push_u16_be(RecordType.Opt.code())
+    w.out.push_u16_be(MAX_UDP_BYTES.to_u16())
+    w.out.push_u16_be((code.code() >> 4) << 8)
+    w.out.push_u16_be(0)
+    w.out.push_u16_be(0)
+}
+
 /// Writes only that the client should ask again over TCP.
 pub fn write_cut_reply(query: Query, answer: Answer) -> Reply { write_within(query, answer, 0) }
 
@@ -349,12 +359,7 @@ priv fn write_within(query: Query, answer: Answer, limit: u64) -> Reply {
         additional = 0
     }
     if query.edns is .Some(_) {
-        w.out.push_byte(0)
-        w.out.push_u16_be(RecordType.Opt.code())
-        w.out.push_u16_be(MAX_UDP_BYTES.to_u16())
-        w.out.push_u16_be((answer.code.code() >> 4) << 8)
-        w.out.push_u16_be(0)
-        w.out.push_u16_be(0)
+        w.push_opt(answer.code)
         additional += 1
     }
     let flags = header_flags(query.header, answer.code)
@@ -375,6 +380,68 @@ priv fn write_within(query: Query, answer: Answer, limit: u64) -> Reply {
 priv fn header_flags(header: QueryHeader, code: ResponseCode) -> u16 {
     let recursion: u16 = if header.recursion_desired { 0x0100 } else { 0 }
     0x8000 | (header.opcode.to_u16() << 11) | recursion | (code.code() & 15)
+}
+
+/// How big the messages of a zone transfer get. Names further on cannot be pointed at.
+priv const TRANSFER_BYTES: u64 = 0x4000
+
+/// Writes one message of a zone transfer, with the records from `next` on that fit, and moves `next` past
+/// them. If not even one fits, there is no message.
+pub fn write_transfer(query: Query, records: Vec<Record>, mut next: u64) -> Option<Vec<u8>> {
+    let has_edns = query.edns is .Some(_)
+    let reserved = if query.tsig is .Some(t) { t.reply_bytes() } else { 0 } + if has_edns { OPT_BYTES } else { 0 }
+    let w = Writer { out: std.bytes.Bytes.with_capacity(TRANSFER_BYTES), names: Map.new() }
+    w.out.resize(HEADER_BYTES, 0)
+    w.remember(query.question.name, HEADER_BYTES)
+    w.out.push_bytes(query.question.wire)
+    let count: u16 = 0
+    while next < records.len() && count < u16.MAX {
+        // A large record goes in a message of its own.
+        let limit = if count == 0 { MAX_TCP_BYTES } else { TRANSFER_BYTES }
+        if !w.record(records[next], limit - reserved) { break }
+        next += 1
+        count += 1
+    }
+    if count == 0 { return .None }
+    if has_edns { w.push_opt(.NoError) }
+    let counts: [u16; 6] = [query.header.id, header_flags(query.header, .NoError) | 0x0400, 1, count, 0, if has_edns { 1 } else { 0 }]
+    for i in 0..counts.len() { w.out.put_u16_be(i * 2, counts[i]) }
+    .Some(w.out.into_vec())
+}
+
+/// The serial of the zone version that a client asking for changes has (RFC 1995 §3).
+pub fn read_known_serial(packet: [u8]) -> Option<u32> {
+    try {
+        // The record is in the authority section, whose count is here.
+        let count_at: u64 = 8
+        if read_u16(packet, mut count_at)? == 0 { return .None }
+        let at = HEADER_BYTES
+        let _ = Name.read(packet, mut at)?
+        at += 4
+        let _ = Name.read(packet, mut at)?
+        if RecordType.from_code(read_u16(packet, mut at)?) != .Soa { return .None }
+        at += 6
+        let length = read_u16(packet, mut at)?.to_u64()
+        match RecordData.read(.Soa, packet, at, length)? {
+            .Soa(soa) => .Some(soa.serial),
+            _ => .None,
+        }
+    } catch {
+        // Not there or not readable: the client gets the whole zone.
+        NameError.EmptyLabel | NameError.LabelTooLong | NameError.NameTooLong | NameError.BadEscape | NameError.Truncated => .None,
+    }
+}
+
+pub const OPCODE_NOTIFY: u8 = 4
+
+/// Tells a secondary that `zone` has changed (RFC 1996).
+pub fn write_notify(id: u16, zone: Name) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for field in [id, (OPCODE_NOTIFY.to_u16() << 11) | 0x0400, 1, 0, 0, 0] { out.push_u16_be(field) }
+    for b in zone.as_wire() { out.push(b) }
+    out.push_u16_be(RecordType.Soa.code())
+    out.push_u16_be(CLASS_IN)
+    out
 }
 
 /// A bare header that turns down a packet whose question could not be read.

@@ -1,0 +1,113 @@
+namespace bloodns
+
+priv fn copy_key() -> UpdateKey fails { NameError } {
+    UpdateKey {
+        name: Name.parse("ns2.", Name.root())?, algorithm: .Sha256, secret: b"0123456789abcdef".to_vec(),
+        allowed: [], transfers: [Name.parse("example.com.", Name.root())?],
+    }
+}
+
+/// Reads the records of `message`, and adds them to `into`.
+priv fn read_answers(message: [u8], mut into: Vec<str>) fails { NameError } {
+    let at: u64 = 6
+    let count = read_u16(message, mut at)?
+    at = HEADER_BYTES
+    let _ = Name.read(message, mut at)?
+    at += 4
+    for _ in 0..count {
+        let owner = Name.read(message, mut at)?
+        let kind = RecordType.from_code(read_u16(message, mut at)?)
+        at += 2
+        let ttl = read_u32(message, mut at)?
+        let length = read_u16(message, mut at)?.to_u64()
+        into.push(Record { owner, ttl, data: RecordData.read(kind, message, at, length)? }.text())
+        at += length
+    }
+}
+
+test "a zone goes out whole, in messages that stay within their size" {
+    let origin = Name.parse("example.com.", Name.root())?
+    let records: Vec<Record> = []
+    for i in 0u32..3000 { records.push(Record { owner: Name.parse("host$i", origin)?, ttl: 60, data: .A(std.sys.Ipv4Addr.from_bits(i)) }) }
+    // One that needs a message of its own.
+    let texts: Vec<Vec<u8>> = []
+    for _ in 0..150 { texts.push(Vec.filled(200, 'x')) }
+    records.push(Record { owner: origin.clone(), ttl: 60, data: .Txt(texts) })
+    records.push(records[0].clone())
+    let query = read_query(sign_request(test_query("example.com.", .Axfr)?, copy_key()?, 1_800_000_000)?)?
+    let next: u64 = 0
+    let seen: Vec<str> = []
+    let messages: u64 = 0
+    while next < records.len() {
+        let message = write_transfer(query, records, mut next) ?? fail std.NotFound {}
+        assert message.len() < 0x4000 || message.len() > 30_000 && message.len() < MAX_TCP_BYTES
+        read_answers(message, mut seen)?
+        messages += 1
+    }
+    assert messages > 3 && seen == records.map { r => r.text() }
+}
+
+/// A request for the changes since `serial`.
+priv fn asking_since(serial: u32) -> Vec<u8> fails { NameError } {
+    let out = test_query("example.com.", .Ixfr)?
+    out[9] = 1
+    for b in Name.parse("example.com.", Name.root())?.as_wire() { out.push(b) }
+    for field in [RecordType.Soa.code(), CLASS_IN, 0, 60, 22] { out.push_u16_be(field) }
+    // The two names of the SOA record are the root.
+    for field in [0u16, (serial >> 16).to_u16(), (serial & 0xffff).to_u16(), 0, 1, 0, 1, 0, 1, 0, 1] { out.push_u16_be(field) }
+    out
+}
+
+test "a damaged request for a zone never traps" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let good = asking_since(77)?
+    assert read_known_serial(good) == .Some(77)
+    for size in 0..good.len() { assert read_known_serial(good[..size]) is .None }
+    // Without a record that is counted, what follows the question is no serial.
+    let uncounted = good.clone()
+    uncounted[9] = 0
+    assert read_known_serial(uncounted) is .None
+    for _ in 0..2000 {
+        let packet = good.clone()
+        for _ in 0..rng.below(6) + 1 {
+            let at = rng.below(packet.len())
+            packet[at] = rng.below(256).to_u8()
+        }
+        packet.truncate(rng.below(packet.len() + 1))
+        let _ = read_known_serial(packet)
+        let _ = is_transfer(packet)
+    }
+}
+
+test "only a key for the zone gets it, and a client that is up to date gets just the serial" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        let catalog = Catalog.load("zones", Catalog.empty())?
+        let origin = Name.parse("example.com.", Name.root())?
+        let .Some(zone) = catalog.zone(origin) else { fail std.NotFound {} }
+        let serial = zone.soa.serial
+        let key = copy_key()?
+        let (code, records) = find_records(catalog, read_query(test_query("example.com.", .Axfr)?)?, .Some(key.clone()), .None, [])
+        assert code == .NoError && records.len() == zone.record_count + 1
+        assert records[0].data is .Soa(_) && records[records.len() - 1].data is .Soa(_)
+        for (known, count) in [(serial, 1u64), (serial + 1, 1), (serial - 1, zone.record_count + 1)] {
+            let (_, found) = find_records(catalog, read_query(test_query("example.com.", .Ixfr)?)?, .Some(key.clone()), .None, asking_since(known)?)
+            assert found.len() == count
+        }
+        let other = key.clone()
+        other.transfers = [Name.parse("example.net.", Name.root())?]
+        other.allowed = [origin.clone()]
+        let nobody: Option<UpdateKey> = .None
+        let fine: Option<TsigFault> = .None
+        for (name, k, fault, want) in [
+            ("example.com.", nobody, fine, ResponseCode.Refused),
+            ("example.com.", Option.Some(other), fine, ResponseCode.Refused),
+            ("example.com.", Option.Some(key.clone()), Option.Some(TsigFault.BadSignature), ResponseCode.NotAuthoritative),
+            // Below the zone it may copy, but no zone.
+            ("www.example.com.", Option.Some(key.clone()), fine, ResponseCode.NotAuthoritative),
+        ] {
+            let (code, found) = find_records(catalog, read_query(test_query(name, .Axfr)?)?, k, fault, [])
+            assert code == want && found.is_empty()
+        }
+    }
+}

@@ -7,6 +7,9 @@ priv const QUERY_TIMEOUT_SECONDS: i64 = 2
 /// How long a connection may last, however busy it is, so that no client keeps a worker for long.
 priv const CONNECTION_SECONDS: i64 = 5
 
+/// How long a client may take to receive a whole zone. That ends the connection.
+priv const TRANSFER_SECONDS: i64 = 600
+
 /// Accepts connections on `listener`, one at a time, until `stop` is cancelled. The number of tasks
 /// running this is the number of clients served at once.
 pub fn serve_tcp(listener: std.os.Fd, stop: std.tasks.CancelToken)
@@ -31,8 +34,8 @@ priv enum Hangup { Closed, Ignored }
 /// time.
 priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let reason: str = try {
-        with_timeout(std.time.seconds(CONNECTION_SECONDS)) { converse(client)? }
-        "out of time"
+        send_in_time(client, converse_in_time(client)?)?
+        return
     } catch {
         Hangup.Closed => return,
         Hangup.Ignored => "not a query",
@@ -42,27 +45,42 @@ priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, Up
     std.Log.debug("tcp client dropped", [.Str("reason", reason)])
 }
 
-/// Answers query after query until something ends the conversation.
-priv fn converse(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+priv fn converse_in_time(client: std.os.Fd) -> Vec<u8>
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { Hangup, std.tasks.Timeout, std.sys.IoError }
+{
+    with_timeout(std.time.seconds(CONNECTION_SECONDS)) { converse(client)? }
+}
+
+priv fn send_in_time(client: std.os.Fd, request: Vec<u8>)
+    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    fails { std.tasks.Timeout, std.sys.IoError }
+{
+    with_timeout(std.time.seconds(TRANSFER_SECONDS)) { send_zone(client, request)? }
+}
+
+/// Answers query after query, up to one that asks for a whole zone, which is given back.
+priv fn converse(client: std.os.Fd) -> Vec<u8>
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
     fails { Hangup, std.tasks.Timeout, std.sys.IoError }
 {
     loop {
-        with_timeout(std.time.seconds(QUERY_TIMEOUT_SECONDS)) { exchange(client)? }
+        let request = with_timeout(std.time.seconds(QUERY_TIMEOUT_SECONDS)) { exchange(client)? }
+        if !request.is_empty() { return request }
     }
 }
 
-/// Reads one query and writes its reply.
-pub fn exchange(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock } fails { Hangup, std.sys.IoError } {
+/// Reads one query and writes its reply, unless it asks for a whole zone: then gives it back.
+pub fn exchange(client: std.os.Fd) -> Vec<u8> needs { Zones, Telemetry, UpdateKeys, UpdateTurn, SeenUpdates, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock } fails { Hangup, std.sys.IoError } {
     let message: std.bytes.Bytes = std.bytes.Bytes.new()
     read_exactly(client, mut message, 2)?
     let length = (message.view_of()[0].to_u64() << 8) | message.view_of()[1].to_u64()
     message.clear()
     read_exactly(client, mut message, length)?
+    if is_transfer(message) { return message.into_vec() }
     let reply = handle_packet(message, .None, .Tcp) ?? fail Hangup.Ignored
-    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(reply.len() + 2)
-    framed.push_u16_be(reply.len().to_u16())
-    framed.push_bytes(reply)
-    std.sys.Net.send(client, framed)?
+    send_framed(client, std.bytes.Bytes.from_vec(move reply))?
+    []
 }
 
 priv fn read_exactly(client: std.os.Fd, mut into: std.bytes.Bytes, count: u64) needs { std.sys.Net } fails { Hangup, std.sys.IoError } {

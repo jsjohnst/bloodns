@@ -20,8 +20,10 @@ pub struct Options {
     backup_every: str,
     @cli.Command(default: "14", value_name: "N", help: "how many backups to keep")
     backup_keep: u32,
-    @cli.Command(value_name: "FILE", help: "accept dynamic updates signed with the TSIG keys in this file")
+    @cli.Command(value_name: "FILE", help: "accept dynamic updates and zone transfers signed with the TSIG keys in this file")
     update_keys: Option<str>,
+    @cli.Command(value_name: "TARGETS", help: "tell these secondaries when a zone changes: [KEY@]ADDR, with commas between")
+    notify: Option<str>,
     @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
     listen: str,
     @cli.Command(default: "20", value_name: "N", help: "send each network at most this many of the same UDP reply a second, 0 for no limit")
@@ -55,6 +57,23 @@ priv struct Stop {
 
 priv fn read_address(option: str, text: str) -> std.sys.SocketAddr fails { Stop } {
     std.sys.SocketAddr.parse(text) ?? fail Stop { message: "--$option needs an address such as 127.0.0.1:53, not `$text`" }
+}
+
+/// Reads `[KEY@]ADDR,...`, where the port may be left out.
+priv fn read_secondaries(text: Option<str>) -> Vec<Secondary> fails { Stop } {
+    let found: Vec<Secondary> = []
+    for part in std.text.split(text ?? "", ",") {
+        let item = std.text.trim(part)
+        if item.is_empty() { continue }
+        let split: Option<std.text.Pair> = try std.text.split_once(item, "@")
+        let place = if split is .Some(p) { p.after.clone() } else { item.clone() }
+        let whole: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(place)
+        let bare: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(place, 53)
+        let address = whole ?? bare ?? fail Stop { message: "--notify needs addresses such as 192.0.2.53 or KEY@192.0.2.53:5300, not `$item`" }
+        let key: Option<Name> = if split is .Some(p) { .Some(Name.parse(p.before, Name.root()) ?? fail Stop { message: "--notify: bad key name `${p.before}`" }) } else { .None }
+        found.push(Secondary { address, key })
+    }
+    found
 }
 
 /// Loads every zone file and reports the broken ones: whether all of them are good.
@@ -108,11 +127,11 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
 /// Serves the zones from the database or from zone files, as asked.
 priv fn serve(options: Options, info: ServerInfo)
     needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, SeenUpdates, ReplyLimit, AdminAccess }
-    fails { Stop, std.sys.IoError }
+    fails { Stop, StoreError, std.sys.IoError }
 {
     let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { UpdateTurn.Live, UpdateKeys.None, Zones.Directory(options.zones), DynamicHosts.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
         return
     }
     try { serve_database(path, options, plan, info)? } catch {
@@ -174,11 +193,11 @@ priv fn start(options: Options) -> u8
         return 0
     }
     if options.check { return if check_zones(options.zones)? { 0 } else { 1 } }
-    if options.db is .None && (options.seed || options.overwrite || options.update_keys is .Some(_) || options.dyndns is .Some(_)) {
-        fail Stop { message: "--seed, --overwrite, --update-keys and --dyndns need --db" }
+    if options.db is .None && (options.seed || options.overwrite || options.dyndns is .Some(_)) {
+        fail Stop { message: "--seed, --overwrite and --dyndns need --db" }
     }
     let dyndns: Option<std.sys.SocketAddr> = if options.dyndns is .Some(text) { .Some(read_address("dyndns", text)?) } else { .None }
-    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)?, dyndns }
+    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)?, dyndns, secondaries: read_secondaries(options.notify)? }
     let info = ServerInfo {
         addresses,
         zone_source: options.db.clone() ?? options.zones.clone(),

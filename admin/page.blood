@@ -187,9 +187,10 @@ summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
     <div class="editor" id="key-editor" hidden>
       <form id="key">
         <label class="name">Name<input name="name" required autocomplete="off" spellcheck="false" placeholder="laptop"></label>
-        <label class="data">Names it may change, each with all below it<input name="allowed" required autocomplete="off" spellcheck="false" placeholder="laptop.example.com"></label>
+        <label class="data">Names it may change, each with all below it<input name="allowed" autocomplete="off" spellcheck="false" placeholder="laptop.example.com"></label>
+        <label class="data">Zones it may copy<input name="transfers" autocomplete="off" spellcheck="false" placeholder="example.com"></label>
         <label>Algorithm<select name="algorithm"><option>hmac-sha256</option><option>hmac-sha384</option><option>hmac-sha512</option></select></label>
-        <button class="main">Make key</button>
+        <button class="main" id="key-save">Make key</button>
         <button type="button" id="key-cancel">Cancel</button>
       </form>
       <p class="message bad" id="key-message" role="alert"></p>
@@ -200,7 +201,7 @@ summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
       <pre class="diff" id="key-file"></pre>
     </div>
     <div class="scroll"><table>
-      <thead><tr><th>Key</th><th>May change</th><th>Algorithm</th><th>Made</th><th>Last used</th><th></th></tr></thead>
+      <thead><tr><th>Key</th><th>May change</th><th>May copy</th><th>Algorithm</th><th>Made</th><th>Last used</th><th></th></tr></thead>
       <tbody id="keys"></tbody>
     </table></div>
   </section>
@@ -485,28 +486,35 @@ async function loadKeys() {
   keysShown = latest;
   fill($("keys"), keys.map(k => {
     const at = ms => ms ? new Date(ms).toLocaleString() : "";
-    const tr = row(cell(k.name), cell(k.allowed.join(" ")), cell(k.algorithm), cell(k.is_from_file ? "in the key file" : at(k.created_at_ms)), cell(at(k.used_at_ms) || "not since the start"), cell("", "actions"));
-    if (!k.is_from_file) tr.lastChild.append(action("Change names", "Change the names of key " + k.name, () => limitKey(k)), action("Revoke", "Revoke key " + k.name, () => revokeKey(k)));
+    const tr = row(cell(k.name), cell(k.allowed.join(" ")), cell(k.transfers.join(" ")), cell(k.algorithm), cell(k.is_from_file ? "in the key file" : at(k.created_at_ms)), cell(at(k.used_at_ms) || "not since the start"), cell("", "actions"));
+    if (!k.is_from_file) tr.lastChild.append(action("Change", "Change what key " + k.name + " may do", () => openKey(k)), action("Revoke", "Revoke key " + k.name, () => revokeKey(k)));
     return tr;
-  }), 6, "No keys, so nobody can send dynamic updates");
+  }), 7, "No keys, so nobody can send dynamic updates or copy zones");
 }
 let keysShown = "";
 const splitNames = text => text.split(/[\s,]+/).filter(Boolean);
-async function limitKey(key) {
-  const text = prompt(`Names that ${key.name} may change, each with all below it:`, key.allowed.join(" "));
-  if (text === null) return;
-  try { await post("/api/limit-update-key", { name: key.name, allowed: text.split(/\s+/).filter(Boolean) }); notify(`Changed the names of key ${key.name}`, "good"); }
-  catch (e) { notify("Not changed: " + e.message, "bad"); }
-  loadKeys().catch(() => {});
+/* The key whose permissions the form changes, or null when it makes one. */
+let keyEdited = null;
+function openKey(key) {
+  closeKeyFile();
+  const f = $("key").elements;
+  $("key").reset();
+  keyEdited = key;
+  f.name.disabled = f.algorithm.disabled = !!key;
+  if (key) { f.name.value = key.name; f.algorithm.value = key.algorithm; f.allowed.value = key.allowed.join(" "); f.transfers.value = key.transfers.join(" "); }
+  $("key-save").textContent = key ? "Save" : "Make key";
+  $("key-message").textContent = "";
+  $("key-editor").hidden = false;
+  (key ? f.allowed : f.name).focus();
 }
 async function revokeKey(key) {
-  if (!confirm(`Revoke the key ${key.name}? Clients that use it can no longer send updates, and it cannot be brought back.`)) return;
+  if (!confirm(`Revoke the key ${key.name}? Clients that use it can no longer send updates or copy zones, and it cannot be brought back.`)) return;
   try { await post("/api/revoke-update-key", { name: key.name }); notify(`Revoked the key ${key.name}`, "good"); }
   catch (e) { notify("Not revoked: " + e.message, "bad"); }
   loadKeys().catch(() => {});
 }
 function closeKeyFile() { $("key-made").hidden = true; $("key-file").textContent = ""; }
-$("key-open").onclick = () => { closeKeyFile(); $("key-message").textContent = ""; $("key-editor").hidden = false; $("key").elements.name.focus(); };
+$("key-open").onclick = () => openKey(null);
 $("key-cancel").onclick = () => { $("key").reset(); $("key-editor").hidden = true; };
 $("key-close").onclick = closeKeyFile;
 $("key-copy").onclick = async () => {
@@ -517,7 +525,15 @@ $("key").onsubmit = async event => {
   event.preventDefault();
   const f = event.target.elements;
   try {
-    const made = await post("/api/new-update-key", { name: f.name.value.trim(), algorithm: f.algorithm.value, allowed: splitNames(f.allowed.value) });
+    const name = f.name.value.trim(), allowed = splitNames(f.allowed.value), transfers = splitNames(f.transfers.value);
+    if (keyEdited) {
+      await post("/api/limit-update-key", { name, allowed, transfers });
+      notify(`Changed what key ${name} may do`, "good");
+      event.target.reset();
+      $("key-editor").hidden = true;
+      return loadKeys();
+    }
+    const made = await post("/api/new-update-key", { name, algorithm: f.algorithm.value, allowed, transfers });
     $("key-made-title").textContent = made.name + ".key";
     $("key-file").textContent = made.key_file;
     event.target.reset();
