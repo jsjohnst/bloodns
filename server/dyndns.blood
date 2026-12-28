@@ -86,6 +86,8 @@ priv fn HostReply.http_text(r: HostReply) -> str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
         _ => "Bad Request",
     }
     let challenge = if r.status == 401 { "WWW-Authenticate: Basic realm=\"bloodns\"\r\n" } else { "" }
@@ -101,7 +103,7 @@ pub fn answer_head(rx: [u8], head: http.RequestHead, peer: Option<std.sys.IpAddr
     let request = read_host_request(rx, head) catch {
         Fault { message } => return HostReply { status: 400, text: message },
     }
-    let from = if peer is .Some(ip) { ip.text() } else { "an IPv6 address" }
+    let from = if peer is .Some(ip) { ip.text() } else { "unknown" }
     if request.password.is_empty() { return HostReply { status: 401, text: "badauth" } }
     if std.text.contains(request.hostname, ",") { return HostReply { status: 200, text: "numhost" } }
     let host = Name.parse(request.hostname, Name.root()) ?? return HostReply { status: 200, text: "notfqdn" }
@@ -122,7 +124,9 @@ priv fn update_host(host: Name, request: HostRequest, peer: Option<std.sys.IpAdd
     }
     // The same for a name that has no password, so that strangers cannot find out which do.
     if !is_right {
-        std.Log.warn("wrong password for a dynamic host", [.Str("host", host.text()), .Str("client", from)])
+        if DynamicHosts.refused(std.time.wall_ns() / 1_000_000) is .Some(count) {
+            std.Log.warn("wrong password for a dynamic host", [.Str("host", host.text()), .Str("client", from), .Uint("count", count)])
+        }
         return HostReply { status: 401, text: "badauth" }
     }
     let addresses = request.find_addresses(peer) catch {
@@ -182,12 +186,14 @@ priv fn read_password(authorization: str) -> str {
 priv fn HostRequest.find_addresses(r: HostRequest, peer: Option<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> fails { Fault } {
     let found: Vec<std.sys.IpAddr> = []
     for text in r.addresses {
-        let ip = std.sys.IpAddr.parse(text) ?? fail Fault { message: "`$text` is not an IP address" }
-        if !found.contains(ip) { found.push(ip) }
+        let ip = plain_address(std.sys.IpAddr.parse(text) ?? fail Fault { message: "`$text` is not an IP address" })
+        if found.contains(ip) { continue }
+        if found.any({ f => f.family() == ip.family() }) { fail Fault { message: "there is more than one address of a kind" } }
+        found.push(ip)
     }
     if found.is_empty() {
         if r.is_forwarded { fail Fault { message: "the request came through a proxy and names no address in myip" } }
-        found.push(peer ?? fail Fault { message: "the request came over IPv6 and names no address in myip" })
+        found.push(peer ?? fail Fault { message: "the request names no address in myip, and its own is only known on an IPv4 --dyndns address" })
     }
     for ip in found {
         // What a router sends while it is offline, or what a proxy on this machine would leave.
@@ -196,13 +202,28 @@ priv fn HostRequest.find_addresses(r: HostRequest, peer: Option<std.sys.IpAddr>)
     found
 }
 
+/// An IPv4 address that was written as an IPv6 one, as IPv4.
+priv fn plain_address(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    if ip is .V6(a) {
+        let b = a.octets()
+        if b[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]) { return .V4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]])) }
+    }
+    ip
+}
+
+/// Whether other hosts could reach something there. Private networks count, for use at home.
 priv fn is_host_address(ip: std.sys.IpAddr) -> bool {
     match ip {
         .V4(a) => {
-            let first = a.octets()[0]
-            first != 0 && first != 127 && first < 224
+            let b = a.octets()
+            b[0] != 0 && b[0] != 127 && b[0] < 224 && !(b[0] == 169 && b[1] == 254)
         },
-        .V6(a) => a != std.sys.Ipv6Addr.UNSPECIFIED && a != std.sys.Ipv6Addr.LOCALHOST && a.octets()[0] != 0xff,
+        .V6(a) => {
+            let b = a.octets()
+            let is_low = b[..12].eq([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            // Link-local, the site-local ones of old, and multicast.
+            !is_low && !(b[0] == 0xfe && b[1] >= 0x80) && b[0] != 0xff
+        },
     }
 }
 
@@ -219,6 +240,7 @@ priv fn set_addresses(host: Name, addresses: Vec<std.sys.IpAddr>, from: str) -> 
     let catalog = Zones.current()
     defer Shared.release(move catalog)
     let updates: Vec<Update> = []
+    let is_same = true
     let origin: Option<Name> = catalog.with { c =>
         let .Some(zone) = c.zone_for(host) else { return .None }
         for ip in addresses {
@@ -226,16 +248,29 @@ priv fn set_addresses(host: Name, addresses: Vec<std.sys.IpAddr>, from: str) -> 
             let record_type = data.record_type()
             let held = zone.record_set(host, record_type)
             let ttl = if held.is_empty() { HOST_TTL } else { held[0].ttl }
-            if !updates.any({ u => u is .RemoveSet { record_type: t, .. } && t == record_type }) { updates.push(.RemoveSet { owner: host.clone(), record_type }) }
+            if held.len() != 1 || held[0].data != data { is_same = false }
+            updates.push(.RemoveSet { owner: host.clone(), record_type })
             updates.push(.Add(Record { owner: host.clone(), ttl, data }))
         }
         .Some(zone.origin.clone())
     }
     let .Some(zone) = origin else { return HostReply { status: 200, text: "nohost" } }
+    let sent = std.text.join(addresses.map { ip => ip.text() }, ",")
+    let now_ms = std.time.wall_ns() / 1_000_000
+    if is_same {
+        DynamicHosts.seen(host, sent, now_ms)
+        return HostReply { status: 200, text: "nochg $sent" }
+    }
+    if !DynamicHosts.take_change(host, now_ms) {
+        if DynamicHosts.refused(now_ms) is .Some(count) {
+            std.Log.warn("dynamic host changes too often; not updated", [.Str("host", host.text()), .Str("client", from), .Uint("count", count)])
+        }
+        return HostReply { status: 200, text: "911" }
+    }
     // An address beside a CNAME record would be left out without a word.
     let request = UpdateRequest { prerequisites: [.SetMissing { owner: host.clone(), record_type: .Cname }], updates }
     let title = host.text()
-    let summary = edit_zone(zone, .Update(request), false, "dynamic host $title from $from") catch {
+    let _ = edit_zone(zone, .Update(request), false, "dynamic host $title from $from") catch {
         EditError.NoZone => return HostReply { status: 200, text: "nohost" },
         EditError.Storage { .. } => return HostReply { status: 200, text: "911" },
         e => {
@@ -244,7 +279,6 @@ priv fn set_addresses(host: Name, addresses: Vec<std.sys.IpAddr>, from: str) -> 
             return HostReply { status: 200, text: "dnserr" }
         },
     }
-    let sent = std.text.join(addresses.map { ip => ip.text() }, ",")
-    DynamicHosts.seen(host, sent, std.time.wall_ns() / 1_000_000)
-    HostReply { status: 200, text: if summary.added == 0 && summary.removed == 0 { "nochg $sent" } else { "good $sent" } }
+    DynamicHosts.seen(host, sent, now_ms)
+    HostReply { status: 200, text: "good $sent" }
 }

@@ -534,7 +534,13 @@ priv fn read_host_name(text: str) -> Name needs { Zones } fails { http.Answered 
     let name = Name.parse(text, Name.root()) catch { e => fail bad_request("bad name: $e") }
     let catalog = Zones.current()
     defer Shared.release(move catalog)
-    if !catalog.with({ c => c.zone_for(name) is .Some(_) }) { fail problem(422, "bad_host", "no zone here holds $name", []) }
+    let fault: Option<str> = catalog.with { c =>
+        let .Some(zone) = c.zone_for(name) else { return .Some("no zone here holds $name") }
+        if zone.delegation(name, .A) is .Some(cut) { return .Some("other name servers answer for $cut") }
+        if !zone.record_set(name, .Cname).is_empty() { return .Some("$name has a CNAME record; remove it first") }
+        .None
+    }
+    if fault is .Some(message) { fail problem(422, "bad_host", message, []) }
     name
 }
 

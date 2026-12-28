@@ -161,7 +161,7 @@ When an A or AAAA record comes or goes, whether through the admin interface, an 
 
 A dry run shows these changes too, and each is in the history of the reverse zone. Undoing a change also takes back what it did to reverse zones, as long as nobody has changed those records since. A reverse zone that does not load is left alone. Copying in zone files at startup changes nothing else. `--no-reverse` turns this off.
 
-A dynamic update key can cause PTR changes this way, but only for addresses that its own hosts gain or lose.
+A dynamic update key or a router can cause PTR changes this way, but only for addresses that its own hosts gain or lose.
 
 ## Backups
 
@@ -225,7 +225,7 @@ To try it out:
 curl -u any:PASSWORD 'http://127.0.0.1:8054/nic/update?hostname=home.example.com&myip=192.0.2.44'     # good 192.0.2.44
 ```
 
-`myip` takes an IPv4 address, an IPv6 address, or one of each with a comma between, and `myipv6` is read too. Without them, the address the request came from is used. That needs a request over IPv4 with no proxy between: a container sees only the address of its host on a published port. An update replaces the addresses of the kind it sends, and leaves the other kind alone. It keeps the TTL of the records, or gives new ones 60 seconds.
+`myip` takes an IPv4 address, an IPv6 address, or one of each with a comma between, and `myipv6` is read too. Without them, the address the request came from is used. That needs `--dyndns` on an IPv4 address and no proxy between: a container sees only the address of its host on a published port. An update replaces the addresses of the kind it sends, and leaves the other kind alone. It keeps the TTL of the records, or gives new ones 60 seconds.
 
 The replies are those of the protocol:
 
@@ -236,9 +236,9 @@ The replies are those of the protocol:
 | `notfqdn`, `numhost` | the host name is missing or wrong, or there is more than one |
 | `nohost` | no zone here holds the name any more |
 | `dnserr` | the address is missing or cannot be used, or the name has a `CNAME` record; the log says which |
-| `911` | the database failed |
+| `911` | the host changed 10 times within an hour, or the database failed; try again later |
 
-A password works for its one name only, and the database keeps just a hash of it. The protocol sends it readable by anyone on the way, so use it within your own network, or put a proxy that speaks HTTPS in front and make sure the router sends `myip`.
+A password works for its one name, and for the `PTR` records of the [addresses it sets](#reverse-records); the database keeps just a hash of it. The protocol sends it readable by anyone on the way, so use it within your own network, or put a proxy that speaks HTTPS in front and make sure the router sends `myip`. Strangers cannot change anything, but they can keep the port busy, so let a firewall admit only the networks your routers are in.
 
 ## Signals
 
@@ -292,7 +292,7 @@ A change applies as a whole or not at all, and `dry_run` only checks it. The rec
 
 ### History
 
-With `--db`, the page lists every change under **Changes**: when it was made, by whom (the account, a token, a dynamic update key or a zone file) and which records went in and out. **Undo** takes one back, not only the latest, and leaves later changes alone. If a later change touched the same records or their TTL, the undo is refused and nothing happens. Undoing a deletion brings the whole zone back as it was, unless the zone had not loaded; undoing the creation of a zone deletes it, but only while nothing else in it has changed. An undo is a change of its own, so it can be undone too.
+With `--db`, the page lists every change under **Changes**: when it was made, by whom (the account, a token, a dynamic update key, a router or a zone file) and which records went in and out. **Undo** takes one back, not only the latest, and leaves later changes alone. If a later change touched the same records or their TTL, the undo is refused and nothing happens. Undoing a deletion brings the whole zone back as it was, unless the zone had not loaded; undoing the creation of a zone deletes it, but only while nothing else in it has changed. An undo is a change of its own, so it can be undone too.
 
 The history is in the database. It holds the last 1000 changes of each zone, or fewer if together they hold more than a million records.
 

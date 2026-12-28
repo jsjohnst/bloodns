@@ -28,10 +28,29 @@ pub service DynamicHosts {
     fn remove(name: Name) fails { Fault, StoreError }
     fn is_right(name: Name, password: str) -> bool fails { StoreError }
     fn seen(name: Name, addresses: str, at_ms: i64)
+    /// Counts a change against `name`: whether it may have another now. Each one takes a place in the history
+    /// of the zone, which a router gone wrong, or someone who overheard the password, must not use up.
+    fn take_change(name: Name, now_ms: i64) -> bool
+    /// Counts a wrong password, or a change too many: how many there were since the last time this said so, once a minute.
+    fn refused(now_ms: i64) -> Option<u64>
+}
+
+priv const MAX_CHANGES_AN_HOUR: u64 = 10
+priv const HOUR_MS: i64 = 3_600_000
+priv const REFUSAL_LOG_MS: i64 = 60_000
+
+@derive(Copy)
+priv struct Refusals {
+    count: u64,
+    /// When they were last logged.
+    logged_ms: Option<i64>,
 }
 
 pub layer DynamicHosts.Stored: DynamicHosts needs { UpdateTurn, sql.Db, std.sys.Clock, std.sys.Random } {
     let sightings: Mutex<Map<str, Sighting>> = Mutex.new(Map.new())
+    /// When each host changed in the last hour.
+    let changes: Mutex<Map<str, Vec<i64>>> = Mutex.new(Map.new())
+    let refusals: Mutex<Refusals> = Mutex.new(Refusals { count: 0, logged_ms: .None })
 
     fn list() -> Vec<HostView> fails { StoreError } {
         let rows = sql"SELECT name, password_hash, created_at_ms FROM dynamic_hosts ORDER BY name".query_as<StoredHost>() catch { e => fail StoreError { message: "$e" } }
@@ -72,6 +91,28 @@ pub layer DynamicHosts.Stored: DynamicHosts needs { UpdateTurn, sql.Db, std.sys.
     fn seen(name: Name, addresses: str, at_ms: i64) {
         sightings.with { mut s => { let _ = s.insert(name.text(), Sighting { at_ms, addresses: addresses.clone() }) } }
     }
+
+    fn take_change(name: Name, now_ms: i64) -> bool {
+        changes.with { mut all =>
+            let none: Vec<i64> = []
+            let times = [t for t in all.get_cloned(name.text()) ?? none if t <= now_ms && t > now_ms - HOUR_MS]
+            if times.len() >= MAX_CHANGES_AN_HOUR { return false }
+            times.push(now_ms)
+            let _ = all.insert(name.text(), move times)
+            true
+        }
+    }
+
+    fn refused(now_ms: i64) -> Option<u64> {
+        refusals.with { mut r =>
+            r.count += 1
+            if r.logged_ms is .Some(last) && now_ms - last < REFUSAL_LOG_MS { return .None }
+            let count = r.count
+            r.count = 0
+            r.logged_ms = .Some(now_ms)
+            .Some(count)
+        }
+    }
 }
 
 /// No hosts, because the zones cannot be changed.
@@ -81,6 +122,8 @@ pub layer DynamicHosts.None: DynamicHosts {
     fn remove(_name: Name) fails { Fault, StoreError } { fail Fault { message: "there are no such hosts without --db" } }
     fn is_right(_name: Name, _password: str) -> bool fails { StoreError } { false }
     fn seen(_name: Name, _addresses: str, _at_ms: i64) {}
+    fn take_change(_name: Name, _now_ms: i64) -> bool { false }
+    fn refused(_now_ms: i64) -> Option<u64> { .None }
 }
 
 @derive(sql.Row)
