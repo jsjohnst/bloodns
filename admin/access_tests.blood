@@ -92,10 +92,15 @@ test "the admin interface asks who is calling" {
         std.sys.write_text("login", "$user\n$writer_line\n$reader_line\n")?
         provide { AdminAccess.File("login") } {
             provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
-                for path in ["/api/status", "/api/zone?origin=example.com.", "/api/queries", "/api/export?origin=example.com.", "/metrics", "/nowhere", "//api/status", "/api/session/"] {
+                for path in ["/api/status", "/api/zone?origin=example.com.", "/api/queries", "/api/export?origin=example.com.", "/metrics", "//api/status", "/api/session/"] {
                     assert http.call(.Get, path).status == 401
                 }
-                for path in ["/", "/healthz", "/api/session"] { assert http.call(.Get, path).status == 200 }
+                for path in ["/", "/zones", "/zone?origin=example.com.", "/nowhere"] {
+                    // A page asks to sign in, and holds nothing else.
+                    let page = http.call(.Get, path, "X-Blood-Solid: true")
+                    assert page.status == 401 && text_of(page).contains("\"component\":\"SignIn\"") && !text_of(page).contains("example")
+                }
+                for path in ["/healthz", "/api/session"] { assert http.call(.Get, path).status == 200 }
                 assert http.call(.Post, "/api/reload", "X-Requested-By: test").status == 401
 
                 assert http.call(.Get, "/metrics", "Authorization: Bearer $reader").status == 200

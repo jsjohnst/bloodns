@@ -1,1 +1,4 @@
 * text=auto eol=lf
+admin/web_files.blood linguist-generated -diff
+web/src/props.ts linguist-generated
+web/package-lock.json linguist-generated

@@ -29,6 +29,9 @@ ask() { dig @127.0.0.1 -p "$dns_port" +short +time=2 +tries=2 "$@"; }
 [ "$(ask example.com A)" = 192.0.2.80 ] || fail "wrong answer over UDP"
 [ "$(ask +tcp example.com MX)" = "10 mail.example.com." ] || fail "wrong answer over TCP"
 curl -fsS "http://127.0.0.1:$admin_port/api/status" | grep -q '"zones":2' || fail "wrong status"
+page=$(curl -fsS "http://127.0.0.1:$admin_port/zones")
+script=$(grep -oE '/assets/client-[^"]+\.js' <<<"$page" | head -1)
+curl -fsS -o /dev/null "http://127.0.0.1:$admin_port$script" || fail "a page lacks its script"
 
 kill -TERM "$server"
 wait "$server" || fail "the server did not stop cleanly"

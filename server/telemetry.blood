@@ -7,7 +7,7 @@ priv const RECENT_QUERIES: u64 = 200
 priv const LATENCY_BUCKETS: [f64; 8] = [0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.001, 0.01, 0.1]
 
 /// One answered query.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct QueryEvent {
     pub at_ms: i64,
     /// `None` over TCP: `std.sys.Net` does not say who connected.
@@ -22,14 +22,14 @@ pub struct QueryEvent {
     pub micros: u64,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct CodeCount {
     pub code: str,
     pub count: u64,
 }
 
 /// Totals since the server started.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct Totals {
     pub udp: u64,
     pub tcp: u64,

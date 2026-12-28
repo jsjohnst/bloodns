@@ -131,6 +131,13 @@ priv fn warn_if_empty(options: Options) needs { Zones, std.Log } {
     if is_empty { std.Log.warn("the database has no zones: make one on the admin page, or start once with --seed to copy in the zone files", [.Str("zone_files", options.zones)]) }
 }
 
+priv fn load_web_files() -> solid.Bundle fails { std.sys.IoError } {
+    load_web() catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        _ => fail std.sys.io(.Invalid, "the pages in this build are damaged"),
+    }
+}
+
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, info: ServerInfo)
     needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, Signatures, SeenUpdates, ReplyLimit, AdminAccess }
@@ -140,7 +147,7 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, ZoneKeys.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, CopiedZones.Stored, ZoneKeys.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web_files()?, web_options()), Admin.Headers, Admin.HostCheck } {
             warn_if_empty(options)
             run(info.addresses)?
         }
@@ -154,7 +161,7 @@ priv fn serve(options: Options, info: ServerInfo)
 {
     let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, CopiedZones.None, ZoneKeys.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.File(options.update_keys), Zones.Directory(options.zones), DynamicHosts.None, CopiedZones.None, ZoneKeys.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web_files()?, web_options()), Admin.Headers, Admin.HostCheck } { run(info.addresses)? }
         return
     }
     try { serve_database(path, options, plan, info)? } catch {

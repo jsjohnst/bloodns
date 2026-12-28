@@ -9,3 +9,5 @@
 /bloodns
 .omc/
 build/
+node_modules/
+web/dist/

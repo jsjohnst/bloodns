@@ -1,16 +1,14 @@
-/// The admin interface: a page, the JSON it reads, and Prometheus metrics.
+/// The admin interface: its pages, an API for them and for programs, and Prometheus metrics. [[OverviewPage]] and the
+/// structs beside it say what each page shows.
 ///
 /// [[Admin.Login]] checks who is asking. Without a login file it lets everyone in, so bind the
 /// interface to an address only operators can reach.
 namespace bloodns
 
-/// Lets the page's own script and style run and nothing else, wherever they came from.
-priv const PAGE_POLICY: str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-
 /// Records of one change shown at most.
 priv const MAX_SHOWN_RECORDS: u64 = 1000
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ZoneStatus {
     /// Empty when the file has never loaded.
     pub origin: str,
@@ -23,7 +21,7 @@ pub struct ZoneStatus {
     pub error: Option<str>,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ServerStatus {
     pub started_at_ms: i64,
     pub now_ms: i64,
@@ -40,7 +38,7 @@ pub struct ServerStatus {
     pub zones: Vec<ZoneStatus>,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct RecordView {
     pub name: str,
     pub ttl: u32,
@@ -48,14 +46,14 @@ pub struct RecordView {
     pub data: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ZoneView {
     pub origin: str,
     pub records: Vec<RecordView>,
 }
 
 /// Records to take out and put in, as one change. Names may be relative to the zone.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct RecordsEdit {
     pub origin: str,
     pub remove: Vec<RecordView>,
@@ -64,7 +62,7 @@ pub struct RecordsEdit {
     pub dry_run: bool,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ImportRequest {
     pub origin: str,
     /// Zone file text, without `$$INCLUDE`.
@@ -74,13 +72,13 @@ pub struct ImportRequest {
     pub dry_run: bool,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ZoneRequest {
     pub origin: str,
 }
 
 /// A zone with only what every zone needs.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct NewZoneRequest {
     pub origin: str,
     /// The host name of this server, as resolvers will know it. A short one is in the zone.
@@ -90,7 +88,7 @@ pub struct NewZoneRequest {
 }
 
 /// A stored change, without its records.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ChangeView {
     pub id: i64,
     pub zone: str,
@@ -104,7 +102,7 @@ pub struct ChangeView {
 }
 
 /// The records a change put in and took out, or the first of them.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ChangeDetail {
     pub change: ChangeView,
     /// Always empty for a new zone.
@@ -112,19 +110,19 @@ pub struct ChangeDetail {
     pub removed: Vec<RecordView>,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct BackupMade {
     pub name: str,
 }
 
-@derive(std.Json, Copy, Eq, Show)
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
 pub struct UndoRequest {
     pub id: i64,
     pub dry_run: bool,
 }
 
 /// Why an edit was turned down.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct Problem {
     pub code: str,
     pub message: str,
@@ -132,13 +130,13 @@ pub struct Problem {
     pub lines: Vec<ZoneError>,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct SignIn {
     pub user: str,
     pub password: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct NewKeyRequest {
     pub name: str,
     /// `hmac-sha256`, `hmac-sha384` or `hmac-sha512`.
@@ -151,31 +149,31 @@ pub struct NewKeyRequest {
     pub secret: Option<str>,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct NewKey {
     pub name: str,
     /// A key file for `nsupdate -k`. It has the secret, which is not shown again.
     pub key_file: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct LimitKeyRequest {
     pub name: str,
     pub allowed: Vec<str>,
     pub transfers: Vec<str>,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct RevokeKeyRequest {
     pub name: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct DynamicHostRequest {
     pub name: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct CopyRequest {
     pub name: str,
     /// The address of the primary, with port 53 unless it says another.
@@ -190,12 +188,12 @@ pub struct SignZoneRequest {
     pub name: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct CopyNameRequest {
     pub name: str,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct NewHost {
     pub name: str,
     /// Not shown again.
@@ -203,7 +201,7 @@ pub struct NewHost {
 }
 
 /// Who the caller is, for the page.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct SessionView {
     /// Whether callers have to sign in.
     pub login: bool,
@@ -213,7 +211,7 @@ pub struct SessionView {
 }
 
 /// What a client asking this question would be told.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct LookupView {
     pub code: str,
     pub authoritative: bool,
@@ -225,7 +223,29 @@ pub struct LookupView {
 @derive(http.Api)
 pub service Admin {
     @http.get(path: "/")
-    fn page() -> http.Response
+    @http.headers(authorization: "Authorization", cookie: "Cookie")
+    fn overview(authorization: Option<str>, cookie: Option<str>, minutes: Option<i64>) -> http.Response
+
+    @http.get(path: "/zones")
+    @http.headers(authorization: "Authorization", cookie: "Cookie")
+    fn zones_page(authorization: Option<str>, cookie: Option<str>) -> http.Response
+
+    /// `known` is the revision that the caller has. If it is still the latest, the answer has no content.
+    @http.get(path: "/zone")
+    @http.headers(authorization: "Authorization", cookie: "Cookie", known: "X-Bloodns-Known")
+    fn zone_page(origin: str, authorization: Option<str>, cookie: Option<str>, known: Option<str>, filter: Option<str>) -> http.Response
+
+    @http.get(path: "/queries")
+    @http.headers(authorization: "Authorization", cookie: "Cookie")
+    fn queries_page(authorization: Option<str>, cookie: Option<str>, name: Option<str>, record_type: Option<str>) -> http.Response
+
+    @http.get(path: "/access")
+    @http.headers(authorization: "Authorization", cookie: "Cookie")
+    fn access_page(authorization: Option<str>, cookie: Option<str>) -> http.Response
+
+    @http.get(path: "/server")
+    @http.headers(authorization: "Authorization", cookie: "Cookie")
+    fn server_page(authorization: Option<str>, cookie: Option<str>) -> http.Response
 
     @http.get(path: "/healthz")
     fn health() -> str
@@ -377,13 +397,37 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
+/// Where routers send updates, empty if they cannot.
+priv fn dyndns_text(info: ServerInfo) -> str { if info.addresses.dyndns is .Some(at) { at.text() } else { "" } }
+
 pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, UpdateKeys, DynamicHosts, CopiedZones, ZoneKeys, Aliases, AdminAccess, std.Log, std.sys.Clock } {
-    fn page() -> http.Response {
-        http.Response.text(200, PAGE.clone())
-            .with_content_type("text/html; charset=utf-8")
-            .with_header("Content-Security-Policy", PAGE_POLICY)
-            .with_header("X-Content-Type-Options", "nosniff")
-            .with_header("Cache-Control", "no-store")
+    fn overview(authorization: Option<str>, cookie: Option<str>, minutes: Option<i64>) -> http.Response {
+        solid.page("Overview", overview_page(info, shell_for(zone_facts(), info, authorization, cookie), std.num.clamp(minutes ?? 60, 1, 10_080)))
+    }
+
+    fn zones_page(authorization: Option<str>, cookie: Option<str>) -> http.Response {
+        let facts = zone_facts()
+        solid.page("Zones", zones_page(facts, shell_for(facts, info, authorization, cookie)))
+    }
+
+    fn zone_page(origin: str, authorization: Option<str>, cookie: Option<str>, known: Option<str>, filter: Option<str>) -> http.Response {
+        let name = Name.parse(origin, Name.root()) ?? return http.Response.error_json(404, "no_zone", "there can be no zone of that name")
+        let facts = zone_facts()
+        if known is .Some(revision) && revision == zone_revision(facts, name.text()) { return http.Response.no_content() }
+        let page = zone_page(facts, shell_for(facts, info, authorization, cookie), name, std.text.trim(filter ?? ""))
+        solid.page("Zone", page, if page.found { 200 } else { 404 })
+    }
+
+    fn queries_page(authorization: Option<str>, cookie: Option<str>, name: Option<str>, record_type: Option<str>) -> http.Response {
+        solid.page("Queries", queries_page(shell_for(zone_facts(), info, authorization, cookie), std.text.trim(name ?? ""), record_type ?? "A"))
+    }
+
+    fn access_page(authorization: Option<str>, cookie: Option<str>) -> http.Response {
+        solid.page("Access", access_page(info, shell_for(zone_facts(), info, authorization, cookie)))
+    }
+
+    fn server_page(authorization: Option<str>, cookie: Option<str>) -> http.Response {
+        solid.page("Server", server_page(info, shell_for(zone_facts(), info, authorization, cookie)))
     }
 
     fn health() -> str { "ok\n" }
@@ -433,7 +477,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             now_ms: std.time.wall_ns() / 1_000_000,
             dns_address: info.addresses.dns.text(),
             admin_address: info.addresses.admin.text(),
-            dyndns_address: if info.addresses.dyndns is .Some(at) { at.text() } else { "" },
+            dyndns_address: dyndns_text(info),
             editable: Zones.is_editable(),
             zone_source: info.zone_source.clone(),
             summary: catalog.with({ c => c.summary() }),
@@ -455,13 +499,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
     fn traffic(minutes: i64) -> TrafficView { Telemetry.traffic(std.time.wall_ns() / 1_000_000, info.started_at_ms, minutes) }
 
     fn lookup(name: str, record_type: str) -> LookupView fails { http.Answered } {
-        let owner = Name.parse(name, Name.root()) catch {
-            e => fail bad_request("bad name: $e"),
-        }
-        let wanted = RecordType.parse(record_type) ?? fail bad_request("unknown record type")
-        let catalog = Zones.current()
-        defer Shared.release(move catalog)
-        catalog.with { c => lookup_view(answer_question(c, owner, wanted, CLASS_IN)) }
+        look_up(name, record_type) catch { Fault { message } => fail bad_request(message) }
     }
 
     fn export(origin: str) -> http.Response fails { std.NotFound } {
@@ -661,7 +699,7 @@ pub layer Admin.HostCheck: http.App needs { http.App } {
 }
 
 /// Refuses callers who have not signed in and carry no token, and changes by a token that may only
-/// read. The page itself and what it needs to sign in hold nothing private.
+/// read. A person who has not signed in gets a page to do that, at the address they asked for.
 pub layer Admin.Login: http.App needs { http.App, AdminAccess } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
@@ -669,6 +707,7 @@ pub layer Admin.Login: http.App needs { http.App, AdminAccess } {
         let path = std.text.from_utf8_lossy(req.path())
         if !is_open_path(path) {
             let .Some(caller) = AdminAccess.identify(req.header("Authorization"), req.header("Cookie")) else {
+                if is_page_path(path) { return solid.page("SignIn", SignInPage { user: "admin" }, 401) }
                 return http.Response.error_json(401, "sign_in", "sign in first, or send a token")
             }
             if !caller.can_write && !(req.method() is .Get | .Head) {
@@ -680,7 +719,18 @@ pub layer Admin.Login: http.App needs { http.App, AdminAccess } {
 }
 
 priv fn is_open_path(path: str) -> bool {
-    path == "/" || path == "/healthz" || path == "/api/session" || path == "/api/sign-in" || path == "/api/sign-out"
+    path == "/healthz" || path == "/api/session" || path == "/api/sign-in" || path == "/api/sign-out"
+}
+
+priv fn is_page_path(path: str) -> bool { !path.starts_with("/api/") && path != "/metrics" }
+
+/// What a client that asks for `name` would be told.
+priv fn look_up(name: str, record_type: str) -> LookupView needs { Zones, Aliases } fails { Fault } {
+    let owner = Name.parse(name, Name.root()) catch { e => fail Fault { message: "bad name: $e" } }
+    let wanted = RecordType.parse(record_type) ?? fail Fault { message: "unknown record type" }
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c => lookup_view(answer_question(c, owner, wanted, CLASS_IN)) }
 }
 
 /// A name that can have an address here.

@@ -2,7 +2,7 @@
 namespace bloodns
 
 /// What the admin interface shows of a signed zone.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct SignedZoneView {
     pub zone: str,
     /// The data of the `DS` record for the parent zone: key tag, algorithm, digest type and digest.

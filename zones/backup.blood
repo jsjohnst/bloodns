@@ -15,7 +15,7 @@ pub struct BackupPlan {
     pub keep: u32,
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct BackupStatus {
     /// Empty when there are no backups.
     pub dir: str,

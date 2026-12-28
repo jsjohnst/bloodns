@@ -5,6 +5,14 @@ priv fn test_info() -> ServerInfo {
     ServerInfo { addresses, zone_source: "zones", started_at_ms: 0 }
 }
 
+priv fn text_of(reply: http.Response) -> str {
+    match reply.body {
+        .Text(text) => text.clone(),
+        .Bytes(bytes) => bytes.to_str() ?? "",
+        _ => "",
+    }
+}
+
 test "the admin interface reports, looks up and reloads" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
@@ -38,15 +46,75 @@ test "a reload needs the header other sites cannot send" {
     }
 }
 
-test "the page is HTML with a content policy" {
+test "a page is HTML with a content policy, and its scripts come from the program" {
     provide { TestHost } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck } {
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, solid.Renderer.Browser, solid.Site(load_web()?, web_options()), Admin.Headers, Admin.HostCheck } {
             let page = http.call(.Get, "/")
             assert page.status == 200 && page.content_type == "text/html; charset=utf-8"
-            assert page.header("Content-Security-Policy") is .Some(_)
+            let policy = page.header("Content-Security-Policy") ?? ""
+            assert policy.contains("script-src 'self'") && !policy.contains("unsafe-inline")
+            assert text_of(page).contains("<title>bloodns</title>") || text_of(page).contains("data-title=\"bloodns\"")
+            for part in std.text.split(text_of(page), "src=\"") {
+                if !part.starts_with("/assets/") { continue }
+                let script = http.call(.Get, [p.clone() for p in std.text.split(part, "\"")][0])
+                assert script.status == 200 && script.content_type.starts_with("text/javascript")
+            }
+            assert http.call(.Get, "/icon.svg").status == 200
             assert http.call(.Get, "/healthz").status == 200
             assert http.call(.Get, "/metrics").content_type.starts_with("text/plain; version=0.0.4")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct PageOf<T> {
+    component: str,
+    props: T,
+}
+
+/// The props of a page, as the web app asks for them.
+priv fn page_props<T: std.Json>(path: str, status: u16 = 200) -> T needs { http.App } fails { std.json.Bad, std.NotFound } {
+    let reply = http.call(.Get, path, "X-Blood-Solid: true")
+    if reply.status != status { fail std.NotFound {} }
+    let page: PageOf<T> = std.json.decode(text_of(reply))?
+    page.props
+}
+
+test "each page gets what it shows" {
+    provide { TestHost } {
+        write_zone("example.com.zone", GOOD_ZONE)?
+        provide { Zones.Directory("zones"), Telemetry.Live, DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login } {
+            let overview: OverviewPage = page_props("/?minutes=99999999")?
+            assert overview.summary.zones == 1 && overview.minutes == 10_080 && overview.shell.problems.is_empty()
+            assert !overview.shell.login && !overview.shell.editable && !overview.shell.has_database
+
+            let zones: ZonesPage = page_props("/zones")?
+            assert zones.zones.len() == 1 && zones.zones[0].status.origin == "example.com." && !zones.zones[0].signed
+
+            let zone: ZonePage = page_props("/zone?origin=example.com")?
+            assert zone.found && zone.record_count == 4 && zone.matching == 4 && zone.records[0].record_type == "SOA"
+            let some: ZonePage = page_props("/zone?origin=EXAMPLE.com&filter=WWW")?
+            assert some.matching == 1 && some.record_count == 4 && some.records[0].name.starts_with("www")
+            // Nothing is sent again to someone who has the latest.
+            assert http.call(.Get, "/zone?origin=example.com", "X-Blood-Solid: true\r\nX-Bloodns-Known: ${zone.revision}").status == 204
+            let gone: ZonePage = page_props("/zone?origin=example.net", 404)?
+            assert !gone.found && gone.records.is_empty()
+
+            let queries: QueriesPage = page_props("/queries?name=www.example.com&record_type=A")?
+            assert queries.answer is .Some(found) && found.answers.len() == 1 && queries.error.is_empty()
+            let wrong: QueriesPage = page_props("/queries?name=www.example.com&record_type=NOPE")?
+            assert wrong.answer is .None && wrong.error == "unknown record type"
+
+            let access: AccessPage = page_props("/access")?
+            assert access.keys.is_empty() && access.dyndns_address.is_empty()
+            let server: ServerPage = page_props("/server")?
+            assert server.dns_address == "127.0.0.1:53"
+
+            write_zone("example.com.zone", "broken")?
+            Zones.reload()?
+            let broken: OverviewPage = page_props("/")?
+            assert broken.shell.problems.len() == 1 && broken.shell.problems[0].link == "/zone?origin=example.com."
         }
     }
 }

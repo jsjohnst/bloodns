@@ -6,7 +6,7 @@ namespace bloodns
 priv const PASSWORD_BYTES: u64 = 16
 
 /// What the admin interface shows of a host.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct HostView {
     pub name: str,
     pub created_at_ms: i64,

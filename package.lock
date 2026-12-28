@@ -13,6 +13,7 @@ Lock {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
       path: "pkg/html"
@@ -55,6 +56,17 @@ Lock {
       hash: "blake3:71475867d16c16313a0f1c44bb218c9dc122c06cdbe75127ba80346b8b6c7c6b"
       path: "pkg/schedule"
       caps: [.Clock]
+    }
+    LockedDep {
+      name: "solid"
+      url: "https://github.com/jsjohnst/blood-solidjs.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "9ccfee7d85d4b3c8ed2b1bbce197b38e8c651527"
+      hash: "blake3:22865850084722a6f820e993e05769364dd157026b397aef57de04f7652b4fde"
+      path: "solid"
+      deps: ["html", "http"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
       name: "sql"

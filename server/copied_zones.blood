@@ -23,7 +23,7 @@ pub struct CopiedZone {
 }
 
 /// What the admin interface shows of one.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct CopiedZoneView {
     pub name: str,
     pub primary: str,
