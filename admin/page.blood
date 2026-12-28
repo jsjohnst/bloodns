@@ -191,7 +191,9 @@ const number = n => n.toLocaleString();
 const time = ms => new Date(ms).toLocaleTimeString();
 const HINTS = {
   A: "192.0.2.80", AAAA: "2001:db8::80", CNAME: "www", DNAME: "other.example.", MX: "10 mail", TXT: "\"some text\"", NS: "ns1",
-  SRV: "0 5 5060 host", CAA: "0 issue \"ca.example.net\"", PTR: "host.example.com.", SOA: "ns1 hostmaster 1 2h 30m 2w 5m", DS: "\\# length hex",
+  SRV: "0 5 5060 host", CAA: "0 issue \"ca.example.net\"", PTR: "host.example.com.", SOA: "ns1 hostmaster 1 2h 30m 2w 5m", DS: "12345 13 2 digest in hex",
+  HTTPS: "1 . alpn=\"h2,h3\"", SVCB: "1 host alpn=\"h2\" port=8443", TLSA: "3 1 1 digest in hex", SSHFP: "4 2 fingerprint in hex",
+  NAPTR: "100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com!\" .",
 };
 const TYPES = Object.keys(HINTS);
 const MOST_ROWS = 500;

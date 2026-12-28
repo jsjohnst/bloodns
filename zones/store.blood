@@ -242,6 +242,15 @@ pub fn seed_store(dir: str, overwrite: bool) -> SeedSummary
             out.kept += 1
             continue
         }
+        // Rows that do not read back as they were would keep the whole zone from loading.
+        check_storable(zone.records()) catch {
+            e => {
+                let error = if e is .Invalid { message } { message.clone() } else { "$e" }
+                out.broken += 1
+                std.Log.error("zone file not imported", [.Str("at", f.file), .Str("error", error)])
+                continue
+            },
+        }
         let next = zone.to_owned()
         let note = ChangeNote { before: .None, by: "zone file ${f.file}", at_ms: f.loaded_at_ms }
         if before.zone(zone.origin) is .Some(old) {
