@@ -1,0 +1,12 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="{{ include.about | escape }}">
+<meta property="og:title" content="{{ include.title | escape }}">
+<meta property="og:description" content="{{ include.about | escape }}">
+<meta property="og:image" content="{{ '/images/overview.webp' | absolute_url }}">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="{{ page.url | absolute_url }}">
+<link rel="icon" href="{{ '/assets/icon.svg' | relative_url }}">
+<link rel="preload" href="{{ '/assets/archivo.woff2' | relative_url }}" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{ '/assets/site.css' | relative_url }}">

@@ -1,0 +1,43 @@
+{%- assign before = nil -%}{%- assign this = nil -%}{%- assign after = nil -%}
+{%- for group in site.data.nav -%}{%- for p in group.pages -%}
+  {%- if this and after == nil -%}{%- assign after = p -%}{%- endif -%}
+  {%- if p.file == page.name -%}{%- assign this = p -%}{%- endif -%}
+  {%- if this == nil -%}{%- assign before = p -%}{%- endif -%}
+{%- endfor -%}{%- endfor -%}
+<!doctype html>
+<html lang="en">
+<head>
+<title>{{ this.title }} - bloodns docs</title>
+{% include head.html title=this.title about=this.about %}
+</head>
+<body>
+{% include top.html %}
+<div class="wide manual">
+  <nav class="side" aria-label="Manual"><details open><summary>All pages</summary>
+    <input id="search" type="search" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off" data-index="{{ '/search.json' | relative_url }}">
+    <ul id="found" hidden></ul>
+    <div id="pages">
+    {%- for group in site.data.nav %}
+    <h2>{{ group.title }}</h2>
+    <ul>
+      {%- for p in group.pages %}
+      <li><a href="{{ p.url | relative_url }}"{% if p.file == page.name %} aria-current="page"{% endif %}>{{ p.title }}</a></li>
+      {%- endfor %}
+    </ul>
+    {%- endfor %}
+    </div>
+  </details></nav>
+  <main class="page" id="main">
+{{ content }}
+    <div class="steps">
+      {% if before %}<a href="{{ before.url | relative_url }}"><span>Before</span>{{ before.title }}</a>{% else %}<i></i>{% endif %}
+      {% if after %}<a href="{{ after.url | relative_url }}"><span>Next</span>{{ after.title }}</a>{% endif %}
+    </div>
+    <p class="edit">Something wrong or missing? <a href="https://github.com/{{ site.repository }}/edit/main/docs/{{ page.name }}">Edit this page</a>.</p>
+  </main>
+  <nav class="here" id="here" aria-label="On this page" hidden></nav>
+</div>
+{% include foot.html %}
+<script src="{{ '/assets/docs.js' | relative_url }}"></script>
+</body>
+</html>

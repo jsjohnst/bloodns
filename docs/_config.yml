@@ -1,0 +1,23 @@
+# The website: https://jsjohnst.github.io/bloodns/
+# GitHub Pages builds it from the Markdown in this directory. _data/nav.yml has the order of the pages.
+title: bloodns
+description: An authoritative DNS server that you can see into, edit in the browser and undo.
+url: https://jsjohnst.github.io
+baseurl: /bloodns
+repository: jsjohnst/bloodns
+theme: null
+markdown: kramdown
+plugins:
+  - jekyll-optional-front-matter
+  - jekyll-relative-links
+  - jekyll-sitemap
+optional_front_matter:
+  remove_originals: true
+relative_links:
+  enabled: true
+defaults:
+  - scope: { path: "", type: pages }
+    values: { layout: doc, permalink: "/docs/:basename/" }
+  - scope: { path: README.md }
+    values: { layout: doc, permalink: /docs/ }
+exclude: [assets/archivo-LICENSE.txt]

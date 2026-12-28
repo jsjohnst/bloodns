@@ -1,0 +1,23 @@
+- title: Start
+  pages:
+    - { file: README.md, title: Overview, url: /docs/, about: What bloodns is, and which way of running it suits you. }
+    - { file: getting-started.md, title: Get started, url: /docs/getting-started/, about: From nothing to a running server with a zone of your own. }
+- title: Use it
+  pages:
+    - { file: zones.md, title: Zone files and records, url: /docs/zones/, about: "The zone file format, every record type, and ALIAS." }
+    - { file: database.md, title: Database and editing, url: /docs/database/, about: "Change zones while the server runs, import them, and undo mistakes." }
+    - { file: dynamic-dns.md, title: Dynamic DNS, url: /docs/dynamic-dns/, about: "Let laptops, scripts and routers update their own addresses." }
+    - { file: secondaries.md, title: Secondaries, url: /docs/secondaries/, about: "Copy zones to other servers, or from them." }
+    - { file: dnssec.md, title: DNSSEC, url: /docs/dnssec/, about: "Sign a zone, keep it signed, and stop safely." }
+- title: Look after it
+  pages:
+    - { file: admin.md, title: Admin page, url: /docs/admin/, about: "What is where, logins, and tokens for programs." }
+    - { file: backups.md, title: Backups, url: /docs/backups/, about: "Scheduled copies, and how to go back to one." }
+    - { file: monitoring.md, title: Monitoring, url: /docs/monitoring/, about: "Charts, Prometheus, alerts and a Grafana dashboard." }
+    - { file: security.md, title: Going public, url: /docs/security/, about: "What to do before strangers can reach the server." }
+    - { file: troubleshooting.md, title: Troubleshooting, url: /docs/troubleshooting/, about: "What an error means and what to do about it." }
+- title: Look it up
+  pages:
+    - { file: options.md, title: Options and signals, url: /docs/options/, about: "Everything on the command line." }
+    - { file: api.md, title: HTTP API, url: /docs/api/, about: "Every endpoint of the admin interface." }
+    - { file: development.md, title: Development, url: /docs/development/, about: "The code, the tests, and where to learn Blood." }

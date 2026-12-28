@@ -1,0 +1,1 @@
+<picture><source srcset="{{ '/images/' | append: include.name | append: '-dark.webp' | relative_url }}" media="(prefers-color-scheme: dark)"><img class="shot" src="{{ '/images/' | append: include.name | append: '.webp' | relative_url }}" alt="{{ include.alt | escape }}"{% if include.name != 'overview' %} loading="lazy"{% endif %}></picture>
