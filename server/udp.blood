@@ -12,7 +12,7 @@ pub struct WaitingUpdate {
 
 /// Answers the updates in the queue, one at a time, until it is closed.
 pub fn serve_updates(socket: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>)
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock }
 {
     loop {
         let next = updates.recv() catch { std.sync.ChannelClosed { .. } => return }
@@ -23,7 +23,7 @@ pub fn serve_updates(socket: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>
 /// Answers datagrams on `socket` until `stop` is cancelled, but puts signed updates in the queue.
 /// Several tasks may share one socket.
 pub fn serve_udp(socket: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     let packet: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_BYTES)
     while !stop.is_cancelled() {
@@ -44,7 +44,7 @@ pub fn serve_udp(socket: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, st
 /// Answers one datagram. A reply that cannot be sent is that client's loss alone: a forged source
 /// address must not slow the server down, so this neither fails nor pauses.
 priv fn answer_datagram(socket: std.os.Fd, client: std.sys.SocketAddr, packet: [u8])
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock }
 {
     let reply = handle_packet(packet, .Some(client), .Udp) ?? return
     let _ = std.sys.Net.send_to(socket, client, reply) catch {

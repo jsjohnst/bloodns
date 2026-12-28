@@ -1,0 +1,59 @@
+namespace bloodns
+
+priv fn client_at(address: str) -> std.sys.SocketAddr fails { std.Malformed } { std.sys.SocketAddr.parse(address)? }
+
+test "a bucket fills at its rate and holds a second's worth" {
+    let b = Bucket { left: 2000, at_ms: 1000 }
+    assert take(mut b, 2, 1000) && take(mut b, 2, 1000) && !take(mut b, 2, 1000)
+    assert !take(mut b, 2, 1499) && take(mut b, 2, 1500) && !take(mut b, 2, 1500)
+    assert take(mut b, 2, 90_000) && take(mut b, 2, 90_000) && !take(mut b, 2, 90_000)
+    // A clock that jumps back gives nothing away.
+    assert !take(mut b, 2, 0)
+}
+
+test "networks are told apart, and their members are not" {
+    let same = [("192.0.2.1:5", "192.0.2.254:6"), ("[2001:db8:0:1::1]:5", "[2001:db8:0:2::9]:5"), ("192.0.2.1:5", "[::ffff:192.0.2.7]:5")]
+    for (a, b) in same { assert network_of(client_at(a)?) == network_of(client_at(b)?) }
+    for (a, b) in [("192.0.2.1:5", "192.0.3.1:5"), ("[2001:db8:0:1::1]:5", "[2001:db8:0:100::1]:5")] {
+        assert network_of(client_at(a)?) != network_of(client_at(b)?)
+    }
+}
+
+test "the same reply is limited before others, and all of them in the end" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        provide { ReplyLimit.PerNetwork(5) } {
+            let client = client_at("192.0.2.1:5")?
+            for _ in 0..5 { assert ReplyLimit.judge(client, "a") is .Send }
+            assert ReplyLimit.judge(client_at("192.0.2.9:7")?, "a") is .Truncate
+            assert ReplyLimit.judge(client, "a") is .Drop
+            assert ReplyLimit.judge(client, "a") is .Truncate
+            assert ReplyLimit.judge(client, "b") is .Send
+            assert ReplyLimit.judge(client_at("192.0.3.1:5")?, "a") is .Send
+            let sent: u64 = 0
+            for i in 0..200 { if ReplyLimit.judge(client, "name $i") is .Send { sent += 1 } }
+            assert sent <= 41 && sent >= 35
+        }
+    }
+}
+
+test "a client over the limit gets a truncated reply or none" {
+    provide { TestHost } {
+        write_zone("example.com.zone", "$GOOD_ZONE*.wild A 192.0.2.7\n")?
+        provide { Zones.Directory("zones"), Telemetry.Live, ReplyLimit.PerNetwork(1) } {
+            let client: Option<std.sys.SocketAddr> = .Some(client_at("192.0.2.1:5")?)
+            let packet = test_query("www.example.com.", .A)?
+            let full = handle_packet(packet, client, .Udp) ?? []
+            assert full.len() > packet.len()
+            let cut = handle_packet(packet, client, .Udp) ?? []
+            assert cut.len() == packet.len() && cut[2] & 0x02 != 0 && cut.view_of()[4..12].eq([0, 1, 0, 0, 0, 0, 0, 0])
+            assert cut.view_of()[12..].eq(packet.view_of()[12..])
+            assert handle_packet(packet, client, .Udp) is .None
+            assert Telemetry.totals().limited == 2 && Telemetry.totals().truncated == 1
+            for _ in 0..5 { assert handle_packet(packet, client, .Tcp) == .Some(full.clone()) }
+            // Made-up names count as one reply.
+            assert (handle_packet(test_query("x1.example.com.", .A)?, client, .Udp) ?? [])[2] & 0x02 == 0
+            assert handle_packet(test_query("x2.example.com.", .A)?, client, .Udp) != handle_packet(test_query("x3.example.com.", .A)?, client, .Tcp)
+            assert Telemetry.totals().limited == 3
+        }
+    }
+}

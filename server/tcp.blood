@@ -10,7 +10,7 @@ priv const CONNECTION_SECONDS: i64 = 5
 /// Accepts connections on `listener`, one at a time, until `stop` is cancelled. The number of tasks
 /// running this is the number of clients served at once.
 pub fn serve_tcp(listener: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+    needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 {
     while !stop.is_cancelled() {
         try {
@@ -29,7 +29,7 @@ priv enum Hangup { Closed, Ignored }
 
 /// Answers `client` until it hangs up, goes quiet, sends something that is not a query or has had its
 /// time.
-priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     let reason: str = try {
         with_timeout(std.time.seconds(CONNECTION_SECONDS)) { converse(client)? }
         "out of time"
@@ -43,7 +43,7 @@ priv fn serve_client(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, st
 }
 
 /// Answers query after query until something ends the conversation.
-priv fn converse(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+priv fn converse(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
     fails { Hangup, std.tasks.Timeout, std.sys.IoError }
 {
     loop {
@@ -52,7 +52,7 @@ priv fn converse(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, std.Lo
 }
 
 /// Reads one query and writes its reply.
-pub fn exchange(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Net, std.sys.Clock } fails { Hangup, std.sys.IoError } {
+pub fn exchange(client: std.os.Fd) needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Net, std.sys.Clock } fails { Hangup, std.sys.IoError } {
     let message: std.bytes.Bytes = std.bytes.Bytes.new()
     read_exactly(client, mut message, 2)?
     let length = (message.view_of()[0].to_u64() << 8) | message.view_of()[1].to_u64()

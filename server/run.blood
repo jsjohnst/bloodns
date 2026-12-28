@@ -85,7 +85,7 @@ priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
 /// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
 pub fn run(addresses: Addresses)
     needs {
-        Zones, Telemetry, UpdateKeys, AdminAccess, http.App, std.Log, std.tasks.Tasks,
+        Zones, Telemetry, UpdateKeys, ReplyLimit, AdminAccess, http.App, std.Log, std.tasks.Tasks,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
     }
     fails { std.sys.IoError }
@@ -132,7 +132,7 @@ pub fn run(addresses: Addresses)
 /// Answers DNS on both sockets until `stop` is cancelled. Updates that came over UDP have a worker of
 /// their own, because each waits for the one before to be saved, and queries must not.
 priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Clock }
 {
     let updates: std.sync.Channel<WaitingUpdate> = std.sync.Channel.new(MAX_WAITING_UPDATES)
     defer std.sync.Channel.release(move updates)
@@ -180,7 +180,7 @@ priv fn obey_signals(signals: std.sys.SignalWatcher) needs { Zones, Telemetry, U
             .Some(.Usr1) => {
                 let t = Telemetry.totals()
                 std.Log.info("totals", [
-                    .Uint("udp", t.udp), .Uint("tcp", t.tcp), .Uint("ignored", t.ignored),
+                    .Uint("udp", t.udp), .Uint("tcp", t.tcp), .Uint("ignored", t.ignored), .Uint("limited", t.limited),
                     .Uint("truncated", t.truncated), .Uint("reloads", t.reloads),
                 ])
             },

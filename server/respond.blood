@@ -3,14 +3,18 @@ namespace bloodns
 
 /// What became of a packet.
 pub enum Outcome {
-    /// Nothing was sent back.
+    /// Not a query, so nothing was sent back.
     Ignored,
+    /// The client has had enough replies.
+    Limited,
     Replied {
         bytes: Vec<u8>,
         code: ResponseCode,
         truncated: bool,
         /// The question, unless the packet was too broken to hold one.
         asked: Option<(Name, RecordType)>,
+        /// A key this server knows signed the packet, so the client is who it says.
+        signed: bool,
     },
 }
 
@@ -18,17 +22,17 @@ pub fn respond(catalog: Catalog, packet: [u8], transport: Transport) -> Outcome 
     let query = read_query(packet) catch {
         Rejected.Ignore => return .Ignored,
         Rejected.Refuse { header, code } =>
-            return .Replied { bytes: write_refusal(header, code), code, truncated: false, asked: .None },
+            return .Replied { bytes: write_refusal(header, code), code, truncated: false, asked: .None, signed: false },
     }
     let asked: Option<(Name, RecordType)> = .Some((query.question.name.clone(), query.question.record_type))
     let .Some(tsig) = query.tsig else {
         let (reply, code) = answer_and_write(catalog, query, transport)
-        return .Replied { bytes: reply.bytes, code, truncated: reply.truncated, asked }
+        return .Replied { bytes: reply.bytes, code, truncated: reply.truncated, asked, signed: false }
     }
     let least = HEADER_BYTES + query.question.wire.len() + tsig.reply_bytes() + if query.edns is .Some(_) { OPT_BYTES } else { 0 }
     if least > reply_limit(query.edns, transport) {
         // Names this long leave no room for even an empty signed reply.
-        return .Replied { bytes: write_refusal(query.header, .FormatError), code: .FormatError, truncated: false, asked }
+        return .Replied { bytes: write_refusal(query.header, .FormatError), code: .FormatError, truncated: false, asked, signed: false }
     }
     let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
     let key = UpdateKeys.find(tsig.key)
@@ -40,7 +44,7 @@ pub fn respond(catalog: Catalog, packet: [u8], transport: Transport) -> Outcome 
     }
     let signed: std.bytes.Bytes = std.bytes.Bytes.from_vec(reply.bytes.clone())
     sign_reply(mut signed, tsig, key, fault, now)
-    .Replied { bytes: signed.into_vec(), code, truncated: reply.truncated, asked }
+    .Replied { bytes: signed.into_vec(), code, truncated: reply.truncated, asked, signed: fault is .None }
 }
 
 /// Answers `query`, with the code the reply ended up with.
@@ -68,9 +72,28 @@ pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, cl
     }
 }
 
-/// Answers `packet`, a query or a dynamic update, and records it for the admin interface.
+/// Answers a query, unless [[ReplyLimit]] holds the reply back.
+priv fn respond_within_limit(catalog: Catalog, packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Outcome
+    needs { UpdateKeys, ReplyLimit, Telemetry, std.sys.Clock }
+{
+    let outcome = respond(catalog, packet, transport)
+    let .Some(address) = client else { return outcome }
+    if transport is .Udp && outcome is .Replied { bytes, code, asked, signed, .. } && !signed {
+        let verdict = ReplyLimit.judge(address, describe_reply(catalog, asked, code, bytes))
+        if verdict is .Send { return outcome }
+        Telemetry.limited()
+        if verdict is .Truncate && asked is .Some((name, record_type)) {
+            return .Replied { bytes: cut_reply(bytes, name), code, truncated: true, asked: .Some((name.clone(), record_type)), signed: false }
+        }
+        return .Limited
+    }
+    outcome
+}
+
+/// Answers `packet`, a query or a dynamic update, and records it for the admin interface. No reply comes
+/// back if there is none to give, or if the client has had enough of them.
 pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Option<Vec<u8>>
-    needs { Zones, Telemetry, UpdateKeys, std.Log, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, ReplyLimit, std.Log, std.sys.Clock }
 {
     let started = std.sys.Clock.now()
     let from: Option<str> = if client is .Some(address) { .Some(address.text()) } else { .None }
@@ -80,12 +103,13 @@ pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport
     } else {
         let catalog = Zones.current()
         defer Shared.release(move catalog)
-        match move catalog.with({ c => respond(c, packet, transport) }) {
+        match move catalog.with({ c => respond_within_limit(c, packet, client, transport) }) {
             .Ignored => {
                 Telemetry.ignored()
                 return .None
             },
-            .Replied { bytes, code, truncated, asked } => {
+            .Limited => return .None,
+            .Replied { bytes, code, truncated, asked, .. } => {
                 let (name, record_type) = match asked {
                     .Some((name, record_type)) => (name.text(), record_type.text()),
                     .None => ("", ""),
