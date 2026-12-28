@@ -14,6 +14,12 @@ pub struct Options {
     overwrite: bool,
     @cli.Command(help: "leave PTR records alone when addresses in the database change")
     no_reverse: bool,
+    @cli.Command(value_name: "DIR", help: "back up every zone to zone files in this directory")
+    backup_dir: Option<str>,
+    @cli.Command(default: "1d", value_name: "TIME", help: "time between backups, such as 12h")
+    backup_every: str,
+    @cli.Command(default: "14", value_name: "N", help: "how many backups to keep")
+    backup_keep: u32,
     @cli.Command(value_name: "FILE", help: "accept dynamic updates signed with the TSIG keys in this file")
     update_keys: Option<str>,
     @cli.Command(default: "127.0.0.1:5300", value_name: "ADDR", help: "address for DNS over UDP and TCP")
@@ -68,15 +74,23 @@ priv fn import_files(options: Options) needs { sql.Db, std.sys.Fs, std.sys.Clock
     ])
 }
 
+priv fn backup_plan(options: Options) -> Option<BackupPlan> fails { Stop } {
+    let .Some(dir) = options.backup_dir else { return .None }
+    let every_seconds = parse_ttl(options.backup_every) ?? fail Stop { message: "--backup-every needs a time such as 12h or 1d, not `${options.backup_every}`" }
+    if every_seconds < 60 { fail Stop { message: "--backup-every needs at least a minute" } }
+    if options.backup_keep == 0 { fail Stop { message: "--backup-keep needs at least 1" } }
+    .Some(BackupPlan { dir: dir.clone(), every_seconds, keep: options.backup_keep })
+}
+
 /// Serves the zones in the SQLite database at `path`.
-priv fn serve_database(path: str, options: Options, info: ServerInfo)
+priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, info: ServerInfo)
     needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, SeenUpdates, ReplyLimit, AdminAccess }
     fails { sql.Error, std.sys.IoError }
 {
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { Zones.Database(!options.no_reverse), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { Zones.Database(!options.no_reverse), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
     }
 }
 
@@ -85,11 +99,12 @@ priv fn serve(options: Options, info: ServerInfo)
     needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, UpdateKeys, SeenUpdates, ReplyLimit, AdminAccess }
     fails { Stop, std.sys.IoError }
 {
+    let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { Zones.Directory(options.zones), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { Zones.Directory(options.zones), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
         return
     }
-    try { serve_database(path, options, info)? } catch {
+    try { serve_database(path, options, plan, info)? } catch {
         std.sys.IoError { path, kind } => fail Stop { message: "$path: $kind" },
         sql.Error.Connection => fail Stop {
             message: "database $path cannot be opened: is its directory writable, and is the file an SQLite database?",

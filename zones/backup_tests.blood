@@ -1,0 +1,93 @@
+namespace bloodns
+
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn test_plan(keep: u32) -> BackupPlan { BackupPlan { dir: "backups", every_seconds: 86400, keep } }
+
+test "backups are made when something changed, read back, and thinned out" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        provide { Zones.Database(true) } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let odd = Name.parse("64/26.2.0.192.in-addr.arpa.", Name.root())?
+            let _ = Zones.edit(odd, .Import { records: read_records("$$TTL 60\n@ SOA ns.example.com. . 1 2 3 4 5\n@ NS ns.example.com.\n", odd)?, replace: true }, false, "test")?
+            std.sys.Fs.make_dir_all("backups/mine")?
+            assert make_backup(test_plan(2), DAY_MS)?.0 == "1970-01-02T000000Z"
+            assert make_backup(test_plan(2), 2 * DAY_MS)?.0 == "1970-01-02T000000Z"
+            let before = stored_texts()?
+            for day in [3i64, 4, 5] {
+                let _ = Zones.edit(example()?, .Change { remove: [], add: [line("day$day 60 A 192.0.2.3")?] }, false, "test")?
+                assert make_backup(test_plan(2), day * DAY_MS)?.0 == "1970-01-0${day + 1}T000000Z"
+            }
+            assert list_backups("backups")? == ["1970-01-06T000000Z", "1970-01-05T000000Z"]
+            // What is not ours stays.
+            assert std.sys.Fs.exists("backups/mine")? && !std.sys.Fs.exists("backups/.partial")?
+
+            // A backup can be put back.
+            let _ = Zones.edit(example()?, .Delete, false, "test")?
+            assert seed_store("backups/1970-01-05T000000Z", true)?.added == 1
+            let _ = Zones.reload()?
+            let after = [t.clone() for t in stored_texts()? if !t.contains(" SOA ") && !t.contains("day")]
+            assert after == [t.clone() for t in before if !t.contains(" SOA ")]
+        }
+    }
+}
+
+test "the schedule goes by the last backup, and reports failures" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        provide { Zones.Database(true), Backups.Scheduled(.Some(test_plan(2))) } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            // One made by an earlier run, not long ago.
+            std.sys.Fs.make_dir_all("backups/${backup_name(std.time.wall_ns() / 1_000_000)}")?
+            Backups.make_if_due()
+            assert Backups.status().copies.len() == 1
+            // One from the future, after a wrong clock, does not count.
+            std.sys.Fs.remove_tree("backups")?
+            std.sys.Fs.make_dir_all("backups/2999-01-01T000000Z")?
+            Backups.make_if_due()
+            let status = Backups.status()
+            assert status.copies.len() == 2 && status.error is .None
+            assert Telemetry.prometheus().contains(r#"bloodns_backups_total{result="ok"} 1"#)
+
+            std.sys.Fs.remove_tree("backups")?
+            std.sys.write_text("backups", "in the way")?
+            assert (try Backups.make()) is .Err(_)
+            assert Backups.status().error is .Some(_)
+        }
+        provide { Backups.Off } { assert (try Backups.make()) is .Err(_) }
+    }
+}
+
+test "only our own names are taken for backups" {
+    assert is_backup_name("2026-12-28T030000Z")
+    for name in ["2026-12-28", "2026-12-28T030000z", "2026-12-28T0300x0Z", "important-notes-xx", ""] { assert !is_backup_name(name) }
+    assert zone_file_name(example()?) == "example.com.zone"
+    assert zone_file_name(Name.parse("64/26.2.0.192.in-addr.arpa.", Name.root())?).starts_with("zone-")
+}
+
+test "the last backup of a zone that does not load is kept, and the root zone has a backup too" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        provide { Zones.Database(true) } {
+            let _ = import_zone(EVERY_TYPE, true)?
+            let other = Name.parse("u.test.", Name.root())?
+            let _ = Zones.edit(other, .Import { records: read_records("$$TTL 60\n@ SOA ns.u.test. . 1 2 3 4 5\n@ NS ns.u.test.\nns A 192.0.2.1\n", other)?, replace: true }, false, "test")?
+            assert make_backup(test_plan(2), DAY_MS)?.1.is_empty()
+            // Two in one second get two names.
+            let _ = Zones.edit(example()?, .Change { remove: [], add: [line("soon 60 A 192.0.2.3")?] }, false, "test")?
+            assert make_backup(test_plan(2), DAY_MS)?.0 == "1970-01-02T000001Z"
+        }
+        let _ = sql"UPDATE records SET data = 'nope' WHERE owner = 'ns.u.test.'".exec()?
+        provide { Zones.Database(true) } {
+            for day in [3i64, 4, 5] {
+                let _ = Zones.edit(example()?, .Change { remove: [], add: [line("day$day 60 A 192.0.2.3")?] }, false, "test")?
+                assert make_backup(test_plan(2), day * DAY_MS)?.1 == ["u.test."]
+            }
+            assert list_backups("backups")? == ["1970-01-06T000000Z", "1970-01-05T000000Z", "1970-01-02T000001Z"]
+        }
+        std.sys.Fs.make_dir_all("zones")?
+        std.sys.write_text("zones/root.zone", "$$ORIGIN .\n$$TTL 60\n@ SOA ns.example. . 1 2 3 4 5\n@ NS ns.example.\n")?
+        provide { Zones.Directory("zones") } { assert make_backup(test_plan(2), 9 * DAY_MS)?.0 == "1970-01-10T000000Z" }
+    }
+}

@@ -153,6 +153,10 @@ pre.diff { margin: 0; font: .85rem/1.5 var(--mono); white-space: pre-wrap; overf
     </table></div>
     <p><button id="changes-older" hidden>Show older</button></p>
   </section>
+  <section id="backups-section" hidden>
+    <div class="row"><h2>Backups</h2><span class="grow"></span><button id="backup-now">Back up now</button></div>
+    <dl class="facts setup" id="backups"></dl>
+  </section>
   <section>
     <h2>Look up a name</h2>
     <form id="lookup">
@@ -282,6 +286,12 @@ function showStatus(s) {
   ]);
   facts($("codes"), t.codes.map(c => [c.code, number(c.count)]));
   facts($("setup"), [["DNS", s.dns_address], ["Admin", s.admin_address], ["Zones from", s.zone_source], ["Started", new Date(s.started_at_ms).toLocaleString()]]);
+  const b = s.backups;
+  $("backups-section").hidden = !b.dir;
+  facts($("backups"), [
+    ["Directory", b.dir], ["Every", duration(b.every_seconds * 1000)], ["Copies", `${b.copies.length}, at most ${b.keep}`], ["Latest", b.copies[0] || "none yet"],
+    ["Up to date at", b.checked_at_ms ? new Date(b.checked_at_ms).toLocaleString() : "not checked yet"], ...(b.error ? [["Latest try failed", b.error, "bad"]] : []), ...(b.missing.length ? [["Lacks, did not load", b.missing.join(", "), "bad"]] : []),
+  ]);
   fill($("zones"), s.zones.map(z => {
     let name = "not loaded";
     if (z.origin) {
@@ -473,7 +483,7 @@ function showSignIn(needed) {
     queries = [];
     Object.assign(changes, { zone: "", list: [], more: false, key: "" });
     notify("");
-    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names"]) $(id).replaceChildren();
+    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names", "backups"]) $(id).replaceChildren();
     $("lookup-result").hidden = true;
     $("import").reset();
     $("import-message").textContent = "";
@@ -575,6 +585,11 @@ $("import").onsubmit = async event => {
     message.textContent = e.message;
     message.className = "message bad";
   }
+};
+$("backup-now").onclick = async () => {
+  try { notify("Backed up as " + (await post("/api/backup", {})).name, "good"); }
+  catch (e) { notify("Not backed up: " + e.message, "bad"); }
+  refresh();
 };
 $("filter").oninput = showQueries;
 $("lookup").elements.record_type.append(...[...TYPES, "ANY"].map(t => new Option(t)));

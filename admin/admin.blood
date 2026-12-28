@@ -34,6 +34,7 @@ pub struct ServerStatus {
     pub editable: bool,
     pub summary: CatalogSummary,
     pub totals: Totals,
+    pub backups: BackupStatus,
     pub zones: Vec<ZoneStatus>,
 }
 
@@ -97,6 +98,11 @@ pub struct ChangeDetail {
     /// Always empty for a new zone.
     pub added: Vec<RecordView>,
     pub removed: Vec<RecordView>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BackupMade {
+    pub name: str,
 }
 
 @derive(std.Json, Copy, Eq, Show)
@@ -204,6 +210,11 @@ pub service Admin {
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn delete_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ZoneRequest) -> EditSummary fails { http.Answered }
 
+    /// Backs the zones up now: the name of the backup.
+    @http.post(path: "/api/backup")
+    @http.headers(_requested_by: "X-Requested-By")
+    fn backup(_requested_by: str) -> BackupMade fails { http.Answered }
+
     /// Another site's page cannot send the header without a CORS preflight, which this server never
     /// grants. [[Admin.HostCheck]] stops a site that passes itself off as this one.
     @http.post(path: "/api/reload")
@@ -218,7 +229,7 @@ pub struct ServerInfo {
     pub started_at_ms: i64,
 }
 
-pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, AdminAccess, std.Log, std.sys.Clock } {
+pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups, AdminAccess, std.Log, std.sys.Clock } {
     fn page() -> http.Response {
         http.Response.text(200, PAGE.clone())
             .with_content_type("text/html; charset=utf-8")
@@ -272,6 +283,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, AdminAcc
             zone_source: info.zone_source.clone(),
             summary: catalog.with({ c => c.summary() }),
             totals: Telemetry.totals(),
+            backups: Backups.status(),
             zones: catalog.with({ c => c.files.map { f => zone_status(f) } }),
         }
     }
@@ -299,7 +311,8 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, AdminAcc
         let name = Name.parse(origin, Name.root()) ?? fail std.NotFound {}
         let catalog = Zones.current()
         defer Shared.release(move catalog)
-        let lines = catalog.with({ c => zone_lines(c, name) }) ?? fail std.NotFound {}
+        let lines: Vec<str> = catalog.with { c => if c.zone(name) is .Some(zone) { zone_lines(zone) } else { [] } }
+        if lines.is_empty() { fail std.NotFound {} }
         http.Response.text(200, std.text.join(lines, "\n"))
     }
 
@@ -337,6 +350,10 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, AdminAcc
 
     fn delete_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ZoneRequest) -> EditSummary fails { http.Answered } {
         change_zone(read_origin(request.origin)?, .Delete, false, caller_name(authorization, cookie))?
+    }
+
+    fn backup(_requested_by: str) -> BackupMade fails { http.Answered } {
+        BackupMade { name: Backups.make() catch { StoreError { message } => fail problem(500, "backup", message, []) } }
     }
 
     fn reload(_requested_by: str, authorization: Option<str>, cookie: Option<str>) -> CatalogSummary fails { http.Answered } {
@@ -442,17 +459,6 @@ priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool, caller: str) ->
         EditError.Storage { message } => fail problem(500, "storage", message, []),
         EditError.Unmet(code) => fail problem(409, "unmet", code.text(), []),
     }
-}
-
-/// The zone at `origin` as zone file text, the SOA first.
-priv fn zone_lines(catalog: Catalog, origin: Name) -> Option<Vec<str>> {
-    let .Some(zone) = catalog.zone(origin) else { return .None }
-    let lines: Vec<str> = ["$$ORIGIN $origin"]
-    let records = zone.records()
-    for r in records { if r.data is .Soa(_) { lines.push(r.text()) } }
-    for r in records { if !(r.data is .Soa(_)) { lines.push(r.text()) } }
-    lines.push("")
-    .Some(lines)
 }
 
 priv fn zone_status(f: ZoneFile) -> ZoneStatus {
