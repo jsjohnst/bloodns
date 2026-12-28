@@ -46,6 +46,20 @@ With `BADKEY`, the server has no key of that name and algorithm; with `BADSIG`, 
 
 It was not signed, the key may not change that name, or the change would break the zone. The log says which.
 
+## A node does not connect
+
+Its log says why, and so does the log of the manager:
+
+| Log of the node | Cause |
+| --- | --- |
+| `cannot connect` | wrong address, a firewall, or no manager there: is it started with `--fleet`, on an address that others can reach? |
+| `the manager hung up` | the manager does not know this key. Was the node removed on the Fleet page, or the database replaced? Its log says `there is no node` or `it has a wrong key`. Or the versions are too far apart |
+| `the name ... cannot be looked up` | the node's machine has no working resolver. Use the address of the manager |
+
+## A node answers `SERVFAIL` for everything
+
+It has not reached the manager since it started, or not for longer than its zones may be served without. See [When something fails](fleet.md#when-something-fails).
+
 ## `container run` says the name exists
 
 Run `container start bloodns` to start it as it was, or remove it with `container stop bloodns` and `container rm bloodns`. The volume with the database stays.

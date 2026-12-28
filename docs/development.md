@@ -8,6 +8,7 @@
 | `zones/` | the zone file parser, answering from a zone, editing, and the set of zones, from files or the database |
 | `dnssec/` | keys, signatures and the proofs that a name does not exist |
 | `server/` | the UDP and TCP servers, dynamic updates, metrics and signals |
+| `fleet/` | the manager and the nodes of a fleet, and the encrypted connection between them |
 | `monitoring/` | files for Prometheus and Grafana |
 | `admin/` | the admin API, and what each page of the web interface shows |
 | `web/` | the pages of the web interface, in TypeScript |
@@ -22,7 +23,7 @@ blood check
 blood lint
 ```
 
-GitHub runs these on every pull request, and then builds the server and tries it with `scripts/smoke-test.sh`. To do the same here, run `scripts/smoke-test.sh build/bloodns` after a build.
+GitHub runs these on every pull request, and then builds the server and tries it in all three modes with `scripts/smoke-test.sh`. To do the same here, run `scripts/smoke-test.sh build/bloodns` after a build.
 
 [`AGENTS.md`](https://github.com/jsjohnst/bloodns/blob/main/AGENTS.md) has the same advice for coding agents.
 
@@ -36,7 +37,7 @@ fn server_page(authorization: Option<str>, cookie: Option<str>) -> http.Response
 }
 ```
 
-An open page asks for its own address again every two seconds and redraws what is different. Changes go through the [HTTP API](api.md), like those of any other client.
+An open page asks for its own address again every two seconds, or every second on the Fleet page, and redraws what is different. Changes go through the [HTTP API](api.md), like those of any other client.
 
 After you change something in `web/`, or a struct that a page shows, build the pages. This needs Node.js 22.12 or newer:
 
@@ -49,6 +50,16 @@ It writes the TypeScript types to `web/src/props.ts` and the built files to `adm
 - Solid here is version 2, which differs a lot from 1. Read `web/node_modules/solid-js/CHEATSHEET.md` first.
 - Pages are rendered in the browser only. blood-solidjs can also render them in the server, but a fault in its JavaScript engine would then stop DNS as well.
 - The server's `Content-Security-Policy` refuses inline scripts and styles, so don't write a fixed `style` attribute.
+
+## How a fleet stays in step
+
+`fleet/` is small enough to read in one go:
+
+- `noise.blood` is the encryption, tested with published vectors, and `link.blood` cuts messages into encrypted frames.
+- `sync.blood` says what is sent: whole zones at first, and then the records that went in and out. The node puts all changes of one round in force at once. Each zone comes with a digest of the result; if a node ends up with something else, it hangs up, calls again and gets that zone whole.
+- `manager.blood` waits for the next set of zones, sends each node what is new to it, and waits for it to say that it serves them. If a node is slow, several changes become one round.
+- `node.blood` calls the manager, serves the zones it got, and drops those that have expired.
+- `fleet.blood` keeps the keys in the database and the latest report of each node in memory.
 
 ## This manual
 

@@ -9,6 +9,7 @@
     - { file: dynamic-dns.md, title: Dynamic DNS, url: /docs/dynamic-dns/, about: "Let laptops, scripts and routers update their own addresses." }
     - { file: secondaries.md, title: Secondaries, url: /docs/secondaries/, about: "Copy zones to other servers, or from them." }
     - { file: dnssec.md, title: DNSSEC, url: /docs/dnssec/, about: "Sign a zone, keep it signed, and stop safely." }
+    - { file: fleet.md, title: Run a fleet, url: /docs/fleet/, about: "One manager and several DNS servers that answer from memory: setting up, watching and updating them." }
 - title: Look after it
   pages:
     - { file: admin.md, title: Admin page, url: /docs/admin/, about: "What is where, logins, and tokens for programs." }

@@ -2,6 +2,8 @@
 
 At the end of this page you have a server with a zone of your own, which you can edit in the browser. It takes about ten minutes, most of which is the build.
 
+This sets up one server with a database, which the manual calls [Live](README.md#three-ways-to-run-it). You can turn it into the manager of [several servers](fleet.md) later.
+
 There is no download yet, so you build bloodns from its source: [in a container](#in-a-container), where you need nothing else, or [directly on your machine](#directly-on-your-machine).
 
 > **Early software.** Blood, the language, says that it is [not ready for production](https://github.com/anomalyco/blood#readme), and bloodns is young too. Use it to learn, at home or in a lab, and not yet for a domain that you depend on.
@@ -85,7 +87,7 @@ Each change is listed under **Changes** at the bottom of the page. Choose **Undo
 
 ## Start from zone files
 
-If you have zone files already, or want to keep your zones in Git, start the server with the directory they are in. Try it with the examples:
+If you have zone files already, or want to keep your zones in Git, start the server with the directory they are in. This is Static mode: there is no database, and the web interface shows your zones but does not edit them. Try it with the examples:
 
 ```sh
 ./build/bloodns --zones examples/zones
@@ -181,3 +183,4 @@ To [go back to a backup](backups.md#go-back-to-a-backup), run the server once wi
 - [Add a login](admin.md#login). Without one, whoever reaches the admin page can change your zones.
 - [Back up the zones](backups.md).
 - [Going public](security.md), before you point a real domain at the server.
+- [Run a fleet](fleet.md), when one server is not enough.

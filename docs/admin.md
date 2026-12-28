@@ -7,10 +7,11 @@ The admin page is at <http://127.0.0.1:8053> unless `--admin` says otherwise.
 | **Overview** | anything that needs attention, the totals, and charts of the traffic for up to a week |
 | **Zones** | every zone, with buttons to make, import or copy one, and the latest changes. Choose a zone for its records, its signing and its history |
 | **Queries** | what a client would be told about a name, and the last 200 questions with their answers |
+| **Fleet** | with `--fleet`: every node and how it is doing, refreshed each second. See [Run a fleet](fleet.md#watch-it) |
 | **Access** | keys for programs and other servers, and passwords for routers |
 | **Server** | the setup, a button that reloads it, and the backups |
 
-Without `--db`, you can look at everything and reload, but not edit.
+Without `--db`, in Static mode, you can look at everything and reload, but not edit. The pages keep themselves up to date while they are open. In a fleet, only the manager has this page, and its numbers cover all nodes.
 
 ![The Zones page: three zones, of which one is signed and one is copied from another server](images/zones.webp)
 

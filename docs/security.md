@@ -9,7 +9,7 @@ bloodns listens only on your own machine until you say otherwise. This page is a
 1. **Serve port 53.** Start with `--listen 0.0.0.0:53`, or publish a container with `-p 53:5300/udp -p 53:5300/tcp`. Both protocols are needed.
 2. **Keep the admin interface closed.** Leave it on `127.0.0.1`, [add a login](admin.md#login) all the same, and [use a tunnel](admin.md#from-another-machine). In a container, publish its port on `127.0.0.1` only. Other containers on the same network, and the machine itself, can still reach it at the container's own address.
 3. **Set up [backups](backups.md)** to another disk or machine.
-4. **Have a second server.** Registrars usually ask for two, and a domain with one is gone when that one is. See [Secondaries](secondaries.md).
+4. **Have a second server.** Registrars usually ask for two, and a domain with one is gone when that one is. Run a [fleet](fleet.md), or let another server [copy your zones](secondaries.md).
 5. **Put a firewall in front**, for the reasons below.
 6. **Check from outside**, for example from a phone network: `dig @YOUR-ADDRESS example.com SOA`.
 7. Then give the names and addresses of your servers to the registrar of the domain.
@@ -27,6 +27,10 @@ The log, the admin page and `bloodns_limited_responses_total` show when this hap
 ## TCP
 
 TCP serves 64 clients at once and closes each connection after 5 seconds, or 2 without a query. Only a client that may copy a zone gets longer: 10 minutes, as long as it keeps reading. There is no limit per client address over TCP, so a determined client can still crowd out others there. Put a firewall in front of a public server.
+
+## Fleets
+
+The connections between a manager and its nodes are encrypted, and each node has a key of its own. [How the connection is protected](fleet.md#how-the-connection-is-protected) says what that covers, and why the manager's port should be open to the nodes only.
 
 ## What other people can learn
 

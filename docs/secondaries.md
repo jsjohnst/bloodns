@@ -1,6 +1,8 @@
 # Secondaries
 
-A secondary is another name server with a copy of a zone, so that the zone survives the loss of one server. bloodns can be either side: [the primary](#let-other-servers-copy-your-zones), which others copy from, or [the secondary](#copy-zones-from-another-server), which copies.
+A secondary is another name server with a copy of a zone, so that the zone survives the loss of one server. This is the standard way to do it, and works with servers of any make. If all of yours run bloodns, a [fleet](fleet.md) is less work: new zones reach every node by themselves, and you see all of them in one place.
+
+ bloodns can be either side: [the primary](#let-other-servers-copy-your-zones), which others copy from, or [the secondary](#copy-zones-from-another-server), which copies.
 
 ## Let other servers copy your zones
 
