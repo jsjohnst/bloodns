@@ -3,14 +3,14 @@ namespace bloodns
 priv const GOOD_ZONE: str = "$$TTL 60\n@ SOA ns . 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\n"
 
 /// Runs `body` over an in-memory zone directory `zones` that holds `example.com.zone`.
-priv bundle TestHost = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, UpdateTurn.Live, UpdateKeys.None, CopiedZones.None, SeenUpdates.Live, ReplyLimit.Off, AdminAccess.Open, Backups.Off }
+priv bundle TestHost = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, UpdateTurn.Live, UpdateKeys.None, CopiedZones.None, Aliases.Live, SeenUpdates.Live, ReplyLimit.Off, AdminAccess.Open, Backups.Off }
 
 priv fn write_zone(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("zones")?
     std.sys.write_text("zones/$file", text)?
 }
 
-priv fn address_of(name: str) -> str needs { Zones } fails { NameError } {
+priv fn address_of(name: str) -> str needs { Zones, Aliases } fails { NameError } {
     let owner = Name.parse(name, Name.root())?
     let catalog = Zones.current()
     defer Shared.release(move catalog)
@@ -149,7 +149,7 @@ priv fn ask_tcp(client: std.os.Fd, packet: [u8]) -> Vec<Vec<u8>> needs { std.sys
 test "UDP and TCP answer over real sockets, and stop when told" {
     provide { std.sys.Net.Live, std.os.Libc, std.sys.Clock.Live, std.sys.MemFs, std.Log.Null, std.tasks.PoolTasks } {
         write_zone("example.com.zone", GOOD_ZONE)?
-        provide { Zones.Directory("zones"), Telemetry.Live, UpdateTurn.Live, UpdateKeys.None, CopiedZones.None, SeenUpdates.Live, ReplyLimit.Off } {
+        provide { Zones.Directory("zones"), Telemetry.Live, UpdateTurn.Live, UpdateKeys.None, CopiedZones.None, Aliases.Live, SeenUpdates.Live, ReplyLimit.Off } {
             let udp = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
             defer std.sys.Net.close_quiet(move udp)
             let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

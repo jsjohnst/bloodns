@@ -71,7 +71,7 @@ test "each kind of reply gets its share of truncated ones" {
     }
 }
 
-priv fn says(catalog: Catalog, name: str, record_type: RecordType) -> str fails { NameError } {
+priv fn says(catalog: Catalog, name: str, record_type: RecordType) -> str needs { Aliases } fails { NameError } {
     let question = Question { name: Name.parse(name, example()?)?, record_type, class: CLASS_IN, wire: [] }
     describe_answer(catalog, question, answer_question(catalog, question.name, record_type, CLASS_IN))
 }

@@ -22,6 +22,8 @@ pub struct Addresses {
     pub dyndns: Option<std.sys.SocketAddr>,
     /// To tell when a zone changes.
     pub secondaries: Vec<Secondary>,
+    /// To ask about the targets of `ALIAS` records.
+    pub resolver: Option<std.sys.SocketAddr>,
 }
 
 /// Reloads the zones, and reports the result to the log and the metrics.
@@ -98,7 +100,7 @@ priv fn broken_files(catalog: Catalog) -> Vec<ZoneError> {
 /// Serves until `SIGINT` or `SIGTERM`. `SIGHUP` reloads the zones, and `SIGUSR1` logs the totals.
 pub fn run(addresses: Addresses)
     needs {
-        Zones, Telemetry, UpdateKeys, UpdateTurn, DynamicHosts, CopiedZones, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
+        Zones, Telemetry, UpdateKeys, UpdateTurn, DynamicHosts, CopiedZones, Aliases, SeenUpdates, ReplyLimit, AdminAccess, Backups, http.App, std.Log, std.tasks.Tasks,
         std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
     }
     fails { std.sys.IoError }
@@ -134,6 +136,7 @@ pub fn run(addresses: Addresses)
         let dyndns_task = fork { serve_all_routers(dyndns, stop) }
         let notify_task = fork { notify_all(addresses.secondaries, stop) }
         let copy_task = fork { keep_all_copies(stop) }
+        let alias_task = fork { keep_aliases(addresses.resolver, stop) }
         let backup_task = fork { keep_backups(stop) }
         obey_signals(signals) catch {
             e => {
@@ -148,6 +151,7 @@ pub fn run(addresses: Addresses)
         dyndns_task.join_ok()
         notify_task.join_ok()
         copy_task.join_ok()
+        alias_task.join_ok()
     }
     std.Log.info("stopped")
 }
@@ -155,7 +159,7 @@ pub fn run(addresses: Addresses)
 /// Answers DNS on both sockets until `stop` is cancelled. Updates that came over UDP have a worker of
 /// their own, because each waits for the one before to be saved, and queries must not.
 priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     let updates: std.sync.Channel<WaitingUpdate> = std.sync.Channel.new(MAX_WAITING_UPDATES)
     defer std.sync.Channel.release(move updates)
@@ -171,7 +175,7 @@ priv fn serve_dns(udp: std.os.Fd, tcp: std.os.Fd, stop: std.tasks.CancelToken)
 
 /// Several readers of one socket keep up better than one.
 priv fn serve_all_udp(udp: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -181,7 +185,7 @@ priv fn serve_all_udp(udp: std.os.Fd, updates: std.sync.Channel<WaitingUpdate>, 
 }
 
 priv fn serve_all_tcp(tcp: std.os.Fd, stop: std.tasks.CancelToken)
-    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
+    needs { Zones, Telemetry, UpdateKeys, UpdateTurn, CopiedZones, Aliases, SeenUpdates, ReplyLimit, std.Log, std.tasks.Tasks, std.sys.Net, std.os.Libc, std.sys.Clock }
 {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []

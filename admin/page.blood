@@ -226,6 +226,13 @@ summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
       <tbody id="hosts"></tbody>
     </table></div>
   </section>
+  <section id="aliases-section" hidden>
+    <h2>ALIAS targets</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Target</th><th>Addresses</th><th>Confirmed</th><th>State</th></tr></thead>
+      <tbody id="aliases"></tbody>
+    </table></div>
+  </section>
   <section id="copies-section" hidden>
     <div class="row"><h2>Copied zones</h2><span class="grow"></span><button id="copy-open">Copy a zone</button></div>
     <div class="editor" id="copy-editor" hidden>
@@ -284,7 +291,7 @@ const $ = id => document.getElementById(id);
 const number = n => n.toLocaleString();
 const time = ms => new Date(ms).toLocaleTimeString();
 const HINTS = {
-  A: "192.0.2.80", AAAA: "2001:db8::80", CNAME: "www", DNAME: "other.example.", MX: "10 mail", TXT: "\"some text\"", NS: "ns1",
+  A: "192.0.2.80", AAAA: "2001:db8::80", CNAME: "www", ALIAS: "host.example.net.", DNAME: "other.example.", MX: "10 mail", TXT: "\"some text\"", NS: "ns1",
   SRV: "0 5 5060 host", CAA: "0 issue \"ca.example.net\"", PTR: "host.example.com.", SOA: "ns1 hostmaster 1 2h 30m 2w 5m", DS: "12345 13 2 digest in hex",
   HTTPS: "1 . alpn=\"h2,h3\"", SVCB: "1 host alpn=\"h2\" port=8443", TLSA: "3 1 1 digest in hex", SSHFP: "4 2 fingerprint in hex",
   NAPTR: "100 10 \"u\" \"E2U+sip\" \"!^.*$!sip:info@example.com!\" .",
@@ -603,6 +610,17 @@ $("host").onsubmit = async event => {
   } catch (e) { $("host-message").textContent = e.message; }
   loadHosts().catch(() => {});
 };
+async function loadAliases() {
+  const found = await get("/api/aliases");
+  if ($("content").hidden) return;
+  $("aliases-section").hidden = !found.length;
+  fill($("aliases"), found.map(a => {
+    const state = document.createElement("span");
+    state.className = a.error ? "bad" : a.good_at_ms ? "good" : "";
+    state.textContent = a.error || (a.good_at_ms ? "ok" : "waiting");
+    return row(cell(a.target), cell(a.addresses.join(", ") || (a.good_at_ms ? "none" : "")), cell(a.good_at_ms ? new Date(a.good_at_ms).toLocaleString() : "never"), cell(state));
+  }), 4, "");
+}
 let copies = [], copiesShown = "";
 async function loadCopies() {
   const found = await get("/api/copied-zones");
@@ -843,6 +861,7 @@ async function refresh() {
     showStatus(status);
     if (latest) { queries = latest; showQueries(); }
     if (Date.now() - trafficAt > 10000) await refreshTraffic();
+    await loadAliases();
     if (editable) { await loadKeys(); await loadHosts(); await loadCopies(); }
     $("link").textContent = "Live";
     $("link").className = "good";

@@ -38,6 +38,8 @@ pub struct Options {
     hash_password: bool,
     @cli.Command(value_name: "NAME", help: "print a new API token and its line for the --admin-login file and exit")
     new_token: Option<str>,
+    @cli.Command(value_name: "ADDR", help: "ask this resolver about the targets of ALIAS records; without it, the system's")
+    resolver: Option<str>,
     @cli.Command(help: "check the zone files, report problems and exit")
     check: bool,
     @cli.Command(help: "also log client-level detail")
@@ -57,6 +59,11 @@ priv struct Stop {
 
 priv fn read_address(option: str, text: str) -> std.sys.SocketAddr fails { Stop } {
     std.sys.SocketAddr.parse(text) ?? fail Stop { message: "--$option needs an address such as 127.0.0.1:53, not `$text`" }
+}
+
+priv fn read_resolver(text: Option<str>) -> Option<std.sys.SocketAddr> needs { std.sys.Fs } fails { Stop } {
+    let .Some(place) = text else { return system_resolver() }
+    .Some(parse_server(place) ?? fail Stop { message: "--resolver needs an address such as 192.0.2.53 or 127.0.0.1:5353, not `$place`" })
 }
 
 /// Reads `[KEY@]ADDR,...`, where the port may be left out.
@@ -111,7 +118,7 @@ priv fn make_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Serves the zones in the SQLite database at `path`.
 priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, SeenUpdates, ReplyLimit, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, SeenUpdates, ReplyLimit, AdminAccess }
     fails { sql.Error, StoreError, std.sys.IoError }
 {
     make_private(path)?
@@ -124,7 +131,7 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
 
 /// Serves the zones from the database or from zone files, as asked.
 priv fn serve(options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, SeenUpdates, ReplyLimit, AdminAccess }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, SeenUpdates, ReplyLimit, AdminAccess }
     fails { Stop, StoreError, std.sys.IoError }
 {
     let plan = backup_plan(options)?
@@ -144,7 +151,7 @@ priv fn serve(options: Options, info: ServerInfo)
 
 /// Decides who may use the admin interface, and serves.
 priv fn serve_to_callers(options: Options, info: ServerInfo)
-    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, SeenUpdates, ReplyLimit }
+    needs { HostServices, std.tasks.Tasks, std.Log, Telemetry, Aliases, SeenUpdates, ReplyLimit }
     fails { Stop, StoreError, std.sys.IoError }
 {
     if options.admin_login is .Some(path) {
@@ -195,14 +202,14 @@ priv fn start(options: Options) -> u8
         fail Stop { message: "--seed, --overwrite and --dyndns need --db" }
     }
     let dyndns: Option<std.sys.SocketAddr> = if options.dyndns is .Some(text) { .Some(read_address("dyndns", text)?) } else { .None }
-    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)?, dyndns, secondaries: read_secondaries(options.notify)? }
+    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)?, dyndns, secondaries: read_secondaries(options.notify)?, resolver: read_resolver(options.resolver)? }
     let info = ServerInfo {
         addresses,
         zone_source: options.db.clone() ?? options.zones.clone(),
         started_at_ms: std.time.wall_ns() / 1_000_000,
     }
     let logging = log.Stderr.Config { format: .Auto, min_level: if options.verbose { .Debug } else { .Info } }
-    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, SeenUpdates.Live } {
+    provide { std.Log.Null, log.Stderr(logging), Telemetry.Live, Aliases.Live, SeenUpdates.Live } {
         if options.rate_limit == 0 {
             provide { ReplyLimit.Off } { serve_to_callers(options, info)? }
         } else {

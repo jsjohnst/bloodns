@@ -9,6 +9,8 @@ pub struct ReplyMessage {
     /// Whether the server answers for the zone itself.
     pub authoritative: bool,
     pub answers: Vec<Record>,
+    /// Whether it only names servers to ask instead.
+    pub is_referral: bool,
     pub tsig: Option<Tsig>,
 }
 
@@ -19,13 +21,16 @@ pub fn read_reply(packet: [u8]) -> ReplyMessage fails { NameError } {
     if flags & 0x8000 == 0 { fail .Truncated }
     let questions = read_u16(packet, mut at)?
     let answer_count = read_u16(packet, mut at)?.to_u64()
-    let count = answer_count + read_u16(packet, mut at)?.to_u64() + read_u16(packet, mut at)?.to_u64()
+    let authority_end = answer_count + read_u16(packet, mut at)?.to_u64()
+    let count = authority_end + read_u16(packet, mut at)?.to_u64()
     for _ in 0..questions {
         let _ = Name.read(packet, mut at)?
         let _ = read_u32(packet, mut at)?
     }
     let answers: Vec<Record> = []
     let tsig: Option<Tsig> = .None
+    let has_ns = false
+    let has_soa = false
     for i in 0..count {
         // A signature must come last.
         if tsig is .Some(_) { fail .Truncated }
@@ -44,9 +49,13 @@ pub fn read_reply(packet: [u8]) -> ReplyMessage fails { NameError } {
             let kept = if ttl > 0x7fff_ffff { 0u32 } else { ttl }
             answers.push(Record { owner, ttl: kept, data: RecordData.read(RecordType.from_code(code), packet, at, length)? })
         }
+        if i >= answer_count && i < authority_end {
+            has_ns = has_ns || code == RecordType.Ns.code()
+            has_soa = has_soa || code == RecordType.Soa.code()
+        }
         at += length
     }
-    ReplyMessage { id, code: flags & 15, truncated: flags & 0x0200 != 0, authoritative: flags & 0x0400 != 0, answers, tsig }
+    ReplyMessage { id, code: flags & 15, truncated: flags & 0x0200 != 0, authoritative: flags & 0x0400 != 0, answers, is_referral: has_ns && !has_soa, tsig }
 }
 
 /// Asks for records of one kind at `name`, without recursion.
