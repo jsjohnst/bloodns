@@ -43,14 +43,18 @@ priv fn MacAlgorithm.verify(a: MacAlgorithm, secret: [u8], data: [u8], tag: [u8]
     }
 }
 
-/// A secret shared with one client, and the names it may change.
+/// A secret shared with one client, and what it may do.
 pub struct UpdateKey {
     pub name: Name,
     pub algorithm: MacAlgorithm,
     pub secret: Vec<u8>,
     /// Each allows itself and every name below it.
     pub allowed: Vec<Name>,
+    /// Zones it may copy. Each stands for itself and the zones below it.
+    pub transfers: Vec<Name>,
 }
+
+pub fn UpdateKey.may_copy(k: UpdateKey, zone: Name) -> bool { k.transfers.any({ top => zone.is_within(top) }) }
 
 pub fn UpdateKey.allows(k: UpdateKey, owner: Name) -> bool { k.allowed.any({ top => owner.is_within(top) }) }
 
@@ -173,8 +177,8 @@ pub fn Tsig.verify(t: Tsig, packet: [u8], key: Option<UpdateKey>, now: u64) fail
 }
 
 /// Adds the signature that answers `request` to `reply`. A client whose key or signature was no good
-/// gets one without a MAC, which only says so.
-pub fn sign_reply(mut reply: std.bytes.Bytes, request: Tsig, key: Option<UpdateKey>, fault: Option<TsigFault>, now: u64) {
+/// gets one without a MAC, which only says so. Gives the MAC.
+pub fn sign_reply(mut reply: std.bytes.Bytes, request: Tsig, key: Option<UpdateKey>, fault: Option<TsigFault>, now: u64) -> Vec<u8> {
     let is_late = fault is .Some(.BadTime)
     let other: std.bytes.Bytes = std.bytes.Bytes.new()
     if is_late { push_time(mut other, now) }
@@ -195,6 +199,42 @@ pub fn sign_reply(mut reply: std.bytes.Bytes, request: Tsig, key: Option<UpdateK
         covered.push_to(mut data)
         mac = k.algorithm.mac(k.secret, data)
     }
+    push_signature(mut reply, covered, mac)
+    mac
+}
+
+/// Signs a message that follows another one of the same reply, such as all but the first of a zone transfer
+/// (RFC 8945 §5.3.1). `prior` is the MAC of the one before. Gives the MAC of this one.
+pub fn sign_following(mut reply: std.bytes.Bytes, request: Tsig, key: UpdateKey, prior: [u8], now: u64) -> Vec<u8> {
+    let covered = Covered { key: request.key.clone(), algorithm: request.algorithm.clone(), signed_at: now, fudge: MAX_FUDGE.to_u16(), error: 0, other: [] }
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(reply.len() + 128)
+    data.push_u16_be(prior.len().to_u16())
+    data.push_bytes(prior)
+    data.push_bytes(reply)
+    push_time(mut data, now)
+    data.push_u16_be(covered.fudge)
+    let mac = key.algorithm.mac(key.secret, data)
+    push_signature(mut reply, covered, mac)
+    mac
+}
+
+/// Signs a message that starts a conversation.
+pub fn sign_request(packet: [u8], key: UpdateKey, now: u64) -> Vec<u8> fails { NameError } {
+    let covered = Covered {
+        key: key.name.clone(), algorithm: Name.parse(key.algorithm.text(), Name.root())?, signed_at: now, fudge: MAX_FUDGE.to_u16(),
+        error: 0, other: [],
+    }
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_bytes(packet)
+    covered.push_to(mut data)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(packet)
+    push_signature(mut out, covered, key.algorithm.mac(key.secret, data))
+    out.into_vec()
+}
+
+/// Appends the record that carries `mac`.
+priv fn push_signature(mut reply: std.bytes.Bytes, covered: Covered, mac: Vec<u8>) {
     let id = (reply.view_of()[0].to_u16() << 8) | reply.view_of()[1].to_u16()
     let additional = (reply.view_of()[10].to_u16() << 8) | reply.view_of()[11].to_u16()
     reply.push_bytes(covered.key.as_wire())

@@ -46,7 +46,7 @@ pub fn respond(catalog: Catalog, packet: [u8], transport: Transport, client: Opt
     let answer = if fault is .Some(_) { Answer { code: .NotAuthoritative } } else { answer_query(catalog, query) }
     let (reply, code) = write_limited(catalog, query, answer, transport, client) ?? return .Limited
     let signed: std.bytes.Bytes = std.bytes.Bytes.from_vec(reply.bytes.clone())
-    sign_reply(mut signed, tsig, key, fault, now)
+    let _ = sign_reply(mut signed, tsig, key, fault, now)
     .Replied { bytes: signed.into_vec(), code, truncated: reply.truncated, asked }
 }
 

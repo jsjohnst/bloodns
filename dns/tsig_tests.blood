@@ -5,37 +5,8 @@ priv const NOW: u64 = 1_800_000_000
 priv fn test_key(algorithm: MacAlgorithm = .Sha256) -> UpdateKey fails { NameError } {
     UpdateKey {
         name: Name.parse("laptop.", Name.root())?, algorithm, secret: b"0123456789abcdef".to_vec(),
-        allowed: [Name.parse("home.example.", Name.root())?],
+        allowed: [Name.parse("home.example.", Name.root())?], transfers: [],
     }
-}
-
-/// `packet` signed by `key`, as a client would.
-pub fn sign_request(packet: [u8], key: UpdateKey, now: u64) -> Vec<u8> fails { NameError } {
-    let covered = Covered {
-        key: key.name.clone(), algorithm: Name.parse(key.algorithm.text(), Name.root())?, signed_at: now, fudge: 300,
-        error: 0, other: [],
-    }
-    let data: std.bytes.Bytes = std.bytes.Bytes.new()
-    data.push_bytes(packet)
-    covered.push_to(mut data)
-    let mac = key.algorithm.mac(key.secret, data)
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_bytes(packet)
-    out.push_bytes(covered.key.as_wire())
-    out.push_u16_be(TSIG)
-    out.push_u16_be(CLASS_ANY)
-    out.push_u32_be(0)
-    out.push_u16_be((covered.algorithm.as_wire().len() + 16 + mac.len()).to_u16())
-    out.push_bytes(covered.algorithm.as_wire())
-    push_time(mut out, now)
-    out.push_u16_be(300)
-    out.push_u16_be(mac.len().to_u16())
-    out.push_bytes(mac)
-    out.push_bytes(packet[0..2])
-    out.push_u16_be(0)
-    out.push_u16_be(0)
-    out.put_u16_be(10, ((packet[10].to_u16() << 8) | packet[11].to_u16()) + 1)
-    out.into_vec()
 }
 
 priv fn check_signature(packet: [u8], key: Option<UpdateKey>, now: u64) -> Option<TsigFault> fails { Rejected, std.NotFound } {

@@ -135,6 +135,8 @@ pub struct NewKeyRequest {
     pub algorithm: str,
     /// Names it may change, each with everything below it.
     pub allowed: Vec<str>,
+    /// Zones it may copy, each with those below it.
+    pub transfers: Vec<str>,
 }
 
 @derive(std.Json, Eq, Show)
@@ -148,6 +150,7 @@ pub struct NewKey {
 pub struct LimitKeyRequest {
     pub name: str,
     pub allowed: Vec<str>,
+    pub transfers: Vec<str>,
 }
 
 @derive(std.Json, Eq, Show)
@@ -432,7 +435,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
 
     fn new_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NewKeyRequest) -> http.Response fails { http.Answered } {
         let algorithm = MacAlgorithm.parse(request.algorithm) ?? fail problem(422, "bad_key", "the algorithm must be hmac-sha256, hmac-sha384 or hmac-sha512", [])
-        let key = UpdateKeys.create(request.name, algorithm, request.allowed) catch {
+        let key = UpdateKeys.create(request.name, algorithm, request.allowed, request.transfers) catch {
             Fault { message } => fail problem(422, "bad_key", message, []),
             StoreError { message } => fail problem(500, "storage", message, []),
         }
@@ -441,11 +444,11 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
     }
 
     fn limit_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: LimitKeyRequest) -> http.Response fails { http.Answered } {
-        try { UpdateKeys.limit(request.name, request.allowed)? } catch {
+        try { UpdateKeys.limit(request.name, request.allowed, request.transfers)? } catch {
             Fault { message } => fail problem(422, "bad_key", message, []),
             StoreError { message } => fail problem(500, "storage", message, []),
         }
-        log_key_change("update key given other names", request.name, caller_name(authorization, cookie))
+        log_key_change("update key given other permissions", request.name, caller_name(authorization, cookie))
         http.Response.no_content()
     }
 

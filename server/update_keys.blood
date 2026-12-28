@@ -1,14 +1,16 @@
-/// The keys that may sign dynamic updates. They are made in the admin interface and kept in the database, or
+/// The keys that may sign dynamic updates and zone transfers. They are made in the admin interface and kept in the database, or
 /// come from a file in the syntax of BIND's `tsig-keygen`:
 ///
 ///     key "laptop" {
 ///         algorithm hmac-sha256;
 ///         secret "c2VjcmV0IHNlY3JldCBzZWNyZXQ=";
 ///         allow "laptop.home.example";
+///         transfer "home.example";
 ///     };
 ///
-/// `allow` is this server's own addition, and required: a key changes only the names it lists and those
-/// below them.
+/// `allow` and `transfer` are this server's own additions, and one of them is required: a key changes only
+/// the names that `allow` lists and those below them, and copies only the zones that `transfer` lists and
+/// those below them.
 namespace bloodns
 
 /// Shorter secrets could be guessed.
@@ -28,6 +30,7 @@ pub struct KeyView {
     pub name: str,
     pub algorithm: str,
     pub allowed: Vec<str>,
+    pub transfers: Vec<str>,
     /// One from the key file can only be changed there.
     pub is_from_file: bool,
     /// 0 for one from the key file.
@@ -56,9 +59,9 @@ pub service UpdateKeys {
     fn used(name: Name, at_ms: i64)
     fn list() -> Vec<KeyView>
     /// Makes a key with a random secret, which is given out only here.
-    fn create(name: str, algorithm: MacAlgorithm, allowed: Vec<str>) -> UpdateKey fails { Fault, StoreError }
-    /// Changes the names the key may change.
-    fn limit(name: str, allowed: Vec<str>) fails { Fault, StoreError }
+    fn create(name: str, algorithm: MacAlgorithm, allowed: Vec<str>, transfers: Vec<str>) -> UpdateKey fails { Fault, StoreError }
+    /// Changes the names the key may change and the zones it may copy.
+    fn limit(name: str, allowed: Vec<str>, transfers: Vec<str>) fails { Fault, StoreError }
     fn revoke(name: str) fails { Fault, StoreError }
     /// Reads the file and the database again: how many keys there are. If one is bad, nothing changes.
     fn reload() -> u64 fails { StoreError }
@@ -88,8 +91,9 @@ pub layer UpdateKeys.Stored(path: Option<str>): UpdateKeys
         views
     }
 
-    fn create(name: str, algorithm: MacAlgorithm, allowed: Vec<str>) -> UpdateKey fails { Fault, StoreError } {
-        let key = UpdateKey { name: read_key_name(name)?, algorithm, secret: random_secret(algorithm)?, allowed: read_allowed(allowed)? }
+    fn create(name: str, algorithm: MacAlgorithm, allowed: Vec<str>, transfers: Vec<str>) -> UpdateKey fails { Fault, StoreError } {
+        let (names, zones) = read_permissions(allowed, transfers)?
+        let key = UpdateKey { name: read_key_name(name)?, algorithm, secret: random_secret(algorithm)?, allowed: names, transfers: zones }
         let lock = UpdateTurn.lock()
         defer Shared.release_mutex(move lock)
         Shared.with_mutex(lock) { _ =>
@@ -104,15 +108,19 @@ pub layer UpdateKeys.Stored(path: Option<str>): UpdateKeys
         key
     }
 
-    fn limit(name: str, allowed: Vec<str>) fails { Fault, StoreError } {
+    fn limit(name: str, allowed: Vec<str>, transfers: Vec<str>) fails { Fault, StoreError } {
         let key_name = read_key_name(name)?
-        let names = read_allowed(allowed)?
+        let (names, zones) = read_permissions(allowed, transfers)?
         let lock = UpdateTurn.lock()
         defer Shared.release_mutex(move lock)
         Shared.with_mutex(lock) { _ =>
             check_stored(keys, key_name)?
-            store_limits(key_name, names)?
-            keys.with { mut held => for i in 0..held.len() { if held[i].key.name == key_name { held[i].key.allowed = names.clone() } } }
+            store_limits(key_name, names, zones)?
+            keys.with { mut held => for i in 0..held.len() {
+                if held[i].key.name != key_name { continue }
+                held[i].key.allowed = names.clone()
+                held[i].key.transfers = zones.clone()
+            } }
         }
     }
 
@@ -139,22 +147,46 @@ pub layer UpdateKeys.Stored(path: Option<str>): UpdateKeys
     }
 }
 
-/// No keys, so nobody can send updates.
+/// No keys, so nobody can sign anything.
 pub layer UpdateKeys.None: UpdateKeys {
     fn find(_name: Name) -> Option<UpdateKey> { .None }
     fn used(_name: Name, _at_ms: i64) {}
     fn list() -> Vec<KeyView> { [] }
-    fn create(_name: str, _algorithm: MacAlgorithm, _allowed: Vec<str>) -> UpdateKey fails { Fault, StoreError } { fail no_database() }
-    fn limit(_name: str, _allowed: Vec<str>) fails { Fault, StoreError } { fail no_database() }
+    fn create(_name: str, _algorithm: MacAlgorithm, _allowed: Vec<str>, _transfers: Vec<str>) -> UpdateKey fails { Fault, StoreError } { fail no_database() }
+    fn limit(_name: str, _allowed: Vec<str>, _transfers: Vec<str>) fails { Fault, StoreError } { fail no_database() }
     fn revoke(_name: str) fails { Fault, StoreError } { fail no_database() }
     fn reload() -> u64 fails { StoreError } { 0 }
 }
 
-priv fn no_database() -> Fault { Fault { message: "update keys need zones that can be edited; start the server with --db" } }
+/// Only the keys in the file at `path`, if there is one, for a server without a database.
+pub layer UpdateKeys.File(path: Option<str>): UpdateKeys needs { std.sys.Fs } fails { StoreError } {
+    let keys: Mutex<Vec<UpdateKey>> = open_key_file(path)?
+
+    fn find(name: Name) -> Option<UpdateKey> {
+        keys.with { held =>
+            for k in held { if k.name == name { return .Some(k.clone()) } }
+            .None
+        }
+    }
+
+    fn used(_name: Name, _at_ms: i64) {}
+    fn list() -> Vec<KeyView> { keys.with { held => held.map { k => key_view(HeldKey { key: k.clone(), is_from_file: true, created_at_ms: 0 }) } } }
+    fn create(_name: str, _algorithm: MacAlgorithm, _allowed: Vec<str>, _transfers: Vec<str>) -> UpdateKey fails { Fault, StoreError } { fail no_database() }
+    fn limit(_name: str, _allowed: Vec<str>, _transfers: Vec<str>) fails { Fault, StoreError } { fail no_database() }
+    fn revoke(_name: str) fails { Fault, StoreError } { fail no_database() }
+    fn reload() -> u64 fails { StoreError } {
+        let next = read_key_file(path)?
+        let count = next.len()
+        keys.with { mut held => held = move next }
+        count
+    }
+}
+
+priv fn no_database() -> Fault { Fault { message: "keys can be made here only when the server runs with --db; without it, put them into the --update-keys file" } }
 
 priv fn key_view(h: HeldKey) -> KeyView {
     KeyView {
-        name: key_title(h.key.name), algorithm: h.key.algorithm.text(), allowed: h.key.allowed.map { n => n.text() },
+        name: key_title(h.key.name), algorithm: h.key.algorithm.text(), allowed: h.key.allowed.map { n => n.text() }, transfers: h.key.transfers.map { n => n.text() },
         is_from_file: h.is_from_file, created_at_ms: h.created_at_ms, used_at_ms: 0,
     }
 }
@@ -181,6 +213,12 @@ priv fn read_key_name(text: str) -> Name fails { Fault } {
     name
 }
 
+priv fn read_permissions(allowed: Vec<str>, transfers: Vec<str>) -> (Vec<Name>, Vec<Name>) fails { Fault } {
+    let (names, zones) = (read_allowed(allowed)?, read_allowed(transfers)?)
+    if names.is_empty() && zones.is_empty() { fail Fault { message: "say which names the key may change or which zones it may copy" } }
+    (names, zones)
+}
+
 priv fn read_allowed(texts: Vec<str>) -> Vec<Name> fails { Fault } {
     if texts.len() > MAX_ALLOWED { fail Fault { message: "a key can have at most $MAX_ALLOWED names; allow a name above them instead" } }
     let names: Vec<Name> = []
@@ -188,7 +226,6 @@ priv fn read_allowed(texts: Vec<str>) -> Vec<Name> fails { Fault } {
         let name = Name.parse(text, Name.root()) catch { e => fail Fault { message: "bad name `$text`: $e" } }
         if !names.contains(name) { names.push(name) }
     }
-    if names.is_empty() { fail Fault { message: "say which names the key may change" } }
     names
 }
 
@@ -221,18 +258,19 @@ priv struct StoredKey {
     algorithm: str,
     secret: str,
     allowed: str,
+    transfers: str,
     created_at_ms: i64,
 }
 
 priv fn store_key(key: UpdateKey, created_at_ms: i64) needs { sql.Db } fails { StoreError } {
     let secret = std.enc.base64_str(key.secret, .Standard)
     try {
-        let _ = sql"INSERT INTO update_keys(name, algorithm, secret, allowed, created_at_ms) VALUES(${key.name.text()}, ${key.algorithm.text()}, $secret, ${allowed_text(key.allowed)}, $created_at_ms)".exec()?
+        let _ = sql"INSERT INTO update_keys(name, algorithm, secret, allowed, transfers, created_at_ms) VALUES(${key.name.text()}, ${key.algorithm.text()}, $secret, ${allowed_text(key.allowed)}, ${allowed_text(key.transfers)}, $created_at_ms)".exec()?
     } catch { e => fail StoreError { message: "the key was not stored: $e" } }
 }
 
-priv fn store_limits(name: Name, allowed: Vec<Name>) needs { sql.Db } fails { StoreError } {
-    try { let _ = sql"UPDATE update_keys SET allowed = ${allowed_text(allowed)} WHERE name = ${name.text()}".exec()? } catch {
+priv fn store_limits(name: Name, allowed: Vec<Name>, transfers: Vec<Name>) needs { sql.Db } fails { StoreError } {
+    try { let _ = sql"UPDATE update_keys SET allowed = ${allowed_text(allowed)}, transfers = ${allowed_text(transfers)} WHERE name = ${name.text()}".exec()? } catch {
         e => fail StoreError { message: "the key was not changed: $e" },
     }
 }
@@ -248,6 +286,8 @@ priv fn allowed_text(names: Vec<Name>) -> str { std.text.join(names.map { n => n
 
 priv fn open_keys(path: Option<str>) -> Mutex<Vec<HeldKey>> needs { sql.Db, std.sys.Fs, std.Log } fails { StoreError } { Mutex.new(load_keys(path)?) }
 
+priv fn open_key_file(path: Option<str>) -> Mutex<Vec<UpdateKey>> needs { std.sys.Fs } fails { StoreError } { Mutex.new(read_key_file(path)?) }
+
 priv fn load_keys(path: Option<str>) -> Vec<HeldKey> needs { sql.Db, std.sys.Fs, std.Log } fails { StoreError } {
     let held = read_stored_keys()?
     for key in read_key_file(path)? {
@@ -262,7 +302,7 @@ priv fn load_keys(path: Option<str>) -> Vec<HeldKey> needs { sql.Db, std.sys.Fs,
 }
 
 priv fn read_stored_keys() -> Vec<HeldKey> needs { sql.Db, std.Log } fails { StoreError } {
-    let rows = sql"SELECT name, algorithm, secret, allowed, created_at_ms FROM update_keys ORDER BY name".query_as<StoredKey>() catch {
+    let rows = sql"SELECT name, algorithm, secret, allowed, transfers, created_at_ms FROM update_keys ORDER BY name".query_as<StoredKey>() catch {
         e => fail StoreError { message: "the update keys cannot be read: $e" },
     }
     let held: Vec<HeldKey> = []
@@ -281,13 +321,17 @@ priv fn read_stored_keys() -> Vec<HeldKey> needs { sql.Db, std.Log } fails { Sto
 priv fn StoredKey.parse(row: StoredKey) -> UpdateKey fails { Fault } {
     let secret = std.enc.base64_decode_vec(row.secret, .Standard) ?? fail Fault { message: "the secret is not base64" }
     if secret.len() < MIN_SECRET_BYTES { fail Fault { message: "the secret is too short" } }
+    let (allowed, transfers) = read_permissions(split_names(row.allowed), split_names(row.transfers))?
     UpdateKey {
         name: read_key_name(row.name)?,
         algorithm: MacAlgorithm.parse(row.algorithm) ?? fail Fault { message: "unknown algorithm" },
         secret,
-        allowed: read_allowed([n.clone() for n in std.text.split(row.allowed, "\n")])?,
+        allowed,
+        transfers,
     }
 }
+
+priv fn split_names(text: str) -> Vec<str> { [n.clone() for n in std.text.split(text, "\n") if !n.is_empty()] }
 
 priv fn read_key_file(path: Option<str>) -> Vec<UpdateKey> needs { std.sys.Fs } fails { StoreError } {
     let .Some(file) = path else { return [] }
@@ -311,6 +355,7 @@ pub fn parse_keys(text: str) -> Vec<UpdateKey> fails { Fault } {
         let algorithm: Option<MacAlgorithm> = .None
         let secret: Vec<u8> = []
         let allowed: Vec<Name> = []
+        let transfers: Vec<Name> = []
         loop {
             match w.next()? {
                 "}" => break,
@@ -324,19 +369,16 @@ pub fn parse_keys(text: str) -> Vec<UpdateKey> fails { Fault } {
                     secret = std.enc.base64_decode_vec(w.next()?, .Standard) ?? fail Fault { message: "key $title: the secret is not base64" }
                     w.expect(";")?
                 },
-                "allow" => loop {
-                    let word = w.next()?
-                    if word == ";" { break }
-                    allowed.push(w.name(word)?)
-                },
-                _ => fail w.fault("expected `algorithm`, `secret`, `allow` or `}`"),
+                "allow" => w.names(mut allowed)?,
+                "transfer" => w.names(mut transfers)?,
+                _ => fail w.fault("expected `algorithm`, `secret`, `allow`, `transfer` or `}`"),
             }
         }
         w.expect(";")?
         let algorithm = algorithm ?? fail Fault { message: "key $title has no algorithm" }
         if secret.len() < MIN_SECRET_BYTES { fail Fault { message: "key $title needs a secret of at least $MIN_SECRET_BYTES bytes" } }
-        if allowed.is_empty() { fail Fault { message: "key $title has no `allow` line, so it could change nothing" } }
-        keys.push(UpdateKey { name, algorithm, secret, allowed })
+        if allowed.is_empty() && transfers.is_empty() { fail Fault { message: "key $title has no `allow` or `transfer` line, so it could do nothing" } }
+        keys.push(UpdateKey { name, algorithm, secret, allowed, transfers })
     }
     keys
 }
@@ -357,6 +399,15 @@ priv fn Words.next(mut w: Words) -> str fails { Fault } {
     if w.at >= w.words.len() { fail Fault { message: "the last key is not finished" } }
     w.at += 1
     w.words[w.at - 1].text.clone()
+}
+
+/// Reads names up to the `;`.
+priv fn Words.names(mut w: Words, mut into: Vec<Name>) fails { Fault } {
+    loop {
+        let word = w.next()?
+        if word == ";" { return }
+        into.push(w.name(word)?)
+    }
 }
 
 /// A fault at the word read last.

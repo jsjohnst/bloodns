@@ -143,7 +143,7 @@ pub fn answer_update(packet: [u8], client: str) -> (Vec<u8>, ResponseCode, str)
         },
     }
     let reply = write_update_reply(message, code)
-    sign_reply(mut reply, tsig, key, fault, now)
+    let _ = sign_reply(mut reply, tsig, key, fault, now)
     (reply.into_vec(), code, zone)
 }
 
