@@ -13,49 +13,61 @@ pub enum Outcome {
         truncated: bool,
         /// The question, unless the packet was too broken to hold one.
         asked: Option<(Name, RecordType)>,
-        /// A key this server knows signed the packet, so the client is who it says.
-        signed: bool,
     },
 }
 
-pub fn respond(catalog: Catalog, packet: [u8], transport: Transport) -> Outcome needs { UpdateKeys, std.sys.Clock } {
+/// Replies to `packet`. With a `client` the reply counts against its limit: a signature does not lift it,
+/// since a signed query can be captured and sent again from a forged address.
+pub fn respond(catalog: Catalog, packet: [u8], transport: Transport, client: Option<std.sys.SocketAddr> = .None) -> Outcome
+    needs { UpdateKeys, ReplyLimit, std.sys.Clock }
+{
     let query = read_query(packet) catch {
         Rejected.Ignore => return .Ignored,
-        Rejected.Refuse { header, code } =>
-            return .Replied { bytes: write_refusal(header, code), code, truncated: false, asked: .None, signed: false },
+        Rejected.Refuse { header, code } => {
+            if !(judge_reply(client, transport, code.text()) is .Send) { return .Limited }
+            return .Replied { bytes: write_refusal(header, code), code, truncated: false, asked: .None }
+        },
     }
     let asked: Option<(Name, RecordType)> = .Some((query.question.name.clone(), query.question.record_type))
     let .Some(tsig) = query.tsig else {
-        let (reply, code) = answer_and_write(catalog, query, transport)
-        return .Replied { bytes: reply.bytes, code, truncated: reply.truncated, asked, signed: false }
+        let answer = answer_query(catalog, query)
+        let (reply, code) = write_limited(catalog, query, answer, transport, client) ?? return .Limited
+        return .Replied { bytes: reply.bytes, code, truncated: reply.truncated, asked }
     }
     let least = HEADER_BYTES + query.question.wire.len() + tsig.reply_bytes() + if query.edns is .Some(_) { OPT_BYTES } else { 0 }
     if least > reply_limit(query.edns, transport) {
         // Names this long leave no room for even an empty signed reply.
-        return .Replied { bytes: write_refusal(query.header, .FormatError), code: .FormatError, truncated: false, asked, signed: false }
+        if !(judge_reply(client, transport, "FORMERR") is .Send) { return .Limited }
+        return .Replied { bytes: write_refusal(query.header, .FormatError), code: .FormatError, truncated: false, asked }
     }
     let now = (std.time.wall_ns() / 1_000_000_000).to_u64()
     let key = UpdateKeys.find(tsig.key)
     let fault = (try tsig.verify(packet, key, now)).err()
-    let (reply, code): (Reply, ResponseCode) = if fault is .Some(_) {
-        (write_reply(query, Answer { code: .NotAuthoritative }, transport), .NotAuthoritative)
-    } else {
-        answer_and_write(catalog, query, transport)
-    }
+    let answer = if fault is .Some(_) { Answer { code: .NotAuthoritative } } else { answer_query(catalog, query) }
+    let (reply, code) = write_limited(catalog, query, answer, transport, client) ?? return .Limited
     let signed: std.bytes.Bytes = std.bytes.Bytes.from_vec(reply.bytes.clone())
     sign_reply(mut signed, tsig, key, fault, now)
-    .Replied { bytes: signed.into_vec(), code, truncated: reply.truncated, asked, signed: fault is .None }
+    .Replied { bytes: signed.into_vec(), code, truncated: reply.truncated, asked }
 }
 
-/// Answers `query`, with the code the reply ended up with.
-priv fn answer_and_write(catalog: Catalog, query: Query, transport: Transport) -> (Reply, ResponseCode) {
-    let answer = answer_query(catalog, query)
+/// Writes `answer`, with the code the reply ended up with, or nothing if the client has had enough.
+priv fn write_limited(catalog: Catalog, query: Query, answer: Answer, transport: Transport, client: Option<std.sys.SocketAddr>) -> Option<(Reply, ResponseCode)>
+    needs { ReplyLimit }
+{
+    let verdict = judge_reply(client, transport, describe_answer(catalog, query.question, answer))
+    if verdict is .Drop { return .None }
+    if verdict is .Truncate { return .Some((write_cut_reply(query, answer), answer.code)) }
     let reply = write_reply(query, answer, transport)
     if reply.truncated && transport is .Tcp {
         // Truncation tells a client to try TCP, which would get it no further here.
-        return (write_reply(query, Answer { code: .ServerFailure }, transport), .ServerFailure)
+        return .Some((write_reply(query, Answer { code: .ServerFailure }, transport), .ServerFailure))
     }
-    (reply, answer.code)
+    .Some((reply, answer.code))
+}
+
+/// Only replies over UDP are limited: over TCP the client's address is its own.
+priv fn judge_reply(client: Option<std.sys.SocketAddr>, transport: Transport, reply: str) -> Verdict needs { ReplyLimit } {
+    if transport is .Udp && client is .Some(address) { ReplyLimit.judge(address, reply) } else { .Send }
 }
 
 priv fn answer_query(catalog: Catalog, query: Query) -> Answer {
@@ -72,24 +84,6 @@ pub fn answer_question(catalog: Catalog, name: Name, record_type: RecordType, cl
     }
 }
 
-/// Answers a query, unless [[ReplyLimit]] holds the reply back.
-priv fn respond_within_limit(catalog: Catalog, packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Outcome
-    needs { UpdateKeys, ReplyLimit, Telemetry, std.sys.Clock }
-{
-    let outcome = respond(catalog, packet, transport)
-    let .Some(address) = client else { return outcome }
-    if transport is .Udp && outcome is .Replied { bytes, code, asked, signed, .. } && !signed {
-        let verdict = ReplyLimit.judge(address, describe_reply(catalog, asked, code, bytes))
-        if verdict is .Send { return outcome }
-        Telemetry.limited()
-        if verdict is .Truncate && asked is .Some((name, record_type)) {
-            return .Replied { bytes: cut_reply(bytes, name), code, truncated: true, asked: .Some((name.clone(), record_type)), signed: false }
-        }
-        return .Limited
-    }
-    outcome
-}
-
 /// Answers `packet`, a query or a dynamic update, and records it for the admin interface. No reply comes
 /// back if there is none to give, or if the client has had enough of them.
 pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport: Transport) -> Option<Vec<u8>>
@@ -98,12 +92,14 @@ pub fn handle_packet(packet: [u8], client: Option<std.sys.SocketAddr>, transport
     let started = std.sys.Clock.now()
     let from: Option<str> = if client is .Some(address) { .Some(address.text()) } else { .None }
     let (bytes, code, truncated, name, record_type) = if is_update(packet) {
+        // One that no known key signed can come from anywhere, and is not worth a line in the log each time.
+        if !needs_turn(packet) && !(judge_reply(client, transport, "UPDATE") is .Send) { return .None }
         let (bytes, code, zone) = answer_update(packet, from.clone() ?? "unknown")
         (bytes, code, false, zone, "UPDATE")
     } else {
         let catalog = Zones.current()
         defer Shared.release(move catalog)
-        match move catalog.with({ c => respond_within_limit(c, packet, client, transport) }) {
+        match move catalog.with({ c => respond(c, packet, transport, client) }) {
             .Ignored => {
                 Telemetry.ignored()
                 return .None

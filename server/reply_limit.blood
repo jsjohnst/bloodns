@@ -32,6 +32,9 @@ pub layer ReplyLimit.Off: ReplyLimit {
 priv struct Bucket {
     left: i64,
     at_ms: i64,
+    /// Whether to drop the next reply that is over the limit. Taking turns here, and not for all buckets
+    /// together, gives every kind of reply its truncated ones.
+    drops_next: bool,
 }
 
 priv struct Buckets {
@@ -44,7 +47,7 @@ priv struct Buckets {
 }
 
 /// Lets through `per_second` of the same reply to each network.
-pub layer ReplyLimit.PerNetwork(per_second: u32): ReplyLimit needs { std.sys.Clock, std.Log, std.sys.Random } fails { StoreError } {
+pub layer ReplyLimit.PerNetwork(per_second: u32): ReplyLimit needs { Telemetry, std.sys.Clock, std.Log, std.sys.Random } fails { StoreError } {
     let state: Mutex<Buckets> = open_buckets(per_second)?
 
     fn judge(client: std.sys.SocketAddr, reply: str) -> Verdict {
@@ -55,14 +58,18 @@ pub layer ReplyLimit.PerNetwork(per_second: u32): ReplyLimit needs { std.sys.Clo
             let same = bucket_index(s.seed, network, reply)
             let whole = bucket_index(s.seed, network, "")
             let has_same = take(mut s.all[same], rate, now_ms)
-            let has_whole = take(mut s.all[whole], rate * NETWORK_SHARE, now_ms)
-            if has_same && has_whole { (Verdict.Send, false) } else {
+            // What is held back anyway does not use up the share of other replies.
+            if has_same && take(mut s.all[whole], rate * NETWORK_SHARE, now_ms) { (Verdict.Send, false) } else {
+                let over = if has_same { whole } else { same }
+                let drops = s.all[over].drops_next
+                s.all[over].drops_next = !drops
                 s.limited += 1
                 let is_news = s.limited == 1 || now_ms - s.logged_ms >= LIMIT_LOG_MS
                 if is_news { s.logged_ms = now_ms }
-                (if s.limited % 2 == 0 { Verdict.Drop } else { Verdict.Truncate }, is_news)
+                (if drops { Verdict.Drop } else { Verdict.Truncate }, is_news)
             }
         }
+        if !(verdict is .Send) { Telemetry.limited() }
         if is_news {
             let from = client.text()
             std.Log.warn("limiting replies over UDP", [.Str("client", from), .Str("reply", reply)])
@@ -73,7 +80,7 @@ pub layer ReplyLimit.PerNetwork(per_second: u32): ReplyLimit needs { std.sys.Clo
 
 priv fn open_buckets(per_second: u32) -> Mutex<Buckets> needs { std.sys.Random } fails { StoreError } {
     let seed = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail StoreError { message: "the system gives no random bytes" } }
-    let full = Bucket { left: per_second.to_i64() * NETWORK_SHARE * 1000, at_ms: 0 }
+    let full = Bucket { left: per_second.to_i64() * NETWORK_SHARE * 1000, at_ms: 0, drops_next: false }
     Mutex.new(Buckets { all: Vec.filled(BUCKETS, full), seed, limited: 0, logged_ms: 0 })
 }
 
@@ -108,20 +115,11 @@ priv fn bucket_index(seed: Vec<u8>, network: Vec<u8>, reply: str) -> u64 {
     std.crypto.siphash13(a, b, data) % BUCKETS
 }
 
-/// What a reply says, for [[ReplyLimit]]. Clients can make up any number of names that do not exist, so
-/// all of those in a zone count as one.
-pub fn describe_reply(catalog: Catalog, asked: Option<(Name, RecordType)>, code: ResponseCode, reply: [u8]) -> str {
-    let .Some((name, record_type)) = asked else { return code.text() }
-    let has_answers = reply.len() >= HEADER_BYTES && (reply[6] != 0 || reply[7] != 0)
-    if has_answers { return "$name ${record_type.text()}" }
-    if catalog.zone_for(name) is .Some(zone) { "${code.text()} in ${zone.origin}" } else { code.text() }
-}
-
-/// Cuts a reply down to its question and marks it as truncated.
-pub fn cut_reply(reply: [u8], question: Name) -> Vec<u8> {
-    let end = std.num.min(HEADER_BYTES + question.as_wire().len() + 4, reply.len())
-    let out = reply[..end].to_vec()
-    out[2] = out[2] | 0x02
-    for i in 6..HEADER_BYTES { out[i] = 0 }
-    out
+/// What `answer` says, for [[ReplyLimit]]. Clients can make up any number of names that do not exist or that
+/// one wildcard, `DNAME` or delegation covers, so those count as one.
+pub fn describe_answer(catalog: Catalog, question: Question, answer: Answer) -> str {
+    let .Some(zone) = catalog.zone_answering(question.name, question.record_type) else { return answer.code.text() }
+    if answer.code is .NameError { return "NXDOMAIN in ${zone.origin}" }
+    let source = zone.source_of(question.name, question.record_type)
+    if answer.sections.answers.is_empty() { "$source without ${answer.code.text()} answer" } else { "$source ${question.record_type.text()}" }
 }
