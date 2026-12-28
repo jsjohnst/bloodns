@@ -1,22 +1,35 @@
 # bloodns
 
-**Your own name server, with an undo button.** bloodns is an authoritative DNS server: it answers for your domains, from zone files or from a database that you edit in the browser.
+bloodns is an authoritative DNS server. It publishes your domains from zone files, from a database with a web interface, or from a group of servers run by one manager.
 
 [Website](https://jsjohnst.github.io/bloodns/) · [Get started](docs/getting-started.md) · [Documentation](docs/README.md)
 
-![The overview of the admin page, with totals and charts of the traffic](docs/images/overview.webp)
+![The overview of the web interface, with totals and charts of the traffic](docs/images/overview.webp)
 
-- **Edit while it runs.** Every change is checked as a whole zone before it is served, listed in a [history](docs/database.md#history-and-undo), and can be undone.
-- **Sign with [DNSSEC](docs/dnssec.md)** in one click. Signatures renew by themselves.
-- **Let machines update their own addresses**: laptops and scripts with `nsupdate`, and routers through their [Dynamic DNS](docs/dynamic-dns.md) page.
-- **Copy zones** to and from [other servers](docs/secondaries.md) such as BIND and Knot.
-- **See what happens**: live queries, charts, [Prometheus metrics, alerts and a Grafana dashboard](docs/monitoring.md).
-- **Leave whenever you like.** Exports and [backups](docs/backups.md) are standard zone files.
+## Three ways to run it
 
-It is written in the [Blood](https://blood-lang.org) programming language, and does not look up other people's names (no recursion).
+| | Zones live in | Use it for |
+| --- | --- | --- |
+| **Static** | zone files that you edit | zones kept in Git or made by another tool; needs nothing but the files |
+| **Live** | an SQLite file | editing in the browser, an API, dynamic updates and DNSSEC, in a single container |
+| **[Fleet](docs/fleet.md)** | one manager, and the memory of up to 32 nodes | several DNS servers that are managed in one place, and go on answering without the manager |
+
+They are the same program with other options, and you can move from one to the next. [Compare them](docs/README.md#three-ways-to-run-it).
+
+## Features
+
+- **Editing** in the browser or over an [HTTP API](docs/api.md). Every change is checked before it is served, and kept in a [history](docs/database.md#history-and-undo) from which it can be undone.
+- **[DNSSEC](docs/dnssec.md)** signing, with signatures that renew themselves.
+- **[Dynamic updates](docs/dynamic-dns.md)** with TSIG keys, and Dynamic DNS for routers.
+- **[Zone transfers](docs/secondaries.md)** to and from other servers, tested with BIND and Knot.
+- **[Fleet](docs/fleet.md)**: changes reach every node within milliseconds, over encrypted connections, and the web interface shows how each node is doing.
+- **[Monitoring](docs/monitoring.md)**: live queries, charts, Prometheus metrics, alert rules and a Grafana dashboard.
+- **[Backups](docs/backups.md)** as standard zone files.
+
+It answers for your own zones only, and is not a resolver. It is written in the [Blood](https://blood-lang.org) programming language.
 
 > [!WARNING]
-> bloodns is young, and Blood itself is [early pre-alpha](https://github.com/anomalyco/blood#readme) and says not to use it in production. Use this to learn, at home or in a lab, and read [Going public](docs/security.md) before you expose it to a network.
+> bloodns is young, and Blood itself is [early pre-alpha](https://github.com/anomalyco/blood#readme) and says not to use it in production. Use bloodns at home, in a lab or to learn, and read [Going public](docs/security.md) before you expose it to a network.
 
 ## Try it
 
@@ -39,7 +52,7 @@ dig @127.0.0.1 -p 5300 www.example.com
 open http://127.0.0.1:8053
 ```
 
-This serves the example zone files, which the admin page only shows. To edit zones there, or to run without a container, go on with [Get started](docs/getting-started.md).
+This is Static mode with the example zones, so the web interface shows them but does not edit them. To make zones of your own, or to run without a container, go on with [Get started](docs/getting-started.md). To try a manager with three nodes, run [`examples/fleet/local.sh start`](docs/fleet.md#try-it-on-a-mac).
 
 ## Documentation
 
@@ -50,6 +63,7 @@ This serves the example zone files, which the admin page only shows. To edit zon
 | [Dynamic DNS](docs/dynamic-dns.md) | [Monitoring](docs/monitoring.md) | [Development](docs/development.md) |
 | [Secondaries](docs/secondaries.md) | [Going public](docs/security.md) | |
 | [DNSSEC](docs/dnssec.md) | [Troubleshooting](docs/troubleshooting.md) | |
+| [Fleet](docs/fleet.md) | | |
 
 ## Contributing
 
