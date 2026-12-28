@@ -35,8 +35,18 @@ jobs:
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Fetch dependencies
         run: blood pkg fetch
+      - name: Check that the built pages match their source
+        run: |
+          ./scripts/build-web.sh
+          git diff --exit-code -- admin/web_files.blood web/src/props.ts || {
+            echo "::error::run scripts/build-web.sh and commit what it writes"; exit 1; }
       - name: Check
         run: blood --frozen check
       - name: Lint

@@ -9,7 +9,9 @@
 | `dnssec/` | keys, signatures and the proofs that a name does not exist |
 | `server/` | the UDP and TCP servers, dynamic updates, metrics and signals |
 | `monitoring/` | files for Prometheus and Grafana |
-| `admin/` | the admin API and page |
+| `admin/` | the admin API, and what each page of the web interface shows |
+| `web/` | the pages of the web interface, in TypeScript |
+| `tools/`, `scripts/` | what builds and tests all this |
 | `docs/` | this manual and the website |
 
 Tests sit beside the code in `*_tests.blood` files. After a change, run:
@@ -23,6 +25,30 @@ blood lint
 GitHub runs these on every pull request, and then builds the server and tries it with `scripts/smoke-test.sh`. To do the same here, run `scripts/smoke-test.sh build/bloodns` after a build.
 
 [`AGENTS.md`](https://github.com/jsjohnst/bloodns/blob/main/AGENTS.md) has the same advice for coding agents.
+
+## The web interface
+
+The pages are [SolidJS](https://solidjs.com) components in `web/src/`, connected to the server by [blood-solidjs](https://github.com/jsjohnst/blood-solidjs). A handler in `admin/admin.blood` names a page and gives it a struct from `admin/pages.blood`, and the page gets that as typed props:
+
+```blood
+fn server_page(authorization: Option<str>, cookie: Option<str>) -> http.Response {
+    solid.page("Server", server_page(info, shell_for(zone_facts(), info, authorization, cookie)))
+}
+```
+
+An open page asks for its own address again every two seconds and redraws what is different. Changes go through the [HTTP API](api.md), like those of any other client.
+
+After you change something in `web/`, or a struct that a page shows, build the pages. This needs Node.js 22.12 or newer:
+
+```sh
+scripts/build-web.sh
+```
+
+It writes the TypeScript types to `web/src/props.ts` and the built files to `admin/web_files.blood`. Both are committed, so that building the server needs only Blood and the program needs no files beside it. CI builds them again and fails if they differ.
+
+- Solid here is version 2, which differs a lot from 1. Read `web/node_modules/solid-js/CHEATSHEET.md` first.
+- Pages are rendered in the browser only. blood-solidjs can also render them in the server, but a fault in its JavaScript engine would then stop DNS as well.
+- The server's `Content-Security-Policy` refuses inline scripts and styles, so don't write a fixed `style` attribute.
 
 ## This manual
 

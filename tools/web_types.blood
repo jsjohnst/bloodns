@@ -1,0 +1,18 @@
+/// Prints the TypeScript types of what the web app gets from the server. `scripts/build-web.sh` keeps them in
+/// `web/src/props.ts`.
+namespace bloodns.tools
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let types = solid.Types.new()
+    types.add<bloodns.OverviewPage>("OverviewPage")
+    types.add<bloodns.ZonesPage>("ZonesPage")
+    types.add<bloodns.ZonePage>("ZonePage")
+    types.add<bloodns.QueriesPage>("QueriesPage")
+    types.add<bloodns.AccessPage>("AccessPage")
+    types.add<bloodns.ServerPage>("ServerPage")
+    types.add<bloodns.ChangeDetail>("ChangeDetail")
+    types.add<bloodns.EditSummary>("EditSummary")
+    types.add<bloodns.NewKey>("NewKey")
+    types.add<bloodns.NewHost>("NewHost")
+    std.sys.Stdio.write_out(types.text())?
+}

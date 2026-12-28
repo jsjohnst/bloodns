@@ -11,6 +11,13 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "metrics", source: .Blood, caps: [] }
+        // The pages of the admin interface, without the part that renders them on the server.
+        Dep {
+            name: "solid"
+            source: .Git { url: "https://github.com/jsjohnst/blood-solidjs.git", tag: "v0.1.0", path: "solid" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "html", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         // Only for ECDSA signatures.

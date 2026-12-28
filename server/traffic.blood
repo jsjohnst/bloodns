@@ -21,7 +21,7 @@ pub struct Traffic {
     minutes: Vec<Minute>,
 }
 
-@derive(std.Json, Copy, Eq, Show)
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
 pub struct TrafficPoint {
     /// When the point starts.
     pub at_ms: i64,
@@ -35,7 +35,7 @@ pub struct TrafficPoint {
 }
 
 /// Counts over some time, each for `step_minutes`. The last one is still being counted.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct TrafficView {
     pub step_minutes: i64,
     pub points: Vec<TrafficPoint>,

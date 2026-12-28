@@ -14,7 +14,7 @@ priv const MAX_SET_BYTES: u64 = 64_000
 priv const RECORD_BYTES: u64 = 12
 
 /// Why a zone cannot be served: `at` is `FILE:LINE`, or `FILE` when no single line is at fault.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ZoneError {
     pub at: str,
     pub message: str,

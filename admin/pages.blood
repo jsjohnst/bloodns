@@ -1,0 +1,360 @@
+/// The pages of the admin interface: what each one shows. `web/` has the Solid components that show it, whose
+/// TypeScript types are made from the structs here with `scripts/build-web.sh`.
+namespace bloodns
+
+/// Records shown on a zone's page at once.
+priv const MAX_SHOWN_ROWS: u64 = 500
+
+/// Something that needs an operator, and the page that has more about it.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Notice {
+    pub text: str,
+    pub link: str,
+}
+
+/// What every page needs.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Shell {
+    pub now_ms: i64,
+    /// How the server runs: `static` from zone files, or `live` from a database.
+    pub mode: str,
+    /// Whether there is something to see about keys and routers.
+    pub has_access: bool,
+    /// Whether callers have to sign in.
+    pub login: bool,
+    pub user: str,
+    /// Whether zones can be changed here, and this caller may.
+    pub editable: bool,
+    /// Whether the zones come from a database.
+    pub has_database: bool,
+    pub zone_source: str,
+    /// What the database would not give, so that nothing on the page passes for all there is.
+    pub faults: Vec<str>,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct SignInPage {
+    /// The one account there is.
+    pub user: str,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct OverviewPage {
+    pub shell: Shell,
+    pub problems: Vec<Notice>,
+    pub started_at_ms: i64,
+    pub summary: CatalogSummary,
+    pub totals: Totals,
+    pub minutes: i64,
+    pub traffic: TrafficView,
+}
+
+/// A zone in the list of them all.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ZoneRow {
+    pub status: ZoneStatus,
+    /// The primary of a copy, else empty.
+    pub copied_from: str,
+    pub signed: bool,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ZonesPage {
+    pub shell: Shell,
+    /// Changes whenever something else on the page does.
+    pub revision: str,
+    pub zones: Vec<ZoneRow>,
+    pub copies: Vec<CopiedZoneView>,
+    /// The names of the keys a copy can be asked for with.
+    pub keys: Vec<str>,
+    pub aliases: Vec<AliasView>,
+    /// Signing keys whose zone is gone or did not load.
+    pub orphans: Vec<SignedZoneView>,
+    pub changes: Vec<ChangeView>,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ZonePage {
+    pub shell: Shell,
+    pub origin: str,
+    /// Whether the zone is here. If not, the rest is empty.
+    pub found: bool,
+    /// Changes whenever something else on the page does.
+    pub revision: str,
+    pub filter: str,
+    pub record_count: u64,
+    /// How many records the filter lets through. Only the first of them are in `records`.
+    pub matching: u64,
+    pub records: Vec<RecordView>,
+    /// The primary of a copy, else empty.
+    pub copied_from: str,
+    pub signing: Option<SignedZoneView>,
+    pub changes: Vec<ChangeView>,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct QueriesPage {
+    pub shell: Shell,
+    /// What was looked up, empty for nothing.
+    pub name: str,
+    pub record_type: str,
+    pub answer: Option<LookupView>,
+    /// Why there is no answer.
+    pub error: str,
+    pub queries: Vec<QueryEvent>,
+    pub codes: Vec<CodeCount>,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct AccessPage {
+    pub shell: Shell,
+    pub keys: Vec<KeyView>,
+    pub hosts: Vec<HostView>,
+    /// Where routers send updates, empty if they cannot.
+    pub dyndns_address: str,
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ServerPage {
+    pub shell: Shell,
+    pub started_at_ms: i64,
+    pub dns_address: str,
+    pub admin_address: str,
+    pub dyndns_address: str,
+    pub backups: BackupStatus,
+}
+
+/// Everything about zones that the pages share.
+priv struct ZoneFacts {
+    statuses: Vec<ZoneStatus>,
+    copies: Vec<CopiedZoneView>,
+    signed: Vec<SignedZoneView>,
+    aliases: Vec<AliasView>,
+    faults: Vec<str>,
+}
+
+priv fn zone_facts() -> ZoneFacts needs { Zones, CopiedZones, ZoneKeys, Aliases } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let faults: Vec<str> = []
+    ZoneFacts {
+        statuses: catalog.with({ c => c.files.map { f => zone_status(f) } }),
+        copies: CopiedZones.list(),
+        signed: ZoneKeys.list() catch {
+            StoreError { message } => {
+                faults.push("The signing keys cannot be read: $message")
+                []
+            },
+        },
+        aliases: Aliases.list(),
+        faults,
+    }
+}
+
+/// The address of a zone's page. The name is not in the path, because `http` refuses paths with an encoded
+/// slash, and zones such as `0/25.2.0.192.in-addr.arpa.` have one.
+priv fn zone_link(origin: str) -> str {
+    let out = "/zone?origin="
+    std.enc.push_percent(mut out, origin, .Component)
+    out
+}
+
+priv fn find_problems(facts: ZoneFacts, zone_source: str) -> Vec<Notice> needs { Zones, Backups } {
+    let out: Vec<Notice> = []
+    if facts.statuses.is_empty() {
+        let text = if Zones.is_editable() { "There are no zones yet. Make the first one." } else { "There are no zone files in $zone_source." }
+        out.push(Notice { text, link: "/zones" })
+    }
+    for z in facts.statuses {
+        let .Some(error) = z.error else { continue }
+        if z.origin.is_empty() {
+            out.push(Notice { text: "${z.file} is not served: $error", link: "/zones" })
+        } else {
+            out.push(Notice { text: "${z.origin} could not be reloaded, so an older version is served: $error", link: zone_link(z.origin) })
+        }
+    }
+    for c in facts.copies { if !c.error.is_empty() { out.push(Notice { text: "${c.name} cannot be copied from ${c.primary}: ${c.error}", link: "/zones" }) } }
+    for a in facts.aliases { if !a.error.is_empty() { out.push(Notice { text: "The ALIAS target ${a.target} cannot be looked up: ${a.error}", link: "/zones" }) } }
+    let backups = Backups.status()
+    if backups.error is .Some(error) { out.push(Notice { text: "The latest backup failed: $error", link: "/server" }) }
+    if !backups.missing.is_empty() { out.push(Notice { text: "The backups lack zones that did not load: ${std.text.join(backups.missing, ", ")}", link: "/server" }) }
+    if backups.lacks_keys { out.push(Notice { text: "The backups lack the DNSSEC keys until you sign in with the password again", link: "/server" }) }
+    out
+}
+
+priv fn shell_for(facts: ZoneFacts, info: ServerInfo, authorization: Option<str>, cookie: Option<str>) -> Shell needs { Zones, UpdateKeys, AdminAccess, std.sys.Clock } {
+    let caller = AdminAccess.identify(authorization, cookie)
+    let can_write = if caller is .Some(c) { c.can_write } else { false }
+    let has_database = Zones.is_editable()
+    Shell {
+        now_ms: std.time.wall_ns() / 1_000_000,
+        mode: if has_database { "live" } else { "static" },
+        has_access: has_database || !UpdateKeys.list().is_empty(),
+        login: AdminAccess.is_required(),
+        user: if caller is .Some(c) { c.name.clone() } else { "" },
+        editable: has_database && can_write,
+        has_database,
+        zone_source: info.zone_source.clone(),
+        faults: facts.faults.clone(),
+    }
+}
+
+priv fn overview_page(info: ServerInfo, facts: ZoneFacts, shell: Shell, minutes: i64) -> OverviewPage needs { Zones, Backups, Telemetry } {
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    OverviewPage {
+        shell: shell.clone(), problems: find_problems(facts, info.zone_source), started_at_ms: info.started_at_ms, summary: catalog.with({ c => c.summary() }), totals: Telemetry.totals(),
+        minutes, traffic: Telemetry.traffic(shell.now_ms, info.started_at_ms, minutes),
+    }
+}
+
+priv fn primary_of(facts: ZoneFacts, origin: str) -> str {
+    for c in facts.copies { if c.name == origin { return c.primary.clone() } }
+    ""
+}
+
+priv fn latest_changes(origin: Option<Name>, mut shell: Shell) -> Vec<ChangeView> needs { Zones } {
+    let found = Zones.changes(origin, i64.MAX) catch {
+        StoreError { message } => {
+            shell.faults.push("The changes are missing here: $message")
+            return []
+        },
+    }
+    found.map { c => change_view(c) }
+}
+
+priv fn zones_page(facts: ZoneFacts, move shell: Shell) -> ZonesPage needs { Zones, UpdateKeys } {
+    let changes = latest_changes(.None, mut shell)
+    let now_ms = shell.now_ms
+    // The time would make every page a new one.
+    shell.now_ms = 0
+    let page = ZonesPage {
+        shell, revision: "",
+        zones: facts.statuses.map { s =>
+            ZoneRow { status: s.clone(), copied_from: primary_of(facts, s.origin), signed: facts.signed.any({ k => k.zone == s.origin }) }
+        },
+        copies: facts.copies.clone(),
+        keys: UpdateKeys.list().map { k => k.name.clone() },
+        aliases: facts.aliases.clone(),
+        orphans: [k.clone() for k in facts.signed if !facts.statuses.any({ s => s.origin == k.zone })],
+        changes,
+    }
+    page.revision = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(std.json.encode(page))))
+    page.shell.now_ms = now_ms
+    page
+}
+
+/// Tells one state of a zone's page from another.
+priv fn zone_revision(facts: ZoneFacts, origin: str) -> str {
+    let serial: u32 = 0
+    let is_found = false
+    for s in facts.statuses {
+        if s.origin != origin { continue }
+        serial = s.serial
+        is_found = true
+    }
+    let key = ""
+    for k in facts.signed { if k.zone == origin { key = "${k.ds}${k.error}" } }
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str("$is_found $serial ${primary_of(facts, origin)} $key ${std.text.join(facts.faults, " ")}")))
+}
+
+/// The records of a zone that hold `filter`, the top of the zone first and then by name, so that hosts are under
+/// their domain.
+priv fn matching_records(zone: Zone, filter: str) -> Vec<RecordView> {
+    let wanted = std.text.ascii_lower_str(filter)
+    let keyed: Vec<(Vec<u8>, RecordView)> = []
+    for r in zone.records() {
+        let shown = RecordView { name: r.owner.text(), ttl: r.ttl, record_type: r.data.record_type().text(), data: r.data.text() }
+        if !wanted.is_empty() && !std.text.ascii_lower_str("${shown.name} ${shown.record_type} ${shown.data}").contains(wanted) { continue }
+        let key: Vec<u8> = if r.data is .Soa(_) { [] } else { sort_bytes(r.owner) }
+        for b in std.bytes.of_str(shown.record_type) { if !key.is_empty() { key.push(b) } }
+        keyed.push((key, shown))
+    }
+    keyed.sort_by({ a, b => compare_bytes(a.0, b.0) })
+    keyed.map { k => k.1.clone() }
+}
+
+priv fn zone_page(facts: ZoneFacts, move shell: Shell, name: Name, filter: str) -> ZonePage needs { Zones } {
+    let origin = name.text()
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    let found: Option<(u64, Vec<RecordView>)> = catalog.with { c => if c.zone(name) is .Some(z) { .Some((z.record_count, matching_records(z, filter))) } else { .None } }
+    let is_found = found is .Some(_)
+    let (record_count, records) = found ?? (0, [])
+    let matching = records.len()
+    records.truncate(MAX_SHOWN_ROWS)
+    let signing: Option<SignedZoneView> = .None
+    for k in facts.signed { if k.zone == origin { signing = .Some(k.clone()) } }
+    let changes = latest_changes(.Some(name.clone()), mut shell)
+    ZonePage {
+        shell, origin, found: is_found, revision: zone_revision(facts, origin), filter: filter.clone(), record_count, matching, records,
+        copied_from: primary_of(facts, origin), signing, changes,
+    }
+}
+
+priv fn queries_page(shell: Shell, name: str, record_type: str) -> QueriesPage needs { Zones, Aliases, Telemetry } {
+    let error = ""
+    let answer: Option<LookupView> = if name.is_empty() { .None } else {
+        match (try look_up(name, record_type)) {
+            .Ok(found) => .Some(found),
+            .Err(fault) => {
+                error = fault.message.clone()
+                .None
+            },
+        }
+    }
+    QueriesPage {
+        shell: shell.clone(), name: name.clone(), record_type: record_type.clone(), answer, error, queries: Telemetry.recent(), codes: Telemetry.totals().codes,
+    }
+}
+
+priv fn access_page(info: ServerInfo, move shell: Shell) -> AccessPage needs { UpdateKeys, DynamicHosts } {
+    let hosts = DynamicHosts.list() catch {
+        StoreError { message } => {
+            shell.faults.push("The router hosts cannot be read: $message")
+            []
+        },
+    }
+    AccessPage { shell, keys: UpdateKeys.list(), hosts, dyndns_address: dyndns_text(info) }
+}
+
+priv fn server_page(info: ServerInfo, shell: Shell) -> ServerPage needs { Backups } {
+    ServerPage {
+        shell: shell.clone(), started_at_ms: info.started_at_ms, dns_address: info.addresses.dns.text(), admin_address: info.addresses.admin.text(),
+        dyndns_address: dyndns_text(info), backups: Backups.status(),
+    }
+}
+
+/// The built files of the pages, read from the program itself.
+pub fn load_web() -> solid.Bundle fails { solid.Bundle.Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        for (path, text) in WEB_FILES {
+            std.sys.Fs.make_dir_all(std.path.parent("web/$path") ?? "web")?
+            std.sys.write_text("web/$path", text)?
+        }
+        solid.Bundle.load("web")?
+    }
+}
+
+pub fn web_options() -> solid.Options {
+    solid.Options { title: "bloodns", head: html.Html.raw_trusted("<link rel=\"icon\" href=\"/icon.svg\"><meta name=\"color-scheme\" content=\"light dark\">") }
+}
+
+/// Lets the pages' own scripts and styles run and nothing else, wherever they came from.
+priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// Adds the headers that keep other people's text on a page from doing harm, and what is shown out of the browser's
+/// cache, where it would outlast the session.
+pub layer Admin.Headers: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let reply = http.App.handle(mut req)
+            .with_header("Content-Security-Policy", PAGE_POLICY)
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "same-origin")
+        // The app's own files hold no secrets.
+        if path.starts_with("/assets/") || path == "/icon.svg" { reply } else { reply.with_header("Cache-Control", "no-store") }
+    }
+}

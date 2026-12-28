@@ -29,7 +29,7 @@ pub struct Resolved {
 }
 
 /// What the admin interface shows of a target.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct AliasView {
     pub target: str,
     pub addresses: Vec<str>,

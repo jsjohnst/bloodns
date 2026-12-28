@@ -6,7 +6,7 @@
 namespace bloodns
 
 /// What a change to one zone did to a reverse zone.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct ReverseSummary {
     pub zone: str,
     pub added: u64,

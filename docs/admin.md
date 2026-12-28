@@ -12,7 +12,7 @@ The admin page is at <http://127.0.0.1:8053> unless `--admin` says otherwise.
 
 Without `--db`, you can look at everything and reload, but not edit.
 
-![The Zones page: four zones, of which one is signed and one is copied from another server](images/zones.webp)
+![The Zones page: three zones, of which one is signed and one is copied from another server](images/zones.webp)
 
 It answers only to an IP address or `localhost` in the URL, so that a hostile web page cannot reach it under a name of its own.
 

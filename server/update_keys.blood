@@ -25,7 +25,7 @@ pub struct HeldKey {
 }
 
 /// A key without its secret.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct KeyView {
     pub name: str,
     pub algorithm: str,

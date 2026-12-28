@@ -57,7 +57,7 @@ pub fn EditError.text(e: EditError) -> str {
 }
 
 /// What an edit did, or with a dry run would do.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, std.JsonSchema, Eq, Show)
 pub struct EditSummary {
     pub added: u64,
     pub removed: u64,

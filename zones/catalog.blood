@@ -138,7 +138,7 @@ pub fn Catalog.lost_children(c: Catalog) -> Vec<(Name, Name)> {
 }
 
 /// Counts for logs, metrics and the admin interface.
-@derive(Copy, Eq, Show, std.Json)
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
 pub struct CatalogSummary {
     pub zones: u64,
     pub records: u64,
