@@ -4,13 +4,17 @@ namespace bloodns
 
 priv const ALIAS_CHECK_MS: i64 = 300
 /// Targets looked up at once.
-priv const ALIAS_WORKERS: u64 = 4
+priv const ALIAS_WORKERS: u64 = 8
 /// Addresses are asked for again when their TTL ends, but within these limits.
 priv const LEAST_ALIAS_SECONDS: i64 = 30
 priv const LONGEST_ALIAS_SECONDS: i64 = 3600
+/// Between tries when a target keeps failing.
+priv const LONGEST_RETRY_ALIAS_SECONDS: i64 = 960
+/// Addresses kept for one target.
+priv const MAX_ALIAS_ADDRESSES: u64 = 100
 /// How long the last known addresses serve while the resolver fails.
 priv const STALE_ALIAS_SECONDS: i64 = 86_400
-/// The TTL then, and of "no such address".
+/// The least TTL left then, and the one of "no such address".
 priv const SHORT_ALIAS_TTL: u32 = 30
 /// Aliases that lead to aliases.
 priv const MAX_ALIAS_STEPS: u64 = 8
@@ -29,20 +33,36 @@ pub struct Resolved {
 pub struct AliasView {
     pub target: str,
     pub addresses: Vec<str>,
-    /// When the addresses were last confirmed, 0 if never.
+    /// When an address was last confirmed, 0 if never.
     pub good_at_ms: i64,
     /// What went wrong the last time, empty if nothing did.
     pub error: str,
 }
 
-priv struct AliasState {
-    name: Name,
-    v4: Resolved,
-    v6: Resolved,
-    good_at_ms: i64,
+/// One kind of address of a target. Times are on the clock that is never set.
+priv struct Side {
+    latest: Resolved,
+    is_known: bool,
+    good_ms: i64,
     due_ms: i64,
     is_busy: bool,
+    /// In a row.
+    failures: u64,
     error: str,
+    /// For people to read.
+    good_at_wall_ms: i64,
+}
+
+priv struct AliasTarget {
+    v4: Side,
+    v6: Side,
+}
+
+/// A look at a target that is due.
+@derive(Eq)
+pub struct AliasLookup {
+    pub name: Name,
+    pub record_type: RecordType,
 }
 
 pub service Aliases {
@@ -50,95 +70,125 @@ pub service Aliases {
     fn find(name: Name, record_type: RecordType) -> Option<Resolved>
     /// Says which names matter. Others are forgotten.
     fn want(names: Vec<Name>)
-    /// The next name to look up. It is the caller's until [[Aliases.found]] or [[Aliases.failed]].
-    fn take_due(now_ms: i64) -> Option<Name>
-    fn found(name: Name, v4: Resolved, v6: Resolved, now_ms: i64)
+    /// What has been due the longest. It is the caller's until [[Aliases.found]] or [[Aliases.failed]].
+    fn take_due() -> Option<AliasLookup>
+    fn found(lookup: AliasLookup, addresses: Resolved)
     /// Notes a failure: whether it is news.
-    fn failed(name: Name, error: str, now_ms: i64) -> bool
+    fn failed(lookup: AliasLookup, error: str) -> bool
     fn list() -> Vec<AliasView>
 }
 
-pub layer Aliases.Live: Aliases {
-    let states: Mutex<Vec<AliasState>> = no_aliases()
+pub layer Aliases.Live: Aliases needs { std.sys.Clock } {
+    let targets: Mutex<Map<Name, AliasTarget>> = Mutex.new(Map.new())
 
     fn find(name: Name, record_type: RecordType) -> Option<Resolved> {
-        states.with { all =>
-            for s in all {
-                if s.name != name { continue }
-                if s.good_at_ms == 0 { return .None }
-                return .Some(if record_type is .Aaaa { s.v6.clone() } else { s.v4.clone() })
-            }
-            .None
+        let now_ms = steady_ms()
+        targets.with { all =>
+            let .Some(t) = all.get_view(name) else { return .None }
+            let side = if record_type is .Aaaa { t.v6.clone() } else { t.v4.clone() }
+            side.current(now_ms)
         }
     }
 
     fn want(names: Vec<Name>) {
-        states.with { mut all =>
-            all.retain({ s => names.contains(s.name) })
-            for name in names {
-                if !all.any({ s => s.name == name }) { all.push(AliasState { name: name.clone(), v4: nothing_resolved(), v6: nothing_resolved(), good_at_ms: 0, due_ms: 0, is_busy: false, error: "" }) }
-            }
+        targets.with { mut all =>
+            let next: Map<Name, AliasTarget> = Map.new()
+            for name in names { next.insert(name.clone(), all.get_cloned(name) ?? AliasTarget { v4: new_side(), v6: new_side() }) }
+            all = move next
         }
     }
 
-    fn take_due(now_ms: i64) -> Option<Name> {
-        states.with { mut all =>
-            for i in 0..all.len() {
-                if all[i].is_busy || all[i].due_ms > now_ms { continue }
-                all[i].is_busy = true
-                return .Some(all[i].name.clone())
+    fn take_due() -> Option<AliasLookup> {
+        let now_ms = steady_ms()
+        targets.with { mut all =>
+            let best: Option<AliasLookup> = .None
+            let best_ms = now_ms
+            let names = all.keys_view()
+            let held = all.values_view()
+            for i in 0..names.len() {
+                if !held[i].v4.is_busy && held[i].v4.due_ms <= now_ms && (best is .None || held[i].v4.due_ms < best_ms) {
+                    best_ms = held[i].v4.due_ms
+                    best = .Some(AliasLookup { name: names[i].clone(), record_type: .A })
+                }
+                if !held[i].v6.is_busy && held[i].v6.due_ms <= now_ms && (best is .None || held[i].v6.due_ms < best_ms) {
+                    best_ms = held[i].v6.due_ms
+                    best = .Some(AliasLookup { name: names[i].clone(), record_type: .Aaaa })
+                }
             }
-            .None
+            if best is .Some(lookup) { change_side(mut all, lookup, { mut side => side.is_busy = true }) }
+            best
         }
     }
 
-    fn found(name: Name, v4: Resolved, v6: Resolved, now_ms: i64) {
-        states.with { mut all =>
-            for i in 0..all.len() {
-                if all[i].name != name { continue }
-                let seconds = std.num.clamp(std.num.min(v4.ttl, v6.ttl).to_i64(), LEAST_ALIAS_SECONDS, LONGEST_ALIAS_SECONDS)
-                all[i].v4 = v4.clone()
-                all[i].v6 = v6.clone()
-                all[i].good_at_ms = now_ms
-                all[i].due_ms = now_ms + seconds * 1000
-                all[i].is_busy = false
-                all[i].error = ""
+    fn found(lookup: AliasLookup, addresses: Resolved) {
+        let now_ms = steady_ms()
+        let wall_ms = std.time.wall_ns() / 1_000_000
+        targets.with { mut all => change_side(mut all, lookup, { mut side =>
+            side = Side {
+                latest: addresses.clone(), is_known: true, good_ms: now_ms, is_busy: false, failures: 0, error: "", good_at_wall_ms: wall_ms,
+                due_ms: now_ms + std.num.clamp(addresses.ttl.to_i64(), LEAST_ALIAS_SECONDS, LONGEST_ALIAS_SECONDS) * 1000,
             }
-        }
+        }) }
     }
 
-    fn failed(name: Name, error: str, now_ms: i64) -> bool {
-        states.with { mut all =>
-            for i in 0..all.len() {
-                if all[i].name != name { continue }
-                let is_news = all[i].error != error
-                all[i].error = error.clone()
-                all[i].due_ms = now_ms + LEAST_ALIAS_SECONDS * 1000
-                all[i].is_busy = false
-                all[i].v4.ttl = SHORT_ALIAS_TTL
-                all[i].v6.ttl = SHORT_ALIAS_TTL
-                if now_ms - all[i].good_at_ms > STALE_ALIAS_SECONDS * 1000 { all[i].good_at_ms = 0 }
-                return is_news
-            }
-            false
+    fn failed(lookup: AliasLookup, error: str) -> bool {
+        let now_ms = steady_ms()
+        targets.with { mut all =>
+            let is_news = false
+            change_side(mut all, lookup, { mut side =>
+                is_news = side.error != error
+                side.error = error.clone()
+                side.is_busy = false
+                // Ever longer, so that dead targets do not keep the others waiting.
+                side.due_ms = now_ms + std.num.min(LEAST_ALIAS_SECONDS << std.num.min(side.failures, 10).to_i64(), LONGEST_RETRY_ALIAS_SECONDS) * 1000
+                side.failures += 1
+            })
+            is_news
         }
     }
 
     fn list() -> Vec<AliasView> {
-        states.with { all => all.map { s =>
-            let addresses: Vec<str> = []
-            if s.good_at_ms != 0 {
-                for d in s.v4.data { addresses.push(d.text()) }
-                for d in s.v6.data { addresses.push(d.text()) }
+        let now_ms = steady_ms()
+        targets.with { all =>
+            let out: Vec<AliasView> = []
+            let names = all.keys_view()
+            let held = all.values_view()
+            for i in 0..names.len() {
+                let addresses: Vec<str> = []
+                let good_at_ms: i64 = 0
+                let error = ""
+                for (kind, side) in [("A", held[i].v4.clone()), ("AAAA", held[i].v6.clone())] {
+                    if side.current(now_ms) is .Some(r) {
+                        for d in r.data { addresses.push(d.text()) }
+                        good_at_ms = std.num.max(good_at_ms, side.good_at_wall_ms)
+                    }
+                    if !side.error.is_empty() && !error.contains(side.error) { error = if error.is_empty() { "$kind: ${side.error}" } else { "$error; $kind: ${side.error}" } }
+                }
+                out.push(AliasView { target: names[i].text(), addresses, good_at_ms, error })
             }
-            AliasView { target: s.name.text(), addresses, good_at_ms: s.good_at_ms, error: s.error.clone() }
-        } }
+            out
+        }
     }
 }
 
-priv fn no_aliases() -> Mutex<Vec<AliasState>> {
-    let none: Vec<AliasState> = []
-    Mutex.new(move none)
+priv fn new_side() -> Side {
+    Side { latest: nothing_resolved(), is_known: false, good_ms: 0, due_ms: i64.MIN, is_busy: false, failures: 0, error: "", good_at_wall_ms: 0 }
+}
+
+/// What to serve now, with what is left of the TTL.
+priv fn Side.current(s: Side, now_ms: i64) -> Option<Resolved> {
+    let age = (now_ms - s.good_ms) / 1000
+    if !s.is_known || age > STALE_ALIAS_SECONDS { return .None }
+    let out = s.latest.clone()
+    out.ttl = std.num.clamp(out.ttl.to_i64() - age, std.num.min(out.ttl, SHORT_ALIAS_TTL).to_i64(), out.ttl.to_i64()).to_u32()
+    .Some(out)
+}
+
+priv fn change_side(mut all: Map<Name, AliasTarget>, lookup: AliasLookup, change: (mut Side) -> ()) {
+    let .Some(found) = all.get_cloned(lookup.name) else { return }
+    let target = found
+    if lookup.record_type is .Aaaa { change(mut target.v6) } else { change(mut target.v4) }
+    let _ = all.insert(lookup.name.clone(), move target)
 }
 
 priv fn nothing_resolved() -> Resolved { Resolved { data: [], ttl: SHORT_ALIAS_TTL } }
@@ -191,13 +241,18 @@ pub fn fill_alias(catalog: Catalog, answer: Answer, alias: AliasUse, record_type
     let out = answer.clone()
     out.alias = .None
     for data in r.data { out.sections.answers.push(Record { owner: alias.owner.clone(), ttl: std.num.min(alias.ttl, r.ttl), data: data.clone() }) }
-    if r.data.is_empty() && catalog.zone_for(alias.owner) is .Some(zone) { out.sections.authority.push(zone.negative_soa()) }
+    if r.data.is_empty() && catalog.zone_for(alias.owner) is .Some(zone) {
+        // The target may get an address at any time.
+        let soa = zone.negative_soa()
+        soa.ttl = std.num.min(soa.ttl, std.num.min(alias.ttl, r.ttl))
+        out.sections.authority.push(move soa)
+    }
     out
 }
 
 /// Keeps the addresses of all targets fresh by asking `resolver`, until `stop` is cancelled.
 pub fn keep_aliases(resolver: Option<std.sys.SocketAddr>, stop: std.tasks.CancelToken)
-    needs { Zones, Aliases, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { Zones, Aliases, std.Log, std.sys.Net, std.sys.Random, std.tasks.Tasks }
 {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -237,30 +292,28 @@ pub fn outside_targets(catalog: Catalog) -> Vec<Name> {
 }
 
 priv fn resolve_aliases(resolver: Option<std.sys.SocketAddr>, stop: std.tasks.CancelToken)
-    needs { Aliases, std.Log, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { Zones, Aliases, std.Log, std.sys.Net, std.sys.Random, std.tasks.Tasks }
 {
     while !stop.is_cancelled() {
-        let .Some(name) = Aliases.take_due(std.time.wall_ns() / 1_000_000) else {
+        let .Some(lookup) = Aliases.take_due() else {
             std.tasks.sleep(std.time.millis(ALIAS_CHECK_MS)) ?? ()
             continue
         }
         let error = try {
             let from = resolver ?? fail Fault { message: "there is no resolver to ask; set one with --resolver" }
-            let v4 = ask_resolver(from, name, .A)?
-            let v6 = ask_resolver(from, name, .Aaaa)?
-            Aliases.found(name, v4, v6, std.time.wall_ns() / 1_000_000)
+            Aliases.found(lookup, ask_resolver(from, lookup.name, lookup.record_type)?)
             ""
         } catch { Fault { message } => message }
         if stop.is_cancelled() { return }
-        if !error.is_empty() && Aliases.failed(name, error, std.time.wall_ns() / 1_000_000) {
-            std.Log.warn("cannot look up the target of an ALIAS record; trying again", [.Str("target", name.text()), .Str("error", error)])
+        if !error.is_empty() && Aliases.failed(lookup, error) {
+            std.Log.warn("cannot look up the target of an ALIAS record; trying again", [.Str("target", lookup.name.text()), .Str("type", lookup.record_type.text()), .Str("error", error)])
         }
     }
 }
 
 /// Asks for the addresses of `name`.
 priv fn ask_resolver(resolver: std.sys.SocketAddr, name: Name, record_type: RecordType) -> Resolved
-    needs { std.sys.Net, std.sys.Random, std.tasks.Tasks }
+    needs { Zones, std.sys.Net, std.sys.Random, std.tasks.Tasks }
     fails { Fault }
 {
     try {
@@ -271,7 +324,11 @@ priv fn ask_resolver(resolver: std.sys.SocketAddr, name: Name, record_type: Reco
         let short = ask_over_udp(resolver, question)?
         let reply = if short.truncated { ask_over_tcp(resolver, question)? } else { short }
         if reply.code != 0 && reply.code != 3 { fail Fault { message: "the resolver answers ${code_name(reply.code)}" } }
-        follow_answers(reply.answers, name, record_type)
+        let (found, hops) = follow_answers(reply.answers, name, record_type)
+        if hops.len() >= MAX_CHAIN { fail Fault { message: "the target leads round in a circle" } }
+        if found.data.is_empty() && reply.is_referral { fail Fault { message: "the resolver only names other servers; it must be one that looks names up" } }
+        if leads_back(hops, record_type) { fail Fault { message: "the target leads back to an ALIAS here" } }
+        found
     } catch {
         Fault { message } => fail Fault { message },
         Hangup.Closed | Hangup.Ignored => fail Fault { message: "the resolver hung up" },
@@ -320,13 +377,28 @@ pub fn is_reply_to(packet: [u8], question: [u8]) -> bool {
     if packet.len() < question.len() || packet[2] & 0x80 == 0 { return false }
     for i in 0..question.len() {
         if i >= 2 && i < HEADER_BYTES { continue }
-        if std.text.ascii_lower(packet[i]) != std.text.ascii_lower(question[i]) { return false }
+        let is_same = if i < 2 { packet[i] == question[i] } else { std.text.ascii_lower(packet[i]) == std.text.ascii_lower(question[i]) }
+        if !is_same { return false }
     }
     packet[4] == 0 && packet[5] == 1
 }
 
-/// The addresses that `answers` lead to from `name`. Records about anything else are left out.
-pub fn follow_answers(answers: Vec<Record>, name: Name, record_type: RecordType) -> Resolved {
+/// Whether one of these names, where the resolver came by, is here and needs the resolver itself. What it says about
+/// such a name is only what this server said before.
+priv fn leads_back(hops: Vec<Name>, record_type: RecordType) -> bool needs { Zones } {
+    if hops.is_empty() { return false }
+    let catalog = Zones.current()
+    defer Shared.release(move catalog)
+    catalog.with { c => hops.any({ hop => match look_here(c, hop, record_type) {
+        .Known(_) => false,
+        .Elsewhere(name) => name != hop,
+        .Endless => true,
+    } }) }
+}
+
+/// The addresses that `answers` lead to from `name`, and the names on the way. Records about anything else are left out.
+pub fn follow_answers(answers: Vec<Record>, name: Name, record_type: RecordType) -> (Resolved, Vec<Name>) {
+    let hops: Vec<Name> = []
     let at = name.clone()
     let ttl: u32 = 0x7fff_ffff
     for _ in 0..MAX_CHAIN {
@@ -334,7 +406,7 @@ pub fn follow_answers(answers: Vec<Record>, name: Name, record_type: RecordType)
         let next: Option<Name> = .None
         for r in answers {
             if r.owner != at { continue }
-            if r.data.record_type() == record_type {
+            if r.data.record_type() == record_type && data.len() < MAX_ALIAS_ADDRESSES {
                 data.push(r.data.clone())
                 ttl = std.num.min(ttl, r.ttl)
             }
@@ -343,10 +415,11 @@ pub fn follow_answers(answers: Vec<Record>, name: Name, record_type: RecordType)
                 ttl = std.num.min(ttl, r.ttl)
             }
         }
-        if !data.is_empty() { return Resolved { data, ttl } }
+        if !data.is_empty() { return (Resolved { data, ttl }, hops) }
         at = (next ?? break).clone()
+        hops.push(at.clone())
     }
-    nothing_resolved()
+    (nothing_resolved(), hops)
 }
 
 /// The first name server that the system is set up to use.

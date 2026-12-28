@@ -496,6 +496,8 @@ priv fn read_service(mut f: Fields, record_type: RecordType, origin: Name) -> Re
 priv fn parse_raw(record_type: RecordType, move bytes: Vec<u8>) -> RecordData fails { Fault } {
     match record_type {
         .Hinfo | .Ds | .Sshfp | .Tlsa | .Naptr | .Svcb | .Https | .Other(_) => raw_data(record_type, move bytes),
+        // Other servers, and older versions of this one, know it only as bytes.
+        .Alias => RecordData.read(.Alias, bytes, 0, bytes.len()) ?? fail Fault { message: "the data is not a domain name" },
         _ => fail Fault { message: "write ${record_type.text()} data in its usual form" },
     }
 }

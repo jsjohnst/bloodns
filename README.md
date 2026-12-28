@@ -126,7 +126,7 @@ A `CNAME` cannot stand at the top of a zone, beside its SOA and NS records. An `
 @    IN ALIAS  mysite.hosting.example.
 ```
 
-It cannot share a name with `A`, `AAAA` or `CNAME` records. A target in a zone served here is looked up on the spot. For any other target, the server asks a resolver in advance, and again whenever the TTL ends: the first in `/etc/resolv.conf`, or the one that `--resolver` names. If the resolver fails, the last known addresses are served for up to a day. Until the first answer comes, clients get `SERVFAIL`. The admin page lists the targets and what was found.
+It cannot share a name with `A`, `AAAA` or `CNAME` records. A target in a zone served here is looked up on the spot. For any other target, the server asks a resolver in advance: the first in `/etc/resolv.conf`, or the one that `--resolver` names. It asks again when the TTL ends, but at least every hour and at most every 30 seconds. If the resolver fails, the last known addresses are served for up to a day. Until the first answer comes, clients get `SERVFAIL`. The admin page lists the targets and what was found. Whoever may change records can have the server look up any name this way, also one that only your own resolver knows, and see its addresses.
 
 `ALIAS` is not a standard type. A secondary gets the record itself in a zone transfer, so it must know `ALIAS` too, as bloodns does. BIND, NSD and Knot do not, and would say that the name has no address. PowerDNS uses the same type number, but needs its own resolver setting.
 
@@ -249,7 +249,7 @@ The replies are those of the protocol:
 | `badauth` | wrong password, or no such host |
 | `notfqdn`, `numhost` | the host name is missing or wrong, or there is more than one |
 | `nohost` | no zone here holds the name any more |
-| `dnserr` | the address is missing or cannot be used, or the name has a `CNAME` record; the log says which |
+| `dnserr` | the address is missing or cannot be used, or the name has a `CNAME` or `ALIAS` record; the log says which |
 | `911` | the host changed 10 times within an hour, or the database failed; try again later |
 
 A password works for its one name, and for the `PTR` records of the [addresses it sets](#reverse-records); the database keeps just a hash of it. The protocol sends it readable by anyone on the way, so use it within your own network, or put a proxy that speaks HTTPS in front and make sure the router sends `myip`. Strangers cannot change anything, but they can keep the port busy, so let a firewall admit only the networks your routers are in.
