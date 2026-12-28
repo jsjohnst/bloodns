@@ -204,6 +204,27 @@ summary { cursor: pointer; color: var(--quiet); margin-bottom: .5rem; }
       <tbody id="keys"></tbody>
     </table></div>
   </section>
+  <section id="hosts-section" hidden>
+    <div class="row"><h2>Router hosts</h2><span class="grow"></span><button id="host-open">Add host</button></div>
+    <p id="hosts-note"></p>
+    <div class="editor" id="host-editor" hidden>
+      <form id="host">
+        <label class="data">Name whose address the router sets<input name="name" required autocomplete="off" spellcheck="false" placeholder="home.example.com"></label>
+        <button class="main">Make password</button>
+        <button type="button" id="host-cancel">Cancel</button>
+      </form>
+      <p class="message bad" id="host-message" role="alert"></p>
+    </div>
+    <div class="editor" id="host-made" hidden>
+      <div class="row"><strong id="host-made-title"></strong><span class="grow"></span><button id="host-close">Close</button></div>
+      <p>Put these into the Dynamic DNS page of the router. The password is shown only now.</p>
+      <pre class="diff" id="host-setup"></pre>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Host</th><th>Added</th><th>Last update</th><th>Address sent</th><th></th></tr></thead>
+      <tbody id="hosts"></tbody>
+    </table></div>
+  </section>
   <section id="backups-section" hidden>
     <div class="row"><h2>Backups</h2><span class="grow"></span><button id="backup-now">Back up now</button></div>
     <dl class="facts setup" id="backups"></dl>
@@ -336,7 +357,7 @@ function showStatus(s) {
     ["Uptime", duration(s.now_ms - s.started_at_ms)],
   ]);
   facts($("codes"), t.codes.map(c => [c.code, number(c.count)]));
-  facts($("setup"), [["DNS", s.dns_address], ["Admin", s.admin_address], ["Zones from", s.zone_source], ["Started", new Date(s.started_at_ms).toLocaleString()]]);
+  facts($("setup"), [["DNS", s.dns_address], ["Admin", s.admin_address], ...(s.dyndns_address ? [["Routers", s.dyndns_address]] : []), ["Zones from", s.zone_source], ["Started", new Date(s.started_at_ms).toLocaleString()]]);
   const b = s.backups;
   $("backups-section").hidden = !b.dir;
   facts($("backups"), [
@@ -362,7 +383,8 @@ function showStatus(s) {
     return row(cell(name), cell(z.file), cell(state), cell(z.origin ? z.serial : "", "n"), cell(number(z.records), "n"), cell(time(z.loaded_at_ms)));
   }), 6, s.editable ? "The database holds no zones yet: import one" : "No .zone files in the zone directory");
   editable = s.editable;
-  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = $("zone-changes").hidden = $("changes-section").hidden = $("keys-section").hidden = !editable;
+  dyndnsAddress = s.dyndns_address;
+  $("import-open").hidden = $("record-add").hidden = $("zone-delete").hidden = $("zone-changes").hidden = $("changes-section").hidden = $("keys-section").hidden = $("hosts-section").hidden = !editable;
   // Look for new changes when a zone came, went or moved on.
   const key = s.zones.map(z => z.origin + z.serial).join(" ") + "!";
   if (editable && key !== changes.key) { changes.key = key; loadChanges(false); }
@@ -504,6 +526,45 @@ $("key").onsubmit = async event => {
   } catch (e) { $("key-message").textContent = e.message; }
   loadKeys().catch(() => {});
 };
+let hostsShown = "", dyndnsAddress = "";
+async function loadHosts() {
+  const hosts = await get("/api/dynamic-hosts");
+  if ($("content").hidden) return;
+  $("hosts-note").textContent = dyndnsAddress ? `Routers send their address to ${dyndnsAddress}.` : "Off: start the server with --dyndns to let routers send their address.";
+  const latest = JSON.stringify(hosts);
+  if (latest === hostsShown) return;
+  hostsShown = latest;
+  fill($("hosts"), hosts.map(h => {
+    const at = ms => new Date(ms).toLocaleString();
+    const tr = row(cell(h.name), cell(at(h.created_at_ms)), cell(h.seen_at_ms ? at(h.seen_at_ms) : "not since the start"), cell(h.addresses), cell("", "actions"));
+    tr.lastChild.append(action("Remove", "Remove host " + h.name, () => removeHost(h)));
+    return tr;
+  }), 5, "No hosts");
+}
+async function removeHost(host) {
+  if (!confirm(`Remove ${host.name}? Its password stops working. The records it has now stay.`)) return;
+  try { await post("/api/remove-dynamic-host", { name: host.name }); notify(`Removed the host ${host.name}`, "good"); }
+  catch (e) { notify("Not removed: " + e.message, "bad"); }
+  loadHosts().catch(() => {});
+}
+function closeHostSetup() { $("host-made").hidden = true; $("host-setup").textContent = ""; }
+$("host-open").onclick = () => { closeHostSetup(); $("host-message").textContent = ""; $("host-editor").hidden = false; $("host").elements.name.focus(); };
+$("host-cancel").onclick = () => { $("host").reset(); $("host-editor").hidden = true; };
+$("host-close").onclick = closeHostSetup;
+$("host").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.target;
+  try {
+    const made = await post("/api/new-dynamic-host", { name: form.elements.name.value.trim() });
+    const host = made.name.replace(/\.$/, ""), port = dyndnsAddress.split(":").pop() || "PORT";
+    $("host-made-title").textContent = host;
+    $("host-setup").textContent = `Host name:  ${host}\nUser name:  ${host} (any name works)\nPassword:   ${made.password}\nUpdate URL: http://${location.hostname}:${port}/nic/update?hostname=${host}&myip=<ipaddr>`;
+    form.reset();
+    $("host-editor").hidden = true;
+    $("host-made").hidden = false;
+  } catch (e) { $("host-message").textContent = e.message; }
+  loadHosts().catch(() => {});
+};
 async function loadChanges(older) {
   const zone = changes.zone, last = changes.list[changes.list.length - 1];
   const query = new URLSearchParams();
@@ -580,12 +641,13 @@ function showQueries() {
 /// Swaps the page for the sign-in form, and forgets what was on show.
 function showSignIn(needed) {
   if (needed && !$("content").hidden) {
-    closeZone(); trafficAt = 0; keysShown = "";
+    closeZone(); trafficAt = 0; keysShown = hostsShown = "";
+    closeHostSetup(); $("host").reset(); $("host-editor").hidden = true; $("host-message").textContent = "";
     closeKeyFile(); $("key").reset(); $("key-editor").hidden = true; $("key-message").textContent = "";
     queries = [];
     Object.assign(changes, { zone: "", list: [], more: false, key: "" });
     notify("");
-    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names", "backups", "traffic", "charts", "keys"]) $(id).replaceChildren();
+    for (const id of ["totals", "zones", "codes", "setup", "queries", "records", "changes", "lookup-records", "zone-names", "backups", "traffic", "charts", "keys", "hosts"]) $(id).replaceChildren();
     $("lookup-result").hidden = true;
     $("import").reset();
     $("import-message").textContent = "";
@@ -700,7 +762,7 @@ async function refresh() {
     showStatus(status);
     if (latest) { queries = latest; showQueries(); }
     if (Date.now() - trafficAt > 10000) await refreshTraffic();
-    if (editable) await loadKeys();
+    if (editable) { await loadKeys(); await loadHosts(); }
     $("link").textContent = "Live";
     $("link").className = "good";
   } catch {

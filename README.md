@@ -88,6 +88,7 @@ In another terminal, `dig @127.0.0.1 -p 5300 www.example.com` and <http://127.0.
 | `--update-keys FILE` | | accept [dynamic updates](#dynamic-dns) signed with these keys; needs `--db` |
 | `--listen ADDR` | `127.0.0.1:5300` | DNS address, for both UDP and TCP |
 | `--rate-limit N` | `20` | send each client network at most this many of the same UDP reply a second, `0` for no limit; see [Limits](#limits) |
+| `--dyndns ADDR` | | take addresses from [routers](#routers) over HTTP here; needs `--db` |
 | `--admin ADDR` | `127.0.0.1:8053` | admin interface address |
 | `--admin-login FILE` | | let only those whom this file lists into the admin interface; see [Login](#login) |
 | `--hash-password` | | read a password from standard input, print its line for that file and exit |
@@ -176,7 +177,7 @@ If nothing changed since the last backup, no new one is made, so old states are 
 ./build/bloodns --db bloodns.db --zones backups/2026-12-28T030000Z --overwrite
 ```
 
-A backup holds the zones, and not their history, the login file or the update keys. Keep the directory on another disk, or copy it elsewhere. A zone that does not load cannot be backed up: the admin page says so, and the newest backup that has it is kept for as long as that lasts. A backup that fails is logged, shown on the admin page and counted in `bloodns_backups_total`, and tried again after five minutes.
+A backup holds the zones, and not their history, the login file, the update keys or the router hosts. Keep the directory on another disk, or copy it elsewhere. A zone that does not load cannot be backed up: the admin page says so, and the newest backup that has it is kept for as long as that lasts. A backup that fails is logged, shown on the admin page and counted in `bloodns_backups_total`, and tried again after five minutes.
 
 ## Dynamic DNS
 
@@ -205,7 +206,39 @@ key "laptop" {
 };
 ```
 
-`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. Each update is carried out once: a copy of it, sent by a client that missed the reply or by someone who captured it, only gets the first result again. An update signed before the server started, or in the same second, is refused with `BADTIME`, since the server may have carried it out before; send it again. A client whose clock runs ahead is not protected across a restart. A key file holds secrets, so make it readable only by the server. The `http` update protocols of commercial Dynamic DNS services are not supported.
+`hmac-sha256`, `hmac-sha384` and `hmac-sha512` work. Client and server clocks must agree within 5 minutes. Unsigned updates are always refused, and the log names the key behind each change. Each update is carried out once: a copy of it, sent by a client that missed the reply or by someone who captured it, only gets the first result again. An update signed before the server started, or in the same second, is refused with `BADTIME`, since the server may have carried it out before; send it again. A client whose clock runs ahead is not protected across a restart. A key file holds secrets, so make it readable only by the server.
+
+### Routers
+
+Many routers can report a changed address to a Dynamic DNS service. `--dyndns 0.0.0.0:8054` makes bloodns such a service, on an HTTP port of its own, so that the admin interface can stay closed. It needs `--db`. On the admin page, under **Router hosts**, add the name whose address the router sets. The page shows a password, this once, and what to put into the router:
+
+| Setting | Value |
+| --- | --- |
+| Provider | custom, or any that speaks the `dyndns2` protocol |
+| Server or update URL | `http://SERVER:8054/nic/update?hostname=home.example.com&myip=<ipaddr>`, where the router puts its address in place of `<ipaddr>` |
+| User name | anything |
+| Password | the one shown |
+
+To try it out:
+
+```sh
+curl -u any:PASSWORD 'http://127.0.0.1:8054/nic/update?hostname=home.example.com&myip=192.0.2.44'     # good 192.0.2.44
+```
+
+`myip` takes an IPv4 address, an IPv6 address, or one of each with a comma between, and `myipv6` is read too. Without them, the address the request came from is used. That needs a request over IPv4 with no proxy between: a container sees only the address of its host on a published port. An update replaces the addresses of the kind it sends, and leaves the other kind alone. It keeps the TTL of the records, or gives new ones 60 seconds.
+
+The replies are those of the protocol:
+
+| Reply | Meaning |
+| --- | --- |
+| `good`, `nochg` | the address is set, or was already |
+| `badauth` | wrong password, or no such host |
+| `notfqdn`, `numhost` | the host name is missing or wrong, or there is more than one |
+| `nohost` | no zone here holds the name any more |
+| `dnserr` | the address is missing or cannot be used, or the name has a `CNAME` record; the log says which |
+| `911` | the database failed |
+
+A password works for its one name only, and the database keeps just a hash of it. The protocol sends it readable by anyone on the way, so use it within your own network, or put a proxy that speaks HTTPS in front and make sure the router sends `myip`.
 
 ## Signals
 
@@ -235,6 +268,8 @@ If a file is broken when it is reloaded, the version loaded before stays in serv
 | `POST /api/reload` | reload the zones |
 | `/api/update-keys` | the update keys, without their secrets |
 | `POST /api/new-update-key`, `/api/limit-update-key`, `/api/revoke-update-key` | make, limit or revoke one, with `--db` |
+| `/api/dynamic-hosts` | the names that routers may set |
+| `POST /api/new-dynamic-host`, `/api/remove-dynamic-host` | add or remove one, with `--db` |
 | `POST /api/backup` | back up the zones now, with `--backup-dir` |
 | `POST /api/records` | remove and add records as one change |
 | `POST /api/import` | add records in zone file format to a zone, replace the zone or create it |

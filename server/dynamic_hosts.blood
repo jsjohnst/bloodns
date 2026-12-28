@@ -1,0 +1,100 @@
+/// Host names whose address a router keeps up to date with a password of their own. Only a hash of each
+/// password is stored. A password is long and random, so a plain SHA-256 hash is enough.
+namespace bloodns
+
+/// 32 letters and digits, which every router's password field takes.
+priv const PASSWORD_BYTES: u64 = 16
+
+/// What the admin interface shows of a host.
+@derive(std.Json, Eq, Show)
+pub struct HostView {
+    pub name: str,
+    pub created_at_ms: i64,
+    /// When the router last sent its address, 0 if not since the server started.
+    pub seen_at_ms: i64,
+    /// What it sent.
+    pub addresses: str,
+}
+
+priv struct Sighting {
+    at_ms: i64,
+    addresses: str,
+}
+
+pub service DynamicHosts {
+    fn list() -> Vec<HostView> fails { StoreError }
+    /// Lets a router set the address of `name`: its password, which is given out only here.
+    fn create(name: Name) -> str fails { Fault, StoreError }
+    fn remove(name: Name) fails { Fault, StoreError }
+    fn is_right(name: Name, password: str) -> bool fails { StoreError }
+    fn seen(name: Name, addresses: str, at_ms: i64)
+}
+
+pub layer DynamicHosts.Stored: DynamicHosts needs { UpdateTurn, sql.Db, std.sys.Clock, std.sys.Random } {
+    let sightings: Mutex<Map<str, Sighting>> = Mutex.new(Map.new())
+
+    fn list() -> Vec<HostView> fails { StoreError } {
+        let rows = sql"SELECT name, password_hash, created_at_ms FROM dynamic_hosts ORDER BY name".query_as<StoredHost>() catch { e => fail StoreError { message: "$e" } }
+        let views: Vec<HostView> = []
+        for row in rows {
+            let seen = sightings.with { s => s.get_cloned(row.name) ?? Sighting { at_ms: 0, addresses: "" } }
+            views.push(HostView { name: row.name.clone(), created_at_ms: row.created_at_ms, seen_at_ms: seen.at_ms, addresses: seen.addresses.clone() })
+        }
+        views
+    }
+
+    fn create(name: Name) -> str fails { Fault, StoreError } {
+        if stored_hash(name)? is .Some(_) { fail Fault { message: "$name has a password already; remove it first to get a new one" } }
+        let bytes = std.sys.Random.bytes(PASSWORD_BYTES) catch { std.os.Errno { .. } => fail StoreError { message: "the system gives no random bytes" } }
+        let password = std.enc.hex_str(bytes)
+        let created_at_ms = std.time.wall_ns() / 1_000_000
+        try { let _ = sql"INSERT INTO dynamic_hosts(name, password_hash, created_at_ms) VALUES(${name.text()}, ${hash_text(password)}, $created_at_ms)".exec()? } catch {
+            e => fail StoreError { message: "$e" },
+        }
+        sightings.with { mut s => { let _ = s.remove(name.text()) } }
+        password
+    }
+
+    fn remove(name: Name) fails { Fault, StoreError } {
+        let lock = UpdateTurn.lock()
+        defer Shared.release_mutex(move lock)
+        Shared.with_mutex(lock) { _ =>
+            if stored_hash(name)? is .None { fail Fault { message: "$name has no password" } }
+            try { let _ = sql"DELETE FROM dynamic_hosts WHERE name = ${name.text()}".exec()? } catch { e => fail StoreError { message: "$e" } }
+        }
+    }
+
+    fn is_right(name: Name, password: str) -> bool fails { StoreError } {
+        let .Some(hash) = stored_hash(name)? else { return false }
+        std.crypto.ct_eq(std.bytes.of_str(hash), std.bytes.of_str(hash_text(password)))
+    }
+
+    fn seen(name: Name, addresses: str, at_ms: i64) {
+        sightings.with { mut s => { let _ = s.insert(name.text(), Sighting { at_ms, addresses: addresses.clone() }) } }
+    }
+}
+
+/// No hosts, because the zones cannot be changed.
+pub layer DynamicHosts.None: DynamicHosts {
+    fn list() -> Vec<HostView> fails { StoreError } { [] }
+    fn create(_name: Name) -> str fails { Fault, StoreError } { fail Fault { message: "Dynamic DNS needs zones that can be edited; start the server with --db" } }
+    fn remove(_name: Name) fails { Fault, StoreError } { fail Fault { message: "there are no such hosts without --db" } }
+    fn is_right(_name: Name, _password: str) -> bool fails { StoreError } { false }
+    fn seen(_name: Name, _addresses: str, _at_ms: i64) {}
+}
+
+@derive(sql.Row)
+priv struct StoredHost {
+    name: str,
+    password_hash: str,
+    created_at_ms: i64,
+}
+
+priv fn hash_text(password: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(password))) }
+
+priv fn stored_hash(name: Name) -> Option<str> needs { sql.Db } fails { StoreError } {
+    let rows = sql"SELECT name, password_hash, created_at_ms FROM dynamic_hosts WHERE name = ${name.text()}".query_as<StoredHost>() catch {
+        e => fail StoreError { message: "$e" },
+    }
+    if rows.is_empty() { .None } else { .Some(rows[0].password_hash.clone()) }
+}

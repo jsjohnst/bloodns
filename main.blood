@@ -26,6 +26,8 @@ pub struct Options {
     listen: str,
     @cli.Command(default: "20", value_name: "N", help: "send each network at most this many of the same UDP reply a second, 0 for no limit")
     rate_limit: u32,
+    @cli.Command(value_name: "ADDR", help: "let routers update their addresses over HTTP at this address")
+    dyndns: Option<str>,
     @cli.Command(default: "127.0.0.1:8053", value_name: "ADDR", help: "address for the admin interface")
     admin: str,
     @cli.Command(value_name: "FILE", help: "let only those whom this file lists into the admin interface")
@@ -42,7 +44,7 @@ pub struct Options {
 
 /// The parts of the operating system this program touches, and no others.
 priv bundle HostServices = {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals,
     std.sys.Stdio,
 }
 
@@ -99,7 +101,7 @@ priv fn serve_database(path: str, options: Options, plan: Option<BackupPlan>, in
     provide { sql.sqlite.Open(path, .{}) } {
         prepare_store()?
         import_files(options)?
-        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.Stored(options.update_keys), Zones.Database(!options.no_reverse), DynamicHosts.Stored, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
     }
 }
 
@@ -110,7 +112,7 @@ priv fn serve(options: Options, info: ServerInfo)
 {
     let plan = backup_plan(options)?
     let .Some(path) = options.db else {
-        provide { UpdateTurn.Live, UpdateKeys.None, Zones.Directory(options.zones), Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
+        provide { UpdateTurn.Live, UpdateKeys.None, Zones.Directory(options.zones), DynamicHosts.None, Backups.Scheduled(plan), Admin.Live(info), Admin.Http.App, Admin.Login, Admin.HostCheck } { run(info.addresses)? }
         return
     }
     try { serve_database(path, options, plan, info)? } catch {
@@ -172,10 +174,11 @@ priv fn start(options: Options) -> u8
         return 0
     }
     if options.check { return if check_zones(options.zones)? { 0 } else { 1 } }
-    if options.db is .None && (options.seed || options.overwrite || options.update_keys is .Some(_)) {
-        fail Stop { message: "--seed, --overwrite and --update-keys need --db" }
+    if options.db is .None && (options.seed || options.overwrite || options.update_keys is .Some(_) || options.dyndns is .Some(_)) {
+        fail Stop { message: "--seed, --overwrite, --update-keys and --dyndns need --db" }
     }
-    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)? }
+    let dyndns: Option<std.sys.SocketAddr> = if options.dyndns is .Some(text) { .Some(read_address("dyndns", text)?) } else { .None }
+    let addresses = Addresses { dns: read_address("listen", options.listen)?, admin: read_address("admin", options.admin)?, dyndns }
     let info = ServerInfo {
         addresses,
         zone_source: options.db.clone() ?? options.zones.clone(),
