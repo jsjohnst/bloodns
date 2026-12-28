@@ -512,6 +512,7 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     }
     // The copying may have been called off while the zone was on its way.
     if copied != asked { fail if copied != 0 && asked == 0 { EditError.Copied } else { EditError.NoZone } }
+    if edit is .Create { .. } && catalog.files.any({ f => f.holds(origin) || f.file == source }) { fail .Exists }
     if edit is .Undo(change) && change.change.kind is .Created { check_newest(change.change, origin)? }
     // The rows of such a zone hold something that is not served, which an edit would wipe out unseen.
     if !(edit is .Delete | .Expire { .. } | .Copy { .. } | .Import { replace: true, .. }) {
@@ -523,7 +524,8 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
     }
     // A stored zone that never loaded can still be dropped.
     let is_broken = old is .None && catalog.files.any({ f => f.file == source })
-    let made: Option<Zone> = if edit is .Delete | .Expire { .. } && is_broken { .None } else { edit.apply(origin, old)? }
+    let next = if edit is .Create { records } { ZoneEdit.Create { records: newer_than_history(origin, records.clone())? } } else { edit }
+    let made: Option<Zone> = if edit is .Delete | .Expire { .. } && is_broken { .None } else { next.apply(origin, old)? }
     let (signing, key_change, secret_before) = signing_after(origin, edit)?
     let new: Option<Zone> = if made is .Some(zone) { .Some(zone.signed_with(signing) catch { e => fail .Invalid { message: e.message } }) } else { .None }
     let (added, removed) = difference(records_of(new), records_of(old))
@@ -553,6 +555,15 @@ priv fn edit_stored(catalog: Catalog, origin: Name, edit: ZoneEdit, dry_run: boo
         }
     }
     StoredEdit { summary, added, removed, catalog: .Some(catalog.with_zone(source, origin, move new, now_ms)) }
+}
+
+/// Gives a zone that was here before a higher serial than it had, or its secondaries would ignore the new one.
+priv fn newer_than_history(origin: Name, move records: Vec<Record>) -> Vec<Record> needs { sql.Db } fails { EditError } {
+    let last = sql"SELECT ifnull((SELECT serial FROM changes WHERE zone = ${origin.text()} ORDER BY id DESC LIMIT 1), 0)".scalar<i64>() catch {
+        e => fail .Storage { message: "cannot read the history: $e" },
+    }
+    if last > 0 { raise_serial_to(mut records, last.to_u32().wrapping_add(1)) }
+    records
 }
 
 /// The key that signs the zone after `edit`, and what to store about it. The key of a dropped zone stays: its

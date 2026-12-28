@@ -110,6 +110,44 @@ test "records are edited, checked and imported through the API" {
     }
 }
 
+priv fn new_zone_status(request: NewZoneRequest) -> u16 needs { http.App } { http.call(.Post, "/api/new-zone", POST_HEADERS, std.json.encode(request)).status }
+
+test "a zone is made from its name and the server's address" {
+    provide { TestHost, sql.sqlite.Memory, Telemetry.Live } {
+        prepare_store()?
+        provide { Zones.Database(true), DynamicHosts.None, CopiedZones.None, Admin.Live(test_info()), Admin.Http.App, Admin.Login, Admin.HostCheck, http.Call.Loopback } {
+            let request = NewZoneRequest { origin: "example.org", name_server: "ns1", addresses: ["192.0.2.1", "2001:db8::1"] }
+            assert new_zone_status(request) == 200
+            // It is there now, and is not replaced.
+            assert new_zone_status(request) == 409
+            let api = Admin.Http.Client { base: "http://localhost" }
+            assert api.lookup("example.org", "NS")?.additional.len() == 2
+            // The address goes with a name inside the zone, and only there.
+            assert new_zone_status(NewZoneRequest { origin: "example.info", name_server: "ns1", addresses: [] }) == 422
+            assert new_zone_status(NewZoneRequest { origin: "example.info", name_server: "ns1.example.org.", addresses: ["192.0.2.1"] }) == 422
+            assert new_zone_status(NewZoneRequest { origin: "example.info", name_server: "ns1", addresses: ["192.0.2.999"] }) == 422
+            assert new_zone_status(NewZoneRequest { origin: "example.info", name_server: "ns1", addresses: ["192.0.2.1\n@ 60 TXT x"] }) == 422
+            assert new_zone_status(NewZoneRequest { origin: "münchen.example", name_server: "ns1", addresses: ["192.0.2.1"] }) == 422
+            // A name with a dot is a full one, with or without a dot at its end.
+            assert new_zone_status(NewZoneRequest { origin: "example.info", name_server: "ns1.example.org", addresses: [] }) == 200
+            assert new_zone_status(NewZoneRequest { origin: "example.biz", name_server: "ns1.example.biz", addresses: ["192.0.2.1"] }) == 200
+            assert api.lookup("example.biz", "NS")?.answers[0].data == "ns1.example.biz."
+            // A zone made again is newer to its secondaries, whatever serials it had.
+            let _ = sql"UPDATE changes SET serial = 2026122701 WHERE zone = 'example.biz.'".exec()?
+            let zone = Name.parse("example.biz.", Name.root())?
+            let again = Zones.edit(zone, .Delete, false, "test")?
+            assert again.serial == 0
+            let _ = sql"UPDATE changes SET serial = 2026122701 WHERE zone = 'example.biz.'".exec()?
+            assert new_zone_status(NewZoneRequest { origin: "example.biz", name_server: "ns1", addresses: ["192.0.2.1"] }) == 200
+            assert api.lookup("example.biz", "SOA")?.answers[0].data.contains(" 2026122702 ")
+            // One that does not load is not wiped.
+            let _ = sql"UPDATE records SET data = 'nonsense' WHERE type = 'A' AND zone_id = (SELECT id FROM zones WHERE name = 'example.biz.')".exec()?
+            assert Zones.reload()?.broken == 1
+            assert new_zone_status(NewZoneRequest { origin: "example.biz", name_server: "ns1", addresses: ["192.0.2.1"] }) == 409
+        }
+    }
+}
+
 test "zones from files cannot be edited" {
     provide { TestHost, Telemetry.Live } {
         write_zone("example.com.zone", GOOD_ZONE)?

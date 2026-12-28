@@ -79,6 +79,16 @@ pub struct ZoneRequest {
     pub origin: str,
 }
 
+/// A zone with only what every zone needs.
+@derive(std.Json, Eq, Show)
+pub struct NewZoneRequest {
+    pub origin: str,
+    /// The host name of this server, as resolvers will know it. A short one is in the zone.
+    pub name_server: str,
+    /// The addresses of that host, needed if its name is in the zone.
+    pub addresses: Vec<str>,
+}
+
 /// A stored change, without its records.
 @derive(std.Json, Eq, Show)
 pub struct ChangeView {
@@ -137,6 +147,8 @@ pub struct NewKeyRequest {
     pub allowed: Vec<str>,
     /// Zones it may copy, each with those below it.
     pub transfers: Vec<str>,
+    /// In base64, for a key that another server made. Without it, a new one is made.
+    pub secret: Option<str>,
 }
 
 @derive(std.Json, Eq, Show)
@@ -273,6 +285,10 @@ pub service Admin {
     @http.post(path: "/api/import", max_body: 16_000_000)
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
     fn import(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ImportRequest) -> EditSummary fails { http.Answered }
+
+    @http.post(path: "/api/new-zone")
+    @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
+    fn new_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NewZoneRequest) -> EditSummary fails { http.Answered }
 
     @http.post(path: "/api/delete-zone")
     @http.headers(_requested_by: "X-Requested-By", authorization: "Authorization", cookie: "Cookie")
@@ -489,6 +505,12 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
         change_zone(origin, .Import { records, replace: request.replace }, request.dry_run, caller_name(authorization, cookie))?
     }
 
+    fn new_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NewZoneRequest) -> EditSummary fails { http.Answered } {
+        let origin = read_origin(request.origin)?
+        let records = first_records(origin, request, std.time.wall_ns() / 1_000_000_000) catch { Fault { message } => fail problem(422, "bad_zone", message, []) }
+        change_zone(origin, .Create { records }, false, caller_name(authorization, cookie))?
+    }
+
     fn delete_zone(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: ZoneRequest) -> EditSummary fails { http.Answered } {
         change_zone(read_origin(request.origin)?, .Delete, false, caller_name(authorization, cookie))?
     }
@@ -497,11 +519,11 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
 
     fn new_update_key(_requested_by: str, authorization: Option<str>, cookie: Option<str>, request: NewKeyRequest) -> http.Response fails { http.Answered } {
         let algorithm = MacAlgorithm.parse(request.algorithm) ?? fail problem(422, "bad_key", "the algorithm must be hmac-sha256, hmac-sha384 or hmac-sha512", [])
-        let key = UpdateKeys.create(request.name, algorithm, request.allowed, request.transfers) catch {
+        let key = UpdateKeys.create(request.name, algorithm, request.allowed, request.transfers, request.secret) catch {
             Fault { message } => fail problem(422, "bad_key", message, []),
             StoreError { message } => fail problem(500, "storage", message, []),
         }
-        log_key_change("update key made", request.name, caller_name(authorization, cookie))
+        log_key_change("TSIG key added", request.name, caller_name(authorization, cookie))
         http.Response.json(200, NewKey { name: request.name.clone(), key_file: key.file_text() }).with_header("Cache-Control", "no-store")
     }
 
@@ -510,7 +532,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             Fault { message } => fail problem(422, "bad_key", message, []),
             StoreError { message } => fail problem(500, "storage", message, []),
         }
-        log_key_change("update key given other permissions", request.name, caller_name(authorization, cookie))
+        log_key_change("TSIG key given other permissions", request.name, caller_name(authorization, cookie))
         http.Response.no_content()
     }
 
@@ -519,7 +541,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
             Fault { message } => fail problem(422, "bad_key", message, []),
             StoreError { message } => fail problem(500, "storage", message, []),
         }
-        log_key_change("update key revoked", request.name, caller_name(authorization, cookie))
+        log_key_change("TSIG key revoked", request.name, caller_name(authorization, cookie))
         http.Response.no_content()
     }
 
@@ -619,7 +641,7 @@ pub layer Admin.Live(info: ServerInfo): Admin needs { Zones, Telemetry, Backups,
     }
 
     fn reload(_requested_by: str, authorization: Option<str>, cookie: Option<str>) -> CatalogSummary fails { http.Answered } {
-        reload_zones(caller_name(authorization, cookie)) catch {
+        reload_all(caller_name(authorization, cookie)) catch {
             StoreError { message } => fail http.Answered { answer: http.Response.error_json(500, "storage", message) },
         }
     }
@@ -704,14 +726,35 @@ priv fn problem(status: u16, code: str, message: str, lines: Vec<ZoneError>) -> 
 }
 
 priv fn read_origin(text: str) -> Name fails { http.Answered } {
+    if !text.is_ascii() { fail problem(422, "bad_zone", NOT_ASCII, []) }
     let origin = Name.parse(text, Name.root()) catch { e => fail problem(422, "bad_zone", "bad zone name: $e", []) }
     if origin.is_root() { fail problem(422, "bad_zone", "the root zone cannot be edited", []) }
     origin
 }
 
+/// Queries carry such names in another form, so a record under this one would never be found.
+priv const NOT_ASCII: str = "names with letters beyond a to z must be written in their xn-- form"
+
+/// The records of a new zone, with the time in seconds as its serial.
+pub fn first_records(origin: Name, request: NewZoneRequest, now: i64) -> Vec<Record> fails { Fault } {
+    // A single word is a name in the zone. A dot anywhere makes it a full name, as in a browser.
+    let server = std.text.trim(request.name_server)
+    if !server.is_ascii() { fail Fault { message: NOT_ASCII } }
+    let host = Name.parse(server, if server.contains(".") { Name.root() } else { origin }) catch { e => fail Fault { message: "bad name server: $e" } }
+    let lines: Vec<str> = ["@ 3600 SOA $host hostmaster ${clock_field(now)} 2h 30m 2w 5m", "@ 3600 NS $host"]
+    if host.is_within(origin) && request.addresses.is_empty() { fail Fault { message: "$host is in the zone, so its address is needed" } }
+    if !host.is_within(origin) && !request.addresses.is_empty() { fail Fault { message: "$host is outside the zone, so its address belongs elsewhere" } }
+    for text in request.addresses {
+        let address = std.sys.IpAddr.parse(text) ?? fail Fault { message: "`$text` is not an IP address" }
+        lines.push("$host 3600 ${if address is .V4(_) { "A" } else { "AAAA" }} ${address.text()}")
+    }
+    read_records(std.text.join(lines, "\n"), origin) catch { BadLines { faults } => fail Fault { message: faults[0].message.clone() } }
+}
+
 priv fn read_inputs(origin: Name, inputs: Vec<RecordView>) -> Vec<Record> fails { http.Answered } {
     let out: Vec<Record> = []
     for r in inputs {
+        if !r.name.is_ascii() { fail problem(422, "bad_record", NOT_ASCII, []) }
         out.push(parse_record(origin, r.name, r.ttl, r.record_type, r.data) catch {
             Fault { message } => fail problem(422, "bad_record", message, []),
         })
@@ -738,6 +781,7 @@ priv fn change_zone(origin: Name, edit: ZoneEdit, dry_run: bool, caller: str) ->
     edit_zone(origin, edit, dry_run, caller) catch {
         EditError.ReadOnly => fail problem(409, "read_only", "the zones come from zone files; start the server with --db to edit them here", []),
         EditError.Copied => fail problem(409, "copied", "the zone is copied from another server; change it there, or stop copying it", []),
+        EditError.Exists => fail problem(409, "exists", "there is a zone $origin already", []),
         EditError.NoZone => fail problem(404, "no_zone", "this server has no zone $origin", []),
         EditError.Missing { record } => fail problem(409, "changed", "this record is no longer there: $record", []),
         EditError.Invalid { message } => fail problem(422, "invalid", message, []),

@@ -28,6 +28,7 @@ RUN useradd --system --no-create-home --shell /usr/sbin/nologin bloodns \
  && install -d -o bloodns -g bloodns /var/lib/bloodns
 COPY --from=build /bloodns /usr/local/bin/bloodns
 USER bloodns
-EXPOSE 5300/udp 5300/tcp 8053/tcp
+# Options given to `container run` still win over these.
+ENV BLOODNS_ZONES=/etc/bloodns/zones BLOODNS_LISTEN=0.0.0.0:5300 BLOODNS_ADMIN=0.0.0.0:8053
+EXPOSE 5300/udp 5300/tcp 8053/tcp 8054/tcp
 ENTRYPOINT ["/usr/local/bin/bloodns"]
-CMD ["--zones", "/etc/bloodns/zones", "--listen", "0.0.0.0:5300", "--admin", "0.0.0.0:8053"]

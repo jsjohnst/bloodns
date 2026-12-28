@@ -7,6 +7,8 @@ pub enum ZoneEdit {
     Change { remove: Vec<Record>, add: Vec<Record> },
     /// Adds `records`, or with `replace` makes them the whole zone, creating it if need be.
     Import { records: Vec<Record>, replace: bool },
+    /// Makes a zone that must not be there yet.
+    Create { records: Vec<Record> },
     /// A dynamic update.
     Update(UpdateRequest),
     /// Drops the zone.
@@ -29,6 +31,8 @@ pub enum EditError {
     /// The zones come from zone files, which this server only reads.
     ReadOnly,
     NoZone,
+    /// The zone to be made is there already, though perhaps it did not load.
+    Exists,
     /// A record to be removed is not there, perhaps because someone else changed it.
     Missing { record: str },
     /// The zone would be broken.
@@ -45,6 +49,7 @@ pub fn EditError.text(e: EditError) -> str {
         .ReadOnly => "the zones are only read",
         .Copied => "the zone is copied from another server; change it there",
         .NoZone => "there is no such zone",
+        .Exists => "there is such a zone already",
         .Missing { record } => "this record is no longer there: $record",
         .Unmet(code) => code.text(),
         .Invalid { message } | .Storage { message } => message.clone(),
@@ -92,6 +97,10 @@ pub fn ZoneEdit.apply(edit: ZoneEdit, origin: Name, old: Option<Zone>) -> Option
                 }
                 build(origin, move all)?
             },
+        },
+        .Create { records } => {
+            if old is .Some(_) { fail .Exists }
+            return .Some(build(origin, records.clone())?)
         },
         // Under the serial it came with: the next look at the primary compares that.
         .Copy { records, .. } => return .Some(build(origin, records.clone())?),
